@@ -134,18 +134,21 @@ func (c *clientConn) SetWriteDeadline(t time.Time) error { return os.ErrInvalid 
 func (c *clientConn) NeedAdditionalReadDeadline() bool { return true }
 
 // serverConn passes request bytes to VLESS and VLESS writes back to H2.
-// Serializing only writes keeps http.ResponseWriter safe. Close is atomic:
-// it NEVER blocks behind a stuck response writer / HTTP2 window.
+// Serializing writes keeps http.ResponseWriter safe. Close signals cancellation
+// and interrupts an active HTTP/2 write before the handler joins that writer.
 type serverConn struct {
-	reader   io.ReadCloser
-	writer   io.Writer
-	flush    func() error
-	closeFn  context.CancelFunc
-	writeMu  sync.Mutex
-	closed   atomic.Bool
-	bytesIn  atomic.Int64
-	bytesOut atomic.Int64
-	report   func(stage string, duration time.Duration, transferred int)
+	reader           io.ReadCloser
+	writer           io.Writer
+	flush            func() error
+	closeFn          context.CancelFunc
+	setWriteDeadline func(time.Time) error
+	closeOnce        sync.Once
+	closeErr         error
+	writeMu          sync.Mutex
+	closed           atomic.Bool
+	bytesIn          atomic.Int64
+	bytesOut         atomic.Int64
+	report           func(stage string, duration time.Duration, transferred int)
 }
 
 func (c *serverConn) Read(b []byte) (int, error) {
@@ -180,11 +183,46 @@ func (c *serverConn) Write(b []byte) (int, error) {
 	}
 	return n, nil
 }
-func (c *serverConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
-		c.closeFn()
+
+// interruptResponseWrite is called only after the logical connection is
+// closed. Do not set an expired deadline on an idle writer: that would reset
+// a normally completed HTTP/2 response instead of allowing END_STREAM.
+func interruptResponseWrite(mu *sync.Mutex, setDeadline func(time.Time) error) error {
+	if mu.TryLock() {
+		mu.Unlock()
+		return nil
 	}
-	return nil
+	if setDeadline == nil {
+		return nil
+	}
+	return setDeadline(time.Now())
+}
+
+// finishResponseWrite is called by the owner of the HTTP handler, not by a
+// writer. After Close has signalled and interrupted an active write, join it
+// before returning from ServeHTTP; the ResponseWriter is invalid afterwards.
+// Production H2 supports ResponseController.SetWriteDeadline. Do not wait
+// forever on an unsupported writer (e.g. an external test writer).
+func finishResponseWrite(mu *sync.Mutex, setDeadline func(time.Time) error, closeErr error) {
+	if setDeadline != nil && closeErr == nil {
+		mu.Lock()
+		mu.Unlock()
+	}
+}
+
+func (c *serverConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		c.closeFn()
+		c.closeErr = interruptResponseWrite(&c.writeMu, c.setWriteDeadline)
+	})
+	return c.closeErr
+}
+
+func (c *serverConn) finishResponse() error {
+	err := c.Close()
+	finishResponseWrite(&c.writeMu, c.setWriteDeadline, err)
+	return err
 }
 func (c *serverConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
 func (c *serverConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }

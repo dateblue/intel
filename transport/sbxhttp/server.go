@@ -209,16 +209,23 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	controller := http.NewResponseController(w)
 	conn := &serverConn{
 		reader: r.Body, writer: w,
-		flush:   func() error { return http.NewResponseController(w).Flush() },
-		closeFn: cancel,
+		flush:            controller.Flush,
+		setWriteDeadline: controller.SetWriteDeadline,
+		closeFn:          cancel,
 		report: func(stage string, elapsed time.Duration, transferred int) {
 			// A Write/Flush was actually pending, unlike a quiet stream.
 			// Do not automatically kill it: a slow recipient may be valid.
 			s.logger.Debug("sbxhttp: slow-", stage, " remote=", r.RemoteAddr, " duration=", elapsed, " bytes=", transferred)
 		},
 	}
+	defer func() {
+		if err := conn.finishResponse(); err != nil {
+			s.logger.Debug("sbxhttp: response close deadline: ", err)
+		}
+	}()
 	done := make(chan struct{})
 	source := M.ParseSocksaddr(r.RemoteAddr)
 	var app net.Conn = conn
@@ -236,8 +243,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-done:
 	case <-ctx.Done():
 	}
-	// The handler may have ended while a Write was blocked. Never wait on
-	// its write mutex: the request context termination releases H2 resources.
+	// Close signals cancellation before interrupting a blocked response write.
+	// The deferred finishResponse joins the writer before ServeHTTP returns.
 	_ = conn.Close()
 	s.logger.Debug("sbxhttp: session-end remote=", r.RemoteAddr, " upstream_bytes=", conn.bytesIn.Load(), " downstream_bytes=", conn.bytesOut.Load(), " error=", ctx.Err())
 }

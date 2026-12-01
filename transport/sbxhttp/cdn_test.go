@@ -138,3 +138,60 @@ func TestCDNRetryableStatus(t *testing.T) {
 		}
 	}
 }
+
+// The current wire protocol already ignores repeated sequence numbers while
+// the original payload is partially consumed by the application.
+func TestCDNDuplicateWhilePartiallyConsumed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	reader, writer := io.Pipe()
+	session := &cdnServerSession{ctx: ctx, cancel: cancel, uploadReader: reader, uploadWriter: writer, pending: map[uint64][]byte{}, conn: &cdnServerConn{reader: reader, cancel: cancel}}
+	session.packetCond = sync.NewCond(&session.packetMu)
+	defer session.Close()
+	srv := &Server{cdnSessions: map[string]*cdnServerSession{"test": session}}
+	post := func(seq uint64, body string) {
+		rec := httptest.NewRecorder()
+		srv.cdnUp(rec, httptest.NewRequest("POST", "/", strings.NewReader(body)), "test", seq)
+		if rec.Code != 204 {
+			t.Fatalf("seq %d: status %d", seq, rec.Code)
+		}
+	}
+	post(1, "def")
+	post(1, "BAD")
+	post(0, "abc")
+	go session.assemblePackets()
+	first := make([]byte, 1)
+	if _, err := io.ReadFull(reader, first); err != nil {
+		t.Fatal(err)
+	}
+	post(0, "BAD")
+	rest := make([]byte, 5)
+	if _, err := io.ReadFull(reader, rest); err != nil {
+		t.Fatal(err)
+	}
+	if string(first)+string(rest) != "abcdef" {
+		t.Fatalf("duplicated bytes: %q%q", first, rest)
+	}
+}
+
+func TestCDNResetClosesPendingSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	c := &Client{cdnSessions: make(map[*cdnClientConn]struct{})}
+	s := &cdnClientConn{parent: c, ctx: ctx, cancel: cancel, uploadReader: pr, uploadWriter: pw}
+	c.cdnSessions[s] = struct{}{}
+	c.Reset()
+	if ctx.Err() == nil || !s.closed.Load() || len(c.cdnSessions) != 0 || c.closed.Load() {
+		t.Fatal("reset failed to release pending session")
+	}
+	late := &cdnTrackingBody{Reader: strings.NewReader("late")}
+	if s.attachDownload(late) || !late.closed {
+		t.Fatal("late response body leaked")
+	}
+}
+
+type cdnTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *cdnTrackingBody) Close() error { b.closed = true; return nil }

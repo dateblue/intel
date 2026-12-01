@@ -211,6 +211,16 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 		session.Close()
 		return nil, errors.New("sbxhttp CDN: TLS server_name required")
 	}
+	// Register the fully initialized session before starting RoundTrip. Close
+	// and network Reset must also cancel a dial waiting for response headers.
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		_ = session.Close()
+		return nil, net.ErrClosed
+	}
+	c.cdnSessions[session] = struct{}{}
+	c.mu.Unlock()
 	downURL := url.URL{Scheme: "https", Host: c.serverAddr.String(), Path: strings.TrimRight(c.target.Path, "/") + "/down/" + id}
 	downReq, _ := http.NewRequestWithContext(lifetime, http.MethodGet, downURL.String(), nil)
 	downReq.Host = authority
@@ -263,7 +273,12 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 			_ = session.Close()
 			return nil, r.err
 		}
-		session.download = r.body
+		if !session.attachDownload(r.body) {
+			return nil, net.ErrClosed
+		}
+	case <-lifetime.Done():
+		_ = session.Close()
+		return nil, net.ErrClosed
 	case <-ctx.Done():
 		_ = session.Close()
 		return nil, ctx.Err()
@@ -271,14 +286,6 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 		_ = session.Close()
 		return nil, context.DeadlineExceeded
 	}
-	c.mu.Lock()
-	if c.closed.Load() {
-		c.mu.Unlock()
-		_ = session.Close()
-		return nil, net.ErrClosed
-	}
-	c.cdnSessions[session] = struct{}{}
-	c.mu.Unlock()
 	upURL := url.URL{Scheme: "https", Host: c.serverAddr.String(), Path: strings.TrimRight(c.target.Path, "/") + "/up/" + id}
 	go session.packetUploader(upURL.String(), authority)
 	return session, nil
@@ -424,6 +431,21 @@ func (s *cdnClientConn) sendPacket(baseURL, authority string, seq uint64, data [
 	return last
 }
 
+// attachDownload transfers ownership under the same mutex used by Close.
+// If cancellation won the race, close the response body instead of publishing
+// it to an already closed session.
+func (s *cdnClientConn) attachDownload(body io.ReadCloser) bool {
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		_ = body.Close()
+		return false
+	}
+	s.download = body
+	s.mu.Unlock()
+	return true
+}
+
 func (s *cdnClientConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -457,10 +479,8 @@ func (s *cdnClientConn) Close() error {
 		s.cancel()
 		_ = s.uploadWriter.CloseWithError(net.ErrClosed)
 		_ = s.uploadReader.CloseWithError(net.ErrClosed)
-		if s.download != nil {
-			_ = s.download.Close()
-		}
 		s.mu.Lock()
+		download := s.download
 		sockets := append([]net.Conn(nil), s.sockets...)
 		s.mu.Unlock()
 		for _, conn := range sockets {
@@ -468,6 +488,9 @@ func (s *cdnClientConn) Close() error {
 		}
 		if s.closeTransport != nil {
 			s.closeTransport()
+		}
+		if download != nil {
+			_ = download.Close()
 		}
 		s.parent.mu.Lock()
 		delete(s.parent.cdnSessions, s)
@@ -538,13 +561,16 @@ func (s *cdnServerSession) Close() {
 }
 
 type cdnServerConn struct {
-	reader    *io.PipeReader
-	writer    http.ResponseWriter
-	flush     func() error
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	closed    atomic.Bool
-	lastWrite time.Time
+	reader           *io.PipeReader
+	writer           http.ResponseWriter
+	flush            func() error
+	cancel           context.CancelFunc
+	setWriteDeadline func(time.Time) error
+	mu               sync.Mutex
+	closed           atomic.Bool
+	closeOnce        sync.Once
+	closeErr         error
+	lastWrite        time.Time
 }
 
 func (c *cdnServerConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
@@ -595,11 +621,18 @@ func (c *cdnServerConn) heartbeat() error {
 	return nil
 }
 func (c *cdnServerConn) Close() error {
-	if c.closed.CompareAndSwap(false, true) {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
 		c.cancel()
 		_ = c.reader.CloseWithError(net.ErrClosed)
-	}
-	return nil
+		c.closeErr = interruptResponseWrite(&c.mu, c.setWriteDeadline)
+	})
+	return c.closeErr
+}
+func (c *cdnServerConn) finishResponse() error {
+	err := c.Close()
+	finishResponseWrite(&c.mu, c.setWriteDeadline, err)
+	return err
 }
 func (*cdnServerConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
 func (*cdnServerConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
@@ -649,12 +682,20 @@ func (s *Server) cdnDown(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithCancel(r.Context())
 	pr, pw := io.Pipe()
 	controller := http.NewResponseController(w)
-	conn := &cdnServerConn{reader: pr, writer: w, flush: controller.Flush, cancel: cancel, lastWrite: time.Now()}
+	conn := &cdnServerConn{reader: pr, writer: w, flush: controller.Flush, cancel: cancel, setWriteDeadline: controller.SetWriteDeadline, lastWrite: time.Now()}
 	sess := &cdnServerSession{ctx: ctx, cancel: cancel, conn: conn, uploadReader: pr, uploadWriter: pw, pending: make(map[uint64][]byte)}
 	sess.packetCond = sync.NewCond(&sess.packetMu)
 	s.cdnSessions[id] = sess
 	s.cdnMu.Unlock()
-	defer func() { sess.Close(); s.cdnMu.Lock(); delete(s.cdnSessions, id); s.cdnMu.Unlock() }()
+	defer func() {
+		sess.Close()
+		if err := conn.finishResponse(); err != nil {
+			s.logger.Debug("sbxhttp CDN: response close deadline: ", err)
+		}
+		s.cdnMu.Lock()
+		delete(s.cdnSessions, id)
+		s.cdnMu.Unlock()
+	}()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-SBXHTTP-CDN", cdnWireVersion)
 	w.WriteHeader(http.StatusOK)
@@ -735,8 +776,15 @@ func (s *Server) cdnUp(w http.ResponseWriter, r *http.Request, id string, seq ui
 		return
 	}
 	sess.packetMu.Lock()
+	// A request can finish reading its body after the session is closed.
+	// Do not acknowledge data that can no longer be delivered.
+	if sess.ctx.Err() != nil {
+		sess.packetMu.Unlock()
+		http.Error(w, "unknown session", http.StatusConflict)
+		return
+	}
 	if seq >= sess.next {
-		if seq >= sess.next+cdnPacketWindow {
+		if seq-sess.next >= cdnPacketWindow {
 			sess.packetMu.Unlock()
 			http.Error(w, "reorder window exceeded", http.StatusConflict)
 			return

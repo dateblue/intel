@@ -6,6 +6,8 @@ import (
 	"context"
 	stdtls "crypto/tls"
 	"fmt"
+	"net"
+	"sync"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -31,6 +33,21 @@ func newCDNH3Transport(c *Client) (cdnRoundTripper, func(), error) {
 		MaxIdleTimeout:       60 * time.Second,
 		KeepAlivePeriod:      20 * time.Second,
 	}
+	// Own every raw UDP socket, including one whose QUIC handshake has
+	// not completed. Close the socket before the HTTP/3 transport so a
+	// wrapped packet connection with ineffective deadlines cannot stall Close.
+	var mu sync.Mutex
+	closed := false
+	sockets := make(map[net.Conn]struct{})
+	release := func(udp net.Conn) {
+		mu.Lock()
+		_, exists := sockets[udp]
+		delete(sockets, udp)
+		mu.Unlock()
+		if exists {
+			_ = udp.Close()
+		}
+	}
 	tr := &http3.Transport{
 		TLSClientConfig:    clientTLS,
 		QUICConfig:         quicConfig,
@@ -40,18 +57,36 @@ func newCDNH3Transport(c *Client) (cdnRoundTripper, func(), error) {
 			if dialErr != nil {
 				return nil, dialErr
 			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = udp.Close()
+				return nil, net.ErrClosed
+			}
+			sockets[udp] = struct{}{}
+			mu.Unlock()
 			conn, dialErr := quic.DialEarlyConn(ctx, udp, clientTLS, cfg)
 			if dialErr != nil {
-				_ = udp.Close()
+				release(udp)
 				return nil, dialErr
 			}
 			go func() {
 				<-conn.Context().Done()
-				_ = udp.Close()
+				release(udp)
 			}()
 			return conn, nil
 		},
 	}
 	// Preserve authority and SNI as the Cloudflare hostname in the caller.
-	return tr, func() { _ = tr.Close() }, nil
+	return tr, func() {
+		mu.Lock()
+		closed = true
+		pending := sockets
+		sockets = nil
+		mu.Unlock()
+		for udp := range pending {
+			_ = udp.Close()
+		}
+		_ = tr.Close()
+	}, nil
 }
