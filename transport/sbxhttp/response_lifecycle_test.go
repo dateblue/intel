@@ -76,3 +76,37 @@ func TestResponseLifecycleIdleCloseDoesNotReset(t *testing.T) {
 type lifecycleWriter func([]byte) (int, error)
 
 func (f lifecycleWriter) Write(p []byte) (int, error) { return f(p) }
+
+// Verify that the body can wait for the underlying socket to be released.
+func TestClientClosePhysicalBeforeBody(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	conn := newClientConn(pw, cancel, nil)
+	a, b := net.Pipe()
+	defer b.Close()
+	physicalDone := make(chan struct{})
+	if !conn.setPhysical(&lifecycleSocket{Conn: a, done: physicalDone}) {
+		t.Fatal("socket rejected")
+	}
+	conn.publish(&lifecycleBody{done: physicalDone}, nil)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = conn.Close() }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("body close blocked on physical socket")
+	}
+}
+
+type lifecycleSocket struct {
+	net.Conn
+	done chan struct{}
+}
+
+func (s *lifecycleSocket) Close() error { close(s.done); return s.Conn.Close() }
+
+type lifecycleBody struct{ done <-chan struct{} }
+
+func (*lifecycleBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (b *lifecycleBody) Close() error           { <-b.done; return nil }

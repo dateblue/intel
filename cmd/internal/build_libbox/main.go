@@ -60,6 +60,9 @@ func init() {
 	if err != nil {
 		currentTag = "unknown"
 	}
+	if version := os.Getenv("SBXHTTP_BUILD_VERSION"); version != "" {
+		currentTag = version
+	}
 	sharedFlags = append(sharedFlags, "-ldflags", build_shared.LinkerFlags(currentTag, false))
 	debugFlags = append(debugFlags, "-ldflags", build_shared.LinkerFlags(currentTag, true))
 

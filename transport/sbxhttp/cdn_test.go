@@ -195,3 +195,62 @@ type cdnTrackingBody struct {
 }
 
 func (b *cdnTrackingBody) Close() error { b.closed = true; return nil }
+
+func TestCDNDuplicateDownRejected(t *testing.T) {
+	session := &cdnServerSession{}
+	srv := &Server{cdnSessions: map[string]*cdnServerSession{"test": session}}
+	const workers = 32
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			srv.cdnDown(rec, httptest.NewRequest("GET", "/", nil), "test")
+			if rec.Code != 503 {
+				t.Errorf("duplicate GET: %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	if srv.cdnSessions["test"] != session {
+		t.Fatal("original session replaced")
+	}
+}
+
+func TestCDNBodyLimitRejectsBeforeRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &cdnServerSession{ctx: ctx}
+	srv := &Server{cdnSessions: map[string]*cdnServerSession{"test": session}}
+	for i := 0; i < cdnSessionBodyLimit; i++ {
+		if !session.bodyReaders.acquire(cdnSessionBodyLimit) {
+			t.Fatal("setup")
+		}
+	}
+	rec := httptest.NewRecorder()
+	srv.cdnUp(rec, httptest.NewRequest("POST", "/", cdnMustNotRead{t}), "test", 0)
+	if rec.Code != 503 {
+		t.Fatalf("status %d", rec.Code)
+	}
+	for i := 0; i < cdnSessionBodyLimit; i++ {
+		session.bodyReaders.release()
+	}
+	for i := 0; i < cdnServerBodyLimit; i++ {
+		if !srv.cdnBodyReaders.acquire(cdnServerBodyLimit) {
+			t.Fatal("setup")
+		}
+	}
+	rec = httptest.NewRecorder()
+	srv.cdnUp(rec, httptest.NewRequest("POST", "/", cdnMustNotRead{t}), "test", 0)
+	if rec.Code != 503 {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if session.bodyReaders.active.Load() != 0 {
+		t.Fatal("session slot leaked")
+	}
+}
+
+type cdnMustNotRead struct{ t *testing.T }
+
+func (r cdnMustNotRead) Read([]byte) (int, error) { r.t.Error("rejected body read"); return 0, io.EOF }

@@ -45,6 +45,7 @@ type Server struct {
 	cdnMode          bool
 	cdnMu            sync.Mutex
 	cdnSessions      map[string]*cdnServerSession
+	cdnBodyReaders   cdnBodyLimiter
 	slots            chan struct{}
 }
 

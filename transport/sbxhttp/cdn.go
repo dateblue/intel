@@ -31,16 +31,13 @@ import (
 )
 
 const (
-	cdnWireVersion    = "1"
-	cdnPreamble       = "SBX1"
-	cdnMaxFrame       = 32 * 1024
-	cdnSessionLimit   = 128
-	cdnHeartbeat      = 20 * time.Second
-	cdnUplinkWait     = 30 * time.Second
-	cdnPacketMax      = 128 * 1024
-	cdnPacketWindow   = 32
-	cdnInflight       = 8
-	cdnPacketInterval = 10 * time.Millisecond
+	cdnWireVersion  = "1"
+	cdnPreamble     = "SBX1"
+	cdnMaxFrame     = 32 * 1024
+	cdnSessionLimit = 128
+	cdnHeartbeat    = 20 * time.Second
+	cdnUplinkWait   = 30 * time.Second
+	cdnPacketWindow = 32
 )
 
 // Downstream is framed: 4-byte BE length; zero length is a keepalive. The
@@ -69,12 +66,17 @@ func cdnWriteFrame(w io.Writer, b []byte) error {
 	}
 	var head [4]byte
 	binary.BigEndian.PutUint32(head[:], uint32(len(b)))
-	if _, err := w.Write(head[:]); err != nil {
+	if n, err := w.Write(head[:]); err != nil {
 		return err
+	} else if n != len(head) {
+		return io.ErrShortWrite
 	}
 	if len(b) > 0 {
-		_, err := w.Write(b)
-		return err
+		if n, err := w.Write(b); err != nil {
+			return err
+		} else if n != len(b) {
+			return io.ErrShortWrite
+		}
 	}
 	return nil
 }
@@ -295,75 +297,9 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 // allows finite POSTs to be in flight concurrently. The sequence number is
 // part of the path; the origin reorders them before exposing a byte stream.
 func (s *cdnClientConn) packetUploader(baseURL, authority string) {
-	chunks := make(chan []byte, 16)
-	go func() {
-		defer close(chunks)
-		b := make([]byte, 64*1024)
-		for {
-			n, err := s.uploadReader.Read(b)
-			if n > 0 {
-				data := append([]byte(nil), b[:n]...)
-				select {
-				case chunks <- data:
-				case <-s.ctx.Done():
-					return
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	sem := make(chan struct{}, cdnInflight)
-	var seq uint64
-	var batch []byte
-	tick := time.NewTicker(cdnPacketInterval)
-	defer tick.Stop()
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-s.ctx.Done():
-			return
-		}
-		payload := batch
-		number := seq
-		seq++
-		batch = nil
-		go func() {
-			defer func() { <-sem }()
-			if err := s.sendPacket(baseURL, authority, number, payload); err != nil {
-				_ = s.Close()
-			}
-		}()
-	}
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case data, open := <-chunks:
-			if !open {
-				flush()
-				return
-			}
-			for len(data) > 0 {
-				room := cdnPacketMax - len(batch)
-				n := len(data)
-				if n > room {
-					n = room
-				}
-				batch = append(batch, data[:n]...)
-				data = data[n:]
-				if len(batch) == cdnPacketMax {
-					flush()
-				}
-			}
-		case <-tick.C:
-			flush()
-		}
-	}
+	cdnBatchUploads(s.ctx, s.uploadReader, func(seq uint64, payload []byte) error {
+		return s.sendPacket(baseURL, authority, seq, payload)
+	}, func(error) { _ = s.Close() })
 }
 
 // A CDN can deliver the body to origin but lose the 204 acknowledgement.
@@ -399,7 +335,8 @@ func (s *cdnClientConn) sendPacket(baseURL, authority string, seq uint64, data [
 		req.Header.Set("Cache-Control", "no-store")
 		resp, err := s.tr.RoundTrip(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			// H2/H3 can abandon an error response stream without closing the
+			// session transport. Do not drain an arbitrarily long CDN error body.
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusNoContent && resp.ProtoMajor == s.protoMajor {
 				cancel()
@@ -481,7 +418,8 @@ func (s *cdnClientConn) Close() error {
 		_ = s.uploadReader.CloseWithError(net.ErrClosed)
 		s.mu.Lock()
 		download := s.download
-		sockets := append([]net.Conn(nil), s.sockets...)
+		sockets := s.sockets
+		s.sockets = nil
 		s.mu.Unlock()
 		for _, conn := range sockets {
 			_ = conn.Close()
@@ -542,6 +480,7 @@ type cdnServerSession struct {
 	closeOnce    sync.Once
 	packetMu     sync.Mutex
 	packetCond   *sync.Cond
+	bodyReaders  cdnBodyLimiter
 	pending      map[uint64][]byte
 	next         uint64
 }
@@ -550,6 +489,7 @@ func (s *cdnServerSession) Close() {
 	s.closeOnce.Do(func() {
 		s.cancel()
 		s.packetMu.Lock()
+		clear(s.pending)
 		if s.packetCond != nil {
 			s.packetCond.Broadcast()
 		}
@@ -766,6 +706,18 @@ func (s *Server) cdnUp(w http.ResponseWriter, r *http.Request, id string, seq ui
 		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// Keep concurrent request-body allocations bounded independently of
+	// the reorder window. Never hold the packet mutex across body reads.
+	if !sess.bodyReaders.acquire(cdnSessionBodyLimit) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer sess.bodyReaders.release()
+	if !s.cdnBodyReaders.acquire(cdnServerBodyLimit) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.cdnBodyReaders.release()
 	b, err := io.ReadAll(io.LimitReader(r.Body, cdnPacketMax+1))
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)

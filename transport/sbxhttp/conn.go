@@ -97,11 +97,13 @@ func (c *clientConn) Close() error {
 		c.mu.Lock()
 		reader, physical := c.reader, c.physical
 		c.mu.Unlock()
-		if reader != nil {
-			_ = reader.Close()
-		}
+		// Release the physical socket before a response body whose Close
+		// may wait for the transport to finish a blocked read/write.
 		if physical != nil {
 			_ = physical.Close()
+		}
+		if reader != nil {
+			_ = reader.Close()
 		}
 		if c.remove != nil {
 			c.remove(c)

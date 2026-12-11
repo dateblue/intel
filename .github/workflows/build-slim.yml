@@ -21,13 +21,13 @@ on:
       version:
         description: '写入二进制的版本号'
         required: false
-        default: '1.15.0-alpha16-sbxhttp-recovery-r2'
+        default: '1.15.0-alpha18-sbxhttp-recovery-r3'
         type: string
 
 env:
   CORE_REPO: https://github.com/dateblue/intel.git
   CORE_REF: ${{ inputs.core_ref || 'pqc-new' }}
-  VERSION: ${{ inputs.version || '1.15.0-alpha16-sbxhttp-recovery-r2' }}
+  VERSION: ${{ inputs.version || '1.15.0-alpha18-sbxhttp-recovery-r3' }}
   # QUIC=HY2/TUIC/HTTP3 DNS; uTLS=Reality/PQC; Naive outbound is a build-tag opt-in.
   # SB-XHTTP, TUN, Fake-IP, SOCKS, VLESS inbound/outbound and sniff override are not build-tag gated.
   BASE_TAGS: with_quic,with_utls,with_clash_api,with_naive_outbound,badlinkname,tfogo_checklinkname0
@@ -111,7 +111,7 @@ jobs:
           go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.12
           export PATH="$PATH:$(go env GOPATH)/bin"
           cd sing-box
-          go run ./cmd/internal/build_libbox -target android -platform android/arm64
+          SBXHTTP_BUILD_VERSION="$VERSION" go run ./cmd/internal/build_libbox -target android -platform android/arm64
           mkdir -p ../app/libs
           cp libbox.aar ../app/libs/libbox.aar
 
@@ -124,6 +124,13 @@ jobs:
           for k in 'tailscale.com/' 'golang.zx2c4.com/wireguard' 'cronet-go'; do
             echo "$k : $(grep -a -c -i "$k" /tmp/aar/jni/arm64-v8a/libbox.so || true)"
           done
+
+      # Keep the existing applicationId and signing key for in-place upgrades.
+      # The Android versionCode, not the Go core version, controls update ordering.
+      - name: Set private APK version
+        run: |
+          python3 sing-box/scripts/set_android_version.py version.properties "$VERSION" "$GITHUB_RUN_NUMBER"
+          cat version.properties
 
       # 6. 固定 Android Release 签名。严禁临时生成随机 keystore，避免每次 APK 签名变化。
       # 仓库 Secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
@@ -197,6 +204,10 @@ jobs:
           APKSIGNER=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)
           test -x "$APKSIGNER" || { echo '::error::Android apksigner was not found.'; exit 1; }
 
+          AAPT=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name aapt | sort -V | tail -n 1)
+          test -x "$AAPT" || { echo '::error::Android aapt was not found.'; exit 1; }
+          APK_CODE=$(sed -n 's/^VERSION_CODE=//p' version.properties)
+
           # SIGNING-FINAL-20261024-R2: Re-sign the actual distributable APK
           # with the persistent release key. This is intentionally independent
           # of whether Gradle accepted android.injected.signing.* flags.
@@ -205,6 +216,11 @@ jobs:
           apks=(app/build/outputs/apk/other/release/*arm64-v8a*.apk)
           ((${#apks[@]} > 0)) || { echo '::error::No arm64 release APK to verify/upload.'; exit 1; }
           for apk in "${apks[@]}"; do
+            package_info=$("$AAPT" dump badging "$apk" | sed -n '1p')
+            printf '%s\n' "$package_info"
+            [[ "$package_info" == *"name='io.nekohasekai.sfa'"* && "$package_info" == *"versionCode='$APK_CODE'"* && "$package_info" == *"versionName='$VERSION'"* ]] || {
+              echo '::error::Unexpected APK package or version.'; exit 1;
+            }
             signed_apk="${apk%.apk}.signed.apk"
             "$APKSIGNER" sign \
               --ks "$KEYSTORE_FILE" \
