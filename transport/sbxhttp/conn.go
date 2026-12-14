@@ -217,6 +217,11 @@ func (c *serverConn) Close() error {
 		c.closed.Store(true)
 		c.closeFn()
 		c.closeErr = interruptResponseWrite(&c.writeMu, c.setWriteDeadline)
+		// Canceling the child context does not interrupt r.Body.Read.
+		// Release blocked readers even when the H2 peer stays connected.
+		if c.reader != nil {
+			_ = c.reader.Close()
+		}
 	})
 	return c.closeErr
 }

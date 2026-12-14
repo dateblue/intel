@@ -38,6 +38,7 @@ type Server struct {
 	rawSockets       map[net.Conn]struct{}
 	reliable         bool
 	recoveryHealth   h2HealthPolicy
+	directWindow     int
 	visionInnerTLS   bool
 	privateVisionTLS *stdtls.Config
 	reliableSessions map[string]*reliableSession
@@ -66,6 +67,13 @@ func NewServer(ctx context.Context, log logger.ContextLogger, options option.V2R
 	if err != nil {
 		return nil, err
 	}
+	window, err := directReceiveWindow(options)
+	if err != nil {
+		return nil, err
+	}
+	if window > 0 {
+		log.Info("sbxhttp: direct HTTP/2 upload receive window bytes=", window)
+	}
 	path, err := cleanPath(options.Path)
 	if err != nil {
 		return nil, err
@@ -91,7 +99,7 @@ func NewServer(ctx context.Context, log logger.ContextLogger, options option.V2R
 			return nil, err
 		}
 	}
-	return &Server{ctx: ctx, logger: log, handler: handler, tlsConfig: config, path: path, rawSockets: make(map[net.Conn]struct{}), slots: make(chan struct{}, maxSockets), reliable: options.Reliable, recoveryHealth: health, visionInnerTLS: options.VisionInnerTLS, privateVisionTLS: visionConfig, reliableSessions: make(map[string]*reliableSession), reliableStop: make(chan struct{}), cdnMode: options.Mode == "cdn", cdnSessions: make(map[string]*cdnServerSession)}, nil
+	return &Server{ctx: ctx, logger: log, handler: handler, tlsConfig: config, path: path, rawSockets: make(map[net.Conn]struct{}), slots: make(chan struct{}, maxSockets), reliable: options.Reliable, recoveryHealth: health, directWindow: window, visionInnerTLS: options.VisionInnerTLS, privateVisionTLS: visionConfig, reliableSessions: make(map[string]*reliableSession), reliableStop: make(chan struct{}), cdnMode: options.Mode == "cdn", cdnSessions: make(map[string]*cdnServerSession)}, nil
 }
 func (s *Server) Network() []string                { return []string{N.NetworkTCP} }
 func (s *Server) ServePacket(net.PacketConn) error { return os.ErrInvalid }
@@ -167,19 +175,32 @@ func (s *Server) serveOne(raw net.Conn) {
 	if negotiated == "" {
 		s.logger.Debug("sbxhttp: Reality handshake verified; ALPN absent, using private HTTP/2 framing")
 	}
-	h2 := newH2Server()
-	if s.cdnMode {
-		h2.MaxConcurrentStreams = 128 // CDN splits GET downstream and POST upstream
-	} else {
-		h2.ReadIdleTimeout = s.recoveryHealth.readIdle
-		h2.PingTimeout = s.recoveryHealth.ping
-	}
-	h2.ServeConn(conn, &http2.ServeConnOpts{
+	s.sessionH2Server().ServeConn(conn, &http2.ServeConnOpts{
 		Context:    ctx,
 		Handler:    http.HandlerFunc(s.serveHTTP),
 		BaseConfig: &http.Server{ReadHeaderTimeout: C.TCPTimeout, MaxHeaderBytes: http.DefaultMaxHeaderBytes},
 	})
 }
+
+func (s *Server) sessionH2Server() *http2.Server {
+	h2 := newH2Server()
+	if s.cdnMode {
+		h2.MaxConcurrentStreams = 128
+		return h2
+	}
+	h2.ReadIdleTimeout = s.recoveryHealth.readIdle
+	h2.PingTimeout = s.recoveryHealth.ping
+	if !s.reliable {
+		// Bound a stalled physical write, never the age of a quiet stream.
+		h2.WriteByteTimeout = s.recoveryHealth.writeByte
+		if s.directWindow > 0 {
+			h2.MaxUploadBufferPerStream = int32(s.directWindow)
+			h2.MaxUploadBufferPerConnection = int32(s.directWindow)
+		}
+	}
+	return h2
+}
+
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.cdnMode {
 		s.serveCDNHTTP(w, r)

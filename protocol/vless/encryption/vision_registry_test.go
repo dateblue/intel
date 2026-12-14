@@ -17,7 +17,7 @@ func TestVisionAcceptsCommonConn(t *testing.T) {
 		t.Fatalf("Vision did not recognise VLESS Encryption: %v", err)
 	}
 	found, raw, typ, ptr := castVisionConn(wrapped)
-	if !found || raw != a || ptr == 0 {
+	if !found || raw != a || ptr == nil {
 		t.Fatalf("registry cast invalid: %v %T", found, raw)
 	}
 	f1, ok1 := typ.FieldByName("input")

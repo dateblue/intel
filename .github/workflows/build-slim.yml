@@ -21,13 +21,13 @@ on:
       version:
         description: '写入二进制的版本号'
         required: false
-        default: '1.15.0-alpha18-sbxhttp-recovery-r3'
+        default: '1.15.0-alpha18-sbxhttp-recovery-r4-rc1'
         type: string
 
 env:
   CORE_REPO: https://github.com/dateblue/intel.git
   CORE_REF: ${{ inputs.core_ref || 'pqc-new' }}
-  VERSION: ${{ inputs.version || '1.15.0-alpha18-sbxhttp-recovery-r3' }}
+  VERSION: ${{ inputs.version || '1.15.0-alpha18-sbxhttp-recovery-r4-rc1' }}
   # QUIC=HY2/TUIC/HTTP3 DNS; uTLS=Reality/PQC; Naive outbound is a build-tag opt-in.
   # SB-XHTTP, TUN, Fake-IP, SOCKS, VLESS inbound/outbound and sniff override are not build-tag gated.
   BASE_TAGS: with_quic,with_utls,with_clash_api,with_naive_outbound,badlinkname,tfogo_checklinkname0
@@ -66,6 +66,9 @@ jobs:
           test -f sing-box/transport/sbxhttp/client.go
           test -f sing-box/transport/sbxhttp/server.go
           test -f sing-box/transport/sbxhttp/conn.go
+          test -f sing-box/protocol/vless/encryption_handshake.go
+          test -f sing-box/transport/sbxhttp/direct_window.go
+          grep -Fq "github.com/sagernet/sing-vmess v0.2.9-0.20261213020719-44cfe5639813" sing-box/go.mod
           python3 sing-box/scripts/verify_slim_profile.py
 
       - name: Set up Java
@@ -316,6 +319,9 @@ jobs:
           test -f core/transport/sbxhttp/client.go
           test -f core/transport/sbxhttp/server.go
           test -f core/transport/sbxhttp/conn.go
+          test -f core/protocol/vless/encryption_handshake.go
+          test -f core/transport/sbxhttp/direct_window.go
+          grep -Fq "github.com/sagernet/sing-vmess v0.2.9-0.20261213020719-44cfe5639813" core/go.mod
           python3 core/scripts/verify_slim_profile.py
 
       - name: Set up Go
@@ -336,7 +342,7 @@ jobs:
           go test -race -count=1 -timeout=300s \
             -tags 'with_quic,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0' \
             -ldflags '-checklinkname=0' \
-            ./transport/sbxhttp ./transport/v2ray ./protocol/vless ./option
+            ./transport/sbxhttp ./transport/v2ray ./protocol/vless ./protocol/vless/encryption ./option
 
       - name: Resolve cronet-go version
         run: |

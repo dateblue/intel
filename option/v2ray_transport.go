@@ -5,6 +5,7 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/schema"
+	"github.com/sagernet/sing/common/byteformats"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badjson"
@@ -89,8 +90,12 @@ func (o V2RayTransportOptions) DescribeSchema(builder schema.Builder) (*schema.N
 }
 
 // SBXHTTP is a private sing-box-to-sing-box tunnel; not Xray-compatible.
-// All connection management settings are deliberately internal.
+// Each direct session retains its own H2 transport.
 type V2RaySBXHTTPOptions struct {
+	// Local H2 receive credit for a direct session. Client controls download,
+	// server controls upload. Omitted keeps the existing transport defaults.
+	DirectReceiveWindow *byteformats.MemoryBytes `json:"direct_receive_window,omitempty"`
+
 	CDNProtocol     string   `json:"cdn_protocol,omitempty"`     // CDN client only: h2 (default), h3, auto
 	DownConnections int      `json:"down_connections,omitempty"` // deprecated: non-zero rejected; remove this key from v0.7 configs
 	CDNIPs          []string `json:"cdn_ips,omitempty"`          // deprecated: non-empty rejected; use server to pin a single CDN edge IP

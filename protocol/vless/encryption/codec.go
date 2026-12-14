@@ -145,9 +145,11 @@ func (c *CommonConn) Read(p []byte) (int, error) {
 	}
 	c.rawInput.Reset()
 	c.rawInput.Grow(size)
-	// Retain the ciphertext backing buffer: Vision reads rawInput itself.
-	_, _ = c.rawInput.Write(make([]byte, size))
-	ciphertext := c.rawInput.Bytes()
+	// There is no read-ahead here. Reserve scratch space without publishing
+	// these bytes to Vision, which drains rawInput on transition to direct
+	// reads. Only input may hold a partial record after decryption. We do
+	// not reuse the backing array until that plaintext has been consumed.
+	ciphertext := c.rawInput.AvailableBuffer()[:size]
 	if err := readAll(c.Conn, ciphertext); err != nil {
 		return 0, err
 	}

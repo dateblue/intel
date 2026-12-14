@@ -42,6 +42,7 @@ type Client struct {
 	sessions         map[*clientConn]struct{}
 	reliable         bool
 	recoveryHealth   h2HealthPolicy
+	directWindow     int
 	logger           logger.ContextLogger
 	visionInnerTLS   bool
 	reliableSessions map[*reliableSession]struct{}
@@ -72,6 +73,10 @@ func NewClient(_ context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opts 
 	if err != nil {
 		return nil, err
 	}
+	window, err := directReceiveWindow(opts)
+	if err != nil {
+		return nil, err
+	}
 	path, err := cleanPath(opts.Path)
 	if err != nil {
 		return nil, err
@@ -83,6 +88,7 @@ func NewClient(_ context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opts 
 		tlsDialer: tls.NewDialer(dialer, config), config: config,
 		sessions: make(map[*clientConn]struct{}), reliable: opts.Reliable,
 		recoveryHealth:   health,
+		directWindow:     window,
 		visionInnerTLS:   opts.VisionInnerTLS,
 		reliableSessions: make(map[*reliableSession]struct{}),
 		cdnMode:          opts.Mode == "cdn", cdnSessions: make(map[*cdnClientConn]struct{}),
@@ -97,6 +103,9 @@ func (c *Client) SetLogger(log logger.ContextLogger) {
 	c.logger = log
 	if log == nil {
 		return
+	}
+	if c.directWindow > 0 {
+		log.Info("sbxhttp: direct HTTP/2 download receive window bytes=", c.directWindow)
 	}
 	if c.cdnMode {
 		protocol := c.cdnProtocol
@@ -135,6 +144,10 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	tr, err := newDirectTransport(c.directWindow)
+	if err != nil {
+		return nil, err
+	}
 	// VLESS uses early writes; the request must be full-duplex and must live
 	// longer than a transient per-dial context. It is explicitly cancelled on
 	// Close, handshake failure, interface update, or transport shutdown.
@@ -165,29 +178,26 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	}
 
 	// Distinct transport per logical VLESS session: no cross-stream sharing.
-	tr := &http2.Transport{
-		DialTLSContext: func(dialCtx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
-			raw, err := c.tlsDialer.DialTLSContext(dialCtx, c.serverAddr)
-			if err != nil {
-				return nil, err
-			}
-			negotiated := raw.ConnectionState().NegotiatedProtocol
-			if !privateH2ALPNAllowed(negotiated) {
-				raw.Close()
-				return nil, fmt.Errorf("sbxhttp: Reality negotiated ALPN %q instead of h2", negotiated)
-			}
-			if !conn.setPhysical(raw) {
-				raw.Close()
-				return nil, net.ErrClosed
-			}
-			return raw, nil
-		},
-		// PING runs only when no H2 frames are received. It probes a dead TCP
-		// path, without applying an idle timeout to valid VLESS streams.
-		ReadIdleTimeout:  c.recoveryHealth.readIdle,
-		PingTimeout:      c.recoveryHealth.ping,
-		WriteByteTimeout: c.recoveryHealth.writeByte,
+	tr.DialTLSContext = func(dialCtx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
+		raw, err := c.tlsDialer.DialTLSContext(dialCtx, c.serverAddr)
+		if err != nil {
+			return nil, err
+		}
+		negotiated := raw.ConnectionState().NegotiatedProtocol
+		if !privateH2ALPNAllowed(negotiated) {
+			raw.Close()
+			return nil, fmt.Errorf("sbxhttp: Reality negotiated ALPN %q instead of h2", negotiated)
+		}
+		if !conn.setPhysical(raw) {
+			raw.Close()
+			return nil, net.ErrClosed
+		}
+		return raw, nil
 	}
+	// Probe an idle path without imposing an application idle deadline.
+	tr.ReadIdleTimeout = c.recoveryHealth.readIdle
+	tr.PingTimeout = c.recoveryHealth.ping
+	tr.WriteByteTimeout = c.recoveryHealth.writeByte
 	go func() {
 		defer tr.CloseIdleConnections()
 		defer pr.Close()
