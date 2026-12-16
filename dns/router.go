@@ -1291,6 +1291,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	if err != nil {
 		return nil, err
 	}
+	response = r.r4AdaptDirectAAAA(message, response, transport)
 	if !options.DisableReverseMapping {
 		r.recordReverseMapping(message, response, transport)
 	}
@@ -1329,6 +1330,7 @@ func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQuery
 		callback(nil, err)
 		return
 	}
+	response = r.r4AdaptDirectAAAA(message, response, transport)
 	if !options.DisableReverseMapping {
 		r.recordReverseMapping(message, response, transport)
 	}
