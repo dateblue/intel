@@ -43,61 +43,134 @@ func cdnReadChunks(ctx context.Context, reader io.Reader, chunks chan<- []byte, 
 	}
 }
 
-// The pipe is closed by the owning session on cancellation. No new payloads
-// are queued after a cancelled semaphore wait; in particular, a full batch
-// cannot spin indefinitely with zero remaining room (R2 cancellation bug).
+// The server accepts a packet as soon as it is buffered, possibly well
+// before its predecessors arrive. Limiting active POSTs alone therefore
+// cannot prevent the sender from overrunning the reorder window. Bound
+// sequence distance as well, leaving half the origin window for packets
+// already acknowledged but still waiting for the application to read.
+const cdnSendWindow = cdnPacketWindow / 2
+
+type cdnUploadResult struct {
+	seq uint64
+	err error
+}
+
 func cdnBatchUploads(ctx context.Context, reader io.Reader, send func(uint64, []byte) error, fail func(error)) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	chunks := make(chan []byte)
 	consumed := make(chan struct{})
 	go cdnReadChunks(ctx, reader, chunks, consumed)
-	sem := make(chan struct{}, cdnInflight)
-	var seq uint64
-	var batch []byte
-	tick := time.NewTicker(cdnPacketInterval)
-	defer tick.Stop()
-	flush := func() bool {
-		if ctx.Err() != nil {
+
+	// The assembler alone owns all sequence and completion state. Even on
+	// shutdown every sender has a slot for its result.
+	results := make(chan cdnUploadResult, cdnInflight)
+	var acked [cdnSendWindow]bool
+	var seq, first uint64
+	var active int
+	complete := func(r cdnUploadResult) bool {
+		active--
+		if r.err != nil {
+			if ctx.Err() == nil {
+				fail(r.err)
+			}
 			return false
 		}
+		acked[r.seq%cdnSendWindow] = true
+		for first != seq && acked[first%cdnSendWindow] {
+			acked[first%cdnSendWindow] = false
+			first++
+		}
+		return true
+	}
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case r := <-results:
+			return complete(r)
+		}
+	}
+
+	// No periodic wakeups for an idle session. Arm the coalescing timer
+	// once per partial batch and never extend it on subsequent writes.
+	var batch []byte
+	var timer *time.Timer
+	var tick <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	flush := func() bool {
 		if len(batch) == 0 {
 			return true
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			return false
+		if tick != nil {
+			timer.Stop()
+			tick = nil
+		}
+		for active == cdnInflight || seq-first >= cdnSendWindow {
+			if !wait() {
+				return false
+			}
 		}
 		if ctx.Err() != nil {
-			<-sem
 			return false
 		}
 		payload, number := batch, seq
 		seq++
+		active++
 		batch = nil
 		go func() {
-			defer func() { <-sem }()
-			if err := send(number, payload); err != nil {
-				fail(err)
-			}
+			results <- cdnUploadResult{number, send(number, payload)}
 		}()
 		return true
 	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case r := <-results:
+			if !complete(r) {
+				return
+			}
 		case data, open := <-chunks:
 			if !open {
-				flush()
+				if flush() {
+					for active > 0 {
+						if !wait() {
+							return
+						}
+					}
+				}
 				return
 			}
 			for len(data) > 0 {
-				room := cdnPacketMax - len(batch)
-				n := min(len(data), room)
+				n := min(len(data), cdnPacketMax-len(batch))
+				// Avoid repeated slice growth for bulk writes without
+				// reserving 128 KiB for every tiny, isolated request.
+				if cap(batch) < len(batch)+n && len(batch)+n >= cdnReadChunkSize/2 {
+					next := make([]byte, len(batch), cdnPacketMax)
+					copy(next, batch)
+					batch = next
+				}
 				batch = append(batch, data[:n]...)
 				data = data[n:]
-				if len(batch) == cdnPacketMax && !flush() {
-					return
+				// The first small write carries the encryption hello.
+				// Its peer must reply before more data can be written.
+				if len(batch) == cdnPacketMax || (seq == 0 && len(batch) <= 16*1024) {
+					if !flush() {
+						return
+					}
+				} else if tick == nil {
+					if timer == nil {
+						timer = time.NewTimer(cdnPacketInterval)
+					} else {
+						timer.Reset(cdnPacketInterval)
+					}
+					tick = timer.C
 				}
 			}
 			select {
@@ -105,7 +178,7 @@ func cdnBatchUploads(ctx context.Context, reader io.Reader, send func(uint64, []
 			case <-ctx.Done():
 				return
 			}
-		case <-tick.C:
+		case <-tick:
 			if !flush() {
 				return
 			}

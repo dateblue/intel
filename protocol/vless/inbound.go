@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -36,17 +37,17 @@ var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
 type Inbound struct {
 	inbound.Adapter
-	ctx              context.Context
-	router           adapter.ConnectionRouterEx
-	logger           logger.ContextLogger
-	listener         *listener.Listener
-	users            []option.VLESSUser
-	service          *vless.Service[int]
-	tlsConfig        tls.ServerConfig
-	transport        adapter.V2RayServerTransport
-	references       []string
-	encryption       *VEnc.Server
-	directEncryption bool
+	ctx               context.Context
+	router            adapter.ConnectionRouterEx
+	logger            logger.ContextLogger
+	listener          *listener.Listener
+	users             []option.VLESSUser
+	service           *vless.Service[int]
+	tlsConfig         tls.ServerConfig
+	transport         adapter.V2RayServerTransport
+	references        []string
+	encryption        *VEnc.Server
+	encryptionTimeout time.Duration
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
@@ -117,7 +118,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if e != nil {
 			return nil, E.Cause(e, "parse VLESS decryption")
 		}
-		inbound.directEncryption = isDirectEncryption(options.Transport.SBXHTTPOptions)
+		inbound.encryptionTimeout = encryptionHandshakeTimeout(options.Transport.SBXHTTPOptions)
 		inbound.encryption = encryptionServer
 	}
 	var err error
@@ -227,7 +228,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		conn = tlsConn
 	}
 	if h.encryption != nil {
-		wrapped, e := runEncryptionHandshake(ctx, conn, h.directEncryption, h.encryption.Handshake)
+		wrapped, e := runEncryptionHandshake(ctx, conn, h.encryptionTimeout, h.encryption.Handshake)
 		if e != nil {
 			N.CloseOnHandshakeFailure(conn, onClose, e)
 			h.logger.ErrorContext(ctx, E.Cause(e, "VLESS decryption handshake"))

@@ -21,6 +21,18 @@ import (
 const maxRecordPlaintext = 8192
 const maxRecordCiphertext = 16640
 
+// Pool only public headers and ciphertext. Keep the additional data separate
+// from the destination passed to AEAD.Seal, including its five-byte prefix.
+type recordOutput struct {
+	header [5]byte
+	frame  []byte
+}
+
+const recordWireSize = 5 + maxRecordPlaintext + 16
+
+var recordOutputPool = sync.Pool{New: func() any { return &recordOutput{frame: make([]byte, 0, recordWireSize)} }}
+var directOutputPool = sync.Pool{New: func() any { return &recordOutput{frame: make([]byte, 0, 4*recordWireSize)} }}
+
 var maxNonce = [12]byte{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255}
 
 type recordAEAD struct {
@@ -70,20 +82,27 @@ func (r *recordAEAD) openFixed(dst, ciphertext, additional []byte) ([]byte, erro
 }
 
 func writeAll(w io.Writer, b []byte) error {
+	_, err := writeFull(w, b)
+	return err
+}
+
+func writeFull(w io.Writer, b []byte) (int, error) {
+	total := 0
 	for len(b) > 0 {
 		n, err := w.Write(b)
 		if n < 0 || n > len(b) {
-			return fmt.Errorf("invalid write length")
+			return total, fmt.Errorf("invalid write length")
 		}
+		total += n
 		b = b[n:]
 		if err != nil {
-			return err
+			return total, err
 		}
 		if n == 0 {
-			return io.ErrShortWrite
+			return total, io.ErrShortWrite
 		}
 	}
-	return nil
+	return total, nil
 }
 func readAll(r io.Reader, b []byte) error { _, err := io.ReadFull(r, b); return err }
 
@@ -96,6 +115,8 @@ type CommonConn struct {
 	net.Conn
 	tx, rx     *recordAEAD
 	txMu, rxMu sync.Mutex
+	txErr      error
+	rxHeader   [5]byte
 	// Match the exact field types of Xray/sing-box-lx SPEC 105: Vision
 	// reflectively accesses these unexported fields via the TLS registry.
 	rawInput bytes.Buffer
@@ -103,26 +124,49 @@ type CommonConn struct {
 }
 
 func (c *CommonConn) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
 	c.txMu.Lock()
 	defer c.txMu.Unlock()
+	if c.txErr != nil {
+		return 0, c.txErr
+	}
+	// Only combine records from this one Write on an independent direct
+	// carrier. No timer, no wire format change and no cross-session queue.
+	pool := &recordOutputPool
+	if len(b) > maxRecordPlaintext {
+		if _, direct := c.Conn.(interface{ DirectRecordBatching() }); direct {
+			pool = &directOutputPool
+		}
+	}
+	out := pool.Get().(*recordOutput)
+	defer pool.Put(out)
+	header := out.header[:]
+	header[0], header[1], header[2] = 23, 3, 3
 	total := 0
 	for len(b) > 0 {
-		n := len(b)
-		if n > maxRecordPlaintext {
-			n = maxRecordPlaintext
+		wire := out.frame[:0]
+		plain := 0
+		for len(b) > 0 && cap(wire)-len(wire) >= recordWireSize {
+			n := min(len(b), maxRecordPlaintext)
+			binary.BigEndian.PutUint16(header[3:], uint16(n+16))
+			wire = append(wire, header...)
+			wire = c.tx.seal(wire, b[:n], header)
+			plain += n
+			b = b[n:]
 		}
-		var header [5]byte
-		header[0], header[1], header[2] = 23, 3, 3
-		binary.BigEndian.PutUint16(header[3:], uint16(n+16))
-		sealed := c.tx.seal(nil, b[:n], header[:])
-		record := make([]byte, 5+len(sealed))
-		copy(record, header[:])
-		copy(record[5:], sealed)
-		if err := writeAll(c.Conn, record); err != nil {
-			return total, err
+		written, err := writeFull(c.Conn, wire)
+		if err != nil {
+			// A partial record breaks the byte stream. Never retry with
+			// advanced nonces. Count only fully emitted records.
+			c.txErr = err
+			if written == len(wire) {
+				return total + plain, err
+			}
+			return total + written/recordWireSize*maxRecordPlaintext, err
 		}
-		total += n
-		b = b[n:]
+		total += plain
 	}
 	return total, nil
 }
@@ -135,8 +179,8 @@ func (c *CommonConn) Read(p []byte) (int, error) {
 	if c.input.Len() > 0 {
 		return c.input.Read(p)
 	}
-	var header [5]byte
-	if err := readAll(c.Conn, header[:]); err != nil {
+	header := c.rxHeader[:]
+	if err := readAll(c.Conn, header); err != nil {
 		return 0, err
 	}
 	size := int(binary.BigEndian.Uint16(header[3:]))
@@ -153,7 +197,7 @@ func (c *CommonConn) Read(p []byte) (int, error) {
 	if err := readAll(c.Conn, ciphertext); err != nil {
 		return 0, err
 	}
-	decoded, err := c.rx.open(ciphertext[:0], ciphertext, header[:])
+	decoded, err := c.rx.open(ciphertext[:0], ciphertext, header)
 	if err != nil {
 		return 0, err
 	}

@@ -6,17 +6,28 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	VEnc "github.com/sagernet/sing-box/protocol/vless/encryption"
 )
 
 func TestEncryptionGuardScope(t *testing.T) {
-	if !isDirectEncryption(option.V2RaySBXHTTPOptions{}) ||
-		isDirectEncryption(option.V2RaySBXHTTPOptions{Mode: "cdn"}) ||
-		isDirectEncryption(option.V2RaySBXHTTPOptions{Reliable: true}) {
-		t.Fatal("guard must be limited to independent direct sessions")
+	for _, tc := range []struct {
+		opts option.V2RaySBXHTTPOptions
+		want time.Duration
+	}{
+		{option.V2RaySBXHTTPOptions{}, C.TCPTimeout},
+		{option.V2RaySBXHTTPOptions{Mode: "cdn"}, 45 * time.Second},
+		{option.V2RaySBXHTTPOptions{Mode: "cdn", CDNProtocol: "h3"}, 45 * time.Second},
+		{option.V2RaySBXHTTPOptions{Mode: "cdn", CDNProtocol: "auto"}, 45 * time.Second},
+		{option.V2RaySBXHTTPOptions{Reliable: true}, 0},
+	} {
+		if got := encryptionHandshakeTimeout(tc.opts); got != tc.want {
+			t.Errorf("timeout for %+v: got %v, want %v", tc.opts, got, tc.want)
+		}
 	}
 }
 
@@ -46,7 +57,7 @@ func TestEncryptionHandshakeInterrupt(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				_, err := runEncryptionHandshake(ctx, local, true, tc.fn)
+				_, err := runEncryptionHandshake(ctx, local, C.TCPTimeout, tc.fn)
 				done <- err
 			}()
 			select {
@@ -57,6 +68,22 @@ func TestEncryptionHandshakeInterrupt(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("stalled handshake was not interrupted")
 			}
+		})
+		t.Run("cdn-"+tc.name, func(t *testing.T) {
+			// Exercise the full CDN budget without sleeping for 45 seconds.
+			synctest.Test(t, func(t *testing.T) {
+				local, remote := net.Pipe()
+				defer local.Close()
+				defer remote.Close()
+				start := time.Now()
+				_, err := runEncryptionHandshake(t.Context(), local, cdnEncryptionHandshakeTimeout, tc.fn)
+				if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != cdnEncryptionHandshakeTimeout {
+					t.Fatalf("CDN handshake after %s: %v", time.Since(start), err)
+				}
+				if _, err := remote.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("timed out session left open: %v", err)
+				}
+			})
 		})
 	}
 }
@@ -70,7 +97,7 @@ func TestEncryptionDialCanceledAfterHeaders(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := runEncryptionHandshake(ctx, local, true, func(c net.Conn) (*VEnc.CommonConn, error) {
+		_, err := runEncryptionHandshake(ctx, local, C.TCPTimeout, func(c net.Conn) (*VEnc.CommonConn, error) {
 			close(ready)
 			_, err := c.Read(make([]byte, 1))
 			return nil, err
@@ -90,6 +117,16 @@ func TestEncryptionDialCanceledAfterHeaders(t *testing.T) {
 }
 
 func TestEncryptionEstablishedSurvivesDialCancellation(t *testing.T) {
+	for name, timeout := range map[string]time.Duration{"direct": C.TCPTimeout, "cdn": cdnEncryptionHandshakeTimeout} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testEstablishedSurvivesCancellation(t, timeout)
+			})
+		})
+	}
+}
+
+func testEstablishedSurvivesCancellation(t *testing.T, timeout time.Duration) {
 	secret, public, err := VEnc.GenerateServerConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +142,7 @@ func TestEncryptionEstablishedSurvivesDialCancellation(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(timeout + 4*time.Second)
 	if err = a.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +153,7 @@ func TestEncryptionEstablishedSurvivesDialCancellation(t *testing.T) {
 	defer cancel()
 	ch := make(chan error, 1)
 	go func() {
-		conn, e := runEncryptionHandshake(context.Background(), b, true, server.Handshake)
+		conn, e := runEncryptionHandshake(context.Background(), b, timeout, server.Handshake)
 		if e == nil {
 			var p [2]byte
 			_, e = io.ReadFull(conn, p[:])
@@ -126,11 +163,13 @@ func TestEncryptionEstablishedSurvivesDialCancellation(t *testing.T) {
 		}
 		ch <- e
 	}()
-	conn, err := runEncryptionHandshake(ctx, a, true, client.Handshake)
+	conn, err := runEncryptionHandshake(ctx, a, timeout, client.Handshake)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cancel()
+	// Advance the synctest clock beyond both original handshake timers.
+	time.Sleep(timeout + time.Second)
 	if _, err = conn.Write([]byte("ok")); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package vless
 import (
 	"context"
 	"net"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -36,18 +37,18 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	logger           logger.ContextLogger
-	dialer           N.Dialer
-	client           *vless.Client
-	serverAddr       M.Socksaddr
-	multiplexDialer  *mux.Client
-	tlsConfig        tls.Config
-	tlsDialer        tls.Dialer
-	transport        adapter.V2RayClientTransport
-	packetAddr       bool
-	encryption       *VEnc.Client
-	directEncryption bool
-	xudp             bool
+	logger            logger.ContextLogger
+	dialer            N.Dialer
+	client            *vless.Client
+	serverAddr        M.Socksaddr
+	multiplexDialer   *mux.Client
+	tlsConfig         tls.Config
+	tlsDialer         tls.Dialer
+	transport         adapter.V2RayClientTransport
+	packetAddr        bool
+	encryption        *VEnc.Client
+	encryptionTimeout time.Duration
+	xudp              bool
 }
 
 // sbxhttpTransportLogger is declared at package scope so the logger package
@@ -165,7 +166,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	if options.Encryption != "" && options.Encryption != "none" {
-		outbound.directEncryption = isDirectEncryption(options.Transport.SBXHTTPOptions)
+		outbound.encryptionTimeout = encryptionHandshakeTimeout(options.Transport.SBXHTTPOptions)
 		outbound.encryption, err = VEnc.ParseClientSpec(options.Encryption)
 		if err != nil {
 			return nil, E.Cause(err, "parse VLESS encryption")
@@ -285,7 +286,7 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 	}
 	if h.encryption != nil {
 		var wrapped *VEnc.CommonConn
-		wrapped, err = runEncryptionHandshake(ctx, conn, h.directEncryption, h.encryption.Handshake)
+		wrapped, err = runEncryptionHandshake(ctx, conn, h.encryptionTimeout, h.encryption.Handshake)
 		if err != nil {
 			_ = conn.Close()
 			return nil, E.Cause(err, "VLESS encryption handshake")
@@ -337,7 +338,7 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 		return nil, err
 	}
 	if h.encryption != nil {
-		wrapped, e := runEncryptionHandshake(ctx, conn, h.directEncryption, h.encryption.Handshake)
+		wrapped, e := runEncryptionHandshake(ctx, conn, h.encryptionTimeout, h.encryption.Handshake)
 		if e != nil {
 			_ = conn.Close()
 			return nil, E.Cause(e, "VLESS encryption packet handshake")

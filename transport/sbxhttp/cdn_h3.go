@@ -70,10 +70,7 @@ func newCDNH3Transport(c *Client) (cdnRoundTripper, func(), error) {
 				release(udp)
 				return nil, dialErr
 			}
-			go func() {
-				<-conn.Context().Done()
-				release(udp)
-			}()
+			context.AfterFunc(conn.Context(), func() { release(udp) })
 			return conn, nil
 		},
 	}

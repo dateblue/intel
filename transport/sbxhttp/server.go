@@ -24,7 +24,10 @@ import (
 
 var _ adapter.V2RayServerTransport = (*Server)(nil)
 
-const maxSockets = 512 // explicit bound, not an autoscaling / XMUX algorithm
+const (
+	maxSockets        = 512
+	directHeaderLimit = 32 << 10
+)
 
 type Server struct {
 	ctx              context.Context
@@ -80,15 +83,15 @@ func NewServer(ctx context.Context, log logger.ContextLogger, options option.V2R
 	}
 	config.SetNextProtos([]string{http2.NextProtoTLS})
 	if options.Mode == "cdn" {
-		log.Info("sbxhttp: server initialized mode=CDN-TLS-splitH2-v1 path=", path)
+		log.Info("sbxhttp: server initialized mode=CDN-TLS-splitH2-v1")
 	} else if options.Reliable {
-		log.Info("sbxhttp: server initialized mode=Replay-v2 path=", path, " required_version=", reliableVersion)
+		log.Info("sbxhttp: server initialized mode=Replay-v2", " required_version=", reliableVersion)
 	} else {
 		profile := recoveryProfileBalanced
 		if options.RecoveryProfile == recoveryProfileFast {
 			profile = recoveryProfileFast
 		}
-		log.Info("sbxhttp: server initialized mode=legacy-v1 path=", path,
+		log.Info("sbxhttp: server initialized mode=legacy-v1",
 			" vision_inner_tls=", options.VisionInnerTLS,
 			" recovery_profile=", profile)
 	}
@@ -175,10 +178,14 @@ func (s *Server) serveOne(raw net.Conn) {
 	if negotiated == "" {
 		s.logger.Debug("sbxhttp: Reality handshake verified; ALPN absent, using private HTTP/2 framing")
 	}
+	maxHeaders := http.DefaultMaxHeaderBytes
+	if !s.cdnMode && !s.reliable {
+		maxHeaders = directHeaderLimit
+	}
 	s.sessionH2Server().ServeConn(conn, &http2.ServeConnOpts{
 		Context:    ctx,
 		Handler:    http.HandlerFunc(s.serveHTTP),
-		BaseConfig: &http.Server{ReadHeaderTimeout: C.TCPTimeout, MaxHeaderBytes: http.DefaultMaxHeaderBytes},
+		BaseConfig: &http.Server{ReadHeaderTimeout: C.TCPTimeout, MaxHeaderBytes: maxHeaders},
 	})
 }
 
@@ -191,6 +198,10 @@ func (s *Server) sessionH2Server() *http2.Server {
 	h2.ReadIdleTimeout = s.recoveryHealth.readIdle
 	h2.PingTimeout = s.recoveryHealth.ping
 	if !s.reliable {
+		// HTTP/2 IdleTimeout runs only while there are NO open streams.
+		// A peer that completes TLS but never opens a request should not
+		// occupy a socket slot indefinitely. Quiet live streams are safe.
+		h2.IdleTimeout = C.TCPTimeout
 		// Bound a stalled physical write, never the age of a quiet stream.
 		h2.WriteByteTimeout = s.recoveryHealth.writeByte
 		if s.directWindow > 0 {
@@ -206,8 +217,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveCDNHTTP(w, r)
 		return
 	}
-	if r.ProtoMajor != 2 || r.Method != http.MethodPost || r.URL.Path != s.path {
-		s.logger.Debug("sbxhttp: reject HTTP request remote=", r.RemoteAddr, " proto=", r.Proto, " method=", r.Method, " path=", r.URL.Path)
+	if r.ProtoMajor != 2 || r.Method != http.MethodPost || r.URL.Path != s.path || (!s.reliable && (r.URL.RawQuery != "" || r.URL.ForceQuery)) {
+		s.logger.Debug("sbxhttp: reject HTTP request remote=", r.RemoteAddr, " proto=", r.Proto, " method=", r.Method)
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -225,13 +236,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	if err := http.NewResponseController(w).Flush(); err != nil {
+	controller := http.NewResponseController(w)
+	if err := controller.Flush(); err != nil {
 		s.logger.Debug("sbxhttp: initial Flush: ", err)
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	controller := http.NewResponseController(w)
 	conn := &serverConn{
 		reader: r.Body, writer: w,
 		flush:            controller.Flush,

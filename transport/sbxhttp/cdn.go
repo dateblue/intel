@@ -38,6 +38,10 @@ const (
 	cdnHeartbeat    = 20 * time.Second
 	cdnUplinkWait   = 30 * time.Second
 	cdnPacketWindow = 32
+	// A tick can fall just before a heartbeat becomes due, leaving up to
+	// two ticks between frames. Allow a missed heartbeat and CDN jitter.
+	cdnDownloadReadStall = 4*cdnHeartbeat + 10*time.Second
+	cdnPacketTimeout     = 20 * time.Second
 )
 
 // Downstream is framed: 4-byte BE length; zero length is a keepalive. The
@@ -112,8 +116,11 @@ type cdnClientConn struct {
 	sockets        []net.Conn
 	closed         atomic.Bool
 	closeOnce      sync.Once
+	closeErr       error // immutable once closed is published
 	readMu         sync.Mutex
 	pending        []byte
+	readTimer      *time.Timer // protected by mu, never by the blocking readMu
+	readDeadline   time.Time
 }
 
 // cdnRoundTripper is implemented by both the existing HTTP/2 and optional
@@ -299,7 +306,7 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 func (s *cdnClientConn) packetUploader(baseURL, authority string) {
 	cdnBatchUploads(s.ctx, s.uploadReader, func(seq uint64, payload []byte) error {
 		return s.sendPacket(baseURL, authority, seq, payload)
-	}, func(error) { _ = s.Close() })
+	}, s.closeWithError)
 }
 
 // A CDN can deliver the body to origin but lose the 204 acknowledgement.
@@ -323,7 +330,7 @@ func (s *cdnClientConn) sendPacket(baseURL, authority string, seq uint64, data [
 		if s.ctx.Err() != nil {
 			return s.ctx.Err()
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+		ctx, cancel := context.WithTimeout(s.ctx, cdnPacketTimeout)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, packetURL, bytes.NewReader(data))
 		if err != nil {
 			cancel()
@@ -365,7 +372,7 @@ func (s *cdnClientConn) sendPacket(baseURL, authority string, seq uint64, data [
 		case <-timer.C:
 		}
 	}
-	return last
+	return fmt.Errorf("sbxhttp CDN uplink failed after retries at seq=%d: %w", seq, last)
 }
 
 // attachDownload transfers ownership under the same mutex used by Close.
@@ -383,6 +390,62 @@ func (s *cdnClientConn) attachDownload(body io.ReadCloser) bool {
 	return true
 }
 
+// HTTP/2 PING only checks the path to the edge. Bound a blocked GET read
+// independently, including partial headers and payloads. Nothing is armed
+// while the application is not reading or is draining buffered bytes.
+type cdnDownloadReader struct{ session *cdnClientConn }
+
+func (r cdnDownloadReader) Read(p []byte) (int, error) {
+	s := r.session
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return 0, s.closeErr
+	}
+	s.readDeadline = time.Now().Add(cdnDownloadReadStall)
+	if s.readTimer == nil {
+		s.readTimer = time.AfterFunc(cdnDownloadReadStall, s.checkReadProgress)
+	}
+	body := s.download
+	s.mu.Unlock()
+	// Do not refresh the guard for an empty, error-free read. In addition
+	// to the wall-clock bound, avoid spinning on a broken response reader.
+	var n int
+	var err error
+	for empty := 0; ; empty++ {
+		n, err = body.Read(p)
+		if n != 0 || err != nil || len(p) == 0 {
+			break
+		}
+		if empty == 99 {
+			err = io.ErrNoProgress
+			break
+		}
+	}
+	s.mu.Lock()
+	s.readDeadline = time.Time{}
+	s.mu.Unlock()
+	return n, err
+}
+
+// Recheck the current deadline instead of creating/resetting a timer per
+// chunk. A previous read's tick cannot expire a later, progressing read.
+func (s *cdnClientConn) checkReadProgress() {
+	s.mu.Lock()
+	if s.closed.Load() || s.readDeadline.IsZero() {
+		s.readTimer = nil
+		s.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(s.readDeadline); remaining > 0 {
+		s.readTimer.Reset(remaining)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.closeWithError(fmt.Errorf("sbxhttp CDN downlink stalled for %s: %w", cdnDownloadReadStall, os.ErrDeadlineExceeded))
+}
+
 func (s *cdnClientConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -391,12 +454,14 @@ func (s *cdnClientConn) Read(p []byte) (int, error) {
 	defer s.readMu.Unlock()
 	for len(s.pending) == 0 {
 		if s.closed.Load() {
-			return 0, net.ErrClosed
+			return 0, s.closeErr
 		}
-		frame, err := cdnReadFrame(s.download)
+		frame, err := cdnReadFrame(cdnDownloadReader{s})
 		if err != nil {
-			_ = s.Close()
-			return 0, err
+			if !s.closed.Load() {
+				s.closeWithError(err)
+			}
+			return 0, s.closeErr
 		}
 		s.pending = frame // zero-length heartbeat never enters VLESS/ENC
 	}
@@ -406,17 +471,32 @@ func (s *cdnClientConn) Read(p []byte) (int, error) {
 }
 func (s *cdnClientConn) Write(p []byte) (int, error) {
 	if s.closed.Load() {
-		return 0, net.ErrClosed
+		return 0, s.closeErr
 	}
-	return s.uploadWriter.Write(p)
+	n, err := s.uploadWriter.Write(p)
+	if err != nil && s.closed.Load() {
+		return n, s.closeErr
+	}
+	return n, err
 }
 func (s *cdnClientConn) Close() error {
+	s.closeWithError(net.ErrClosed)
+	return nil
+}
+
+func (s *cdnClientConn) closeWithError(err error) {
 	s.closeOnce.Do(func() {
+		s.closeErr = err
 		s.closed.Store(true)
 		s.cancel()
-		_ = s.uploadWriter.CloseWithError(net.ErrClosed)
-		_ = s.uploadReader.CloseWithError(net.ErrClosed)
+		_ = s.uploadWriter.CloseWithError(err)
+		_ = s.uploadReader.CloseWithError(err)
 		s.mu.Lock()
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
+		s.readDeadline = time.Time{}
 		download := s.download
 		sockets := s.sockets
 		s.sockets = nil
@@ -433,8 +513,10 @@ func (s *cdnClientConn) Close() error {
 		s.parent.mu.Lock()
 		delete(s.parent.cdnSessions, s)
 		s.parent.mu.Unlock()
+		if s.parent.logger != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+			s.parent.logger.Debug("sbxhttp CDN session ended: ", err)
+		}
 	})
-	return nil
 }
 func (s *cdnClientConn) LocalAddr() net.Addr {
 	s.mu.Lock()
@@ -543,7 +625,11 @@ func (c *cdnServerConn) Write(b []byte) (int, error) {
 	return count, nil
 }
 func (c *cdnServerConn) heartbeat() error {
-	c.mu.Lock()
+	// A data writer is already active. Keep the handler responsive to
+	// cancellation rather than queuing a heartbeat behind a blocked Flush.
+	if !c.mu.TryLock() {
+		return nil
+	}
 	defer c.mu.Unlock()
 	if c.closed.Load() {
 		return net.ErrClosed
@@ -694,6 +780,31 @@ func (s *cdnServerSession) assemblePackets() {
 		}
 	}
 }
+
+// Each POST has its own request context, independent of the downlink GET.
+// Close just this request body on timeout or session cancellation. Go's
+// HTTP server permits concurrent Body.Close and requires it to unblock
+// Read. Join a winning cancellation before letting the handler return.
+func readCDNPacketBody(session context.Context, r *http.Request) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(r.Context(), cdnPacketTimeout)
+	defer cancel()
+	stopSession := context.AfterFunc(session, cancel)
+	defer stopSession()
+	done := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = r.Body.Close()
+	})
+	b, err := io.ReadAll(io.LimitReader(r.Body, cdnPacketMax+1))
+	if !stopClose() {
+		<-done
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return b, err
+}
+
 func (s *Server) cdnUp(w http.ResponseWriter, r *http.Request, id string, seq uint64) {
 	s.cdnMu.Lock()
 	sess := s.cdnSessions[id]
@@ -718,9 +829,17 @@ func (s *Server) cdnUp(w http.ResponseWriter, r *http.Request, id string, seq ui
 		return
 	}
 	defer s.cdnBodyReaders.release()
-	b, err := io.ReadAll(io.LimitReader(r.Body, cdnPacketMax+1))
+	b, err := readCDNPacketBody(sess.ctx, r)
 	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		switch {
+		case sess.ctx.Err() != nil:
+			http.Error(w, "unknown session", http.StatusConflict)
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+			// Already retryable by v1 clients. The sequence was not queued.
+			http.Error(w, "upload body timed out", http.StatusServiceUnavailable)
+		default:
+			http.Error(w, "bad request", http.StatusBadRequest)
+		}
 		return
 	}
 	if len(b) == 0 || len(b) > cdnPacketMax {

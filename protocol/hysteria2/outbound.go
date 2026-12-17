@@ -17,7 +17,6 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	qtls "github.com/sagernet/sing-quic"
-	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing-quic/hysteria2/realm"
 	"github.com/sagernet/sing/common"
@@ -49,6 +48,10 @@ type Outbound struct {
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
+	}
+	sendBPS, receiveBPS, err := bandwidthBytesPerSecond(options.UpMbps, options.DownMbps)
+	if err != nil {
+		return nil, err
 	}
 	tlsServerAddress, tlsOptions, err := outboundTLSOptions(options)
 	if err != nil {
@@ -141,8 +144,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ServerPorts:        options.ServerPorts,
 		HopInterval:        time.Duration(options.HopInterval),
 		HopIntervalMax:     time.Duration(options.HopIntervalMax),
-		SendBPS:            uint64(options.UpMbps * hysteria.MbpsToBps),
-		ReceiveBPS:         uint64(options.DownMbps * hysteria.MbpsToBps),
+		SendBPS:            sendBPS,
+		ReceiveBPS:         receiveBPS,
 		SalamanderPassword: salamanderPassword,
 		GeckoPassword:      geckoPassword,
 		GeckoMinPacketSize: geckoMinPacketSize,

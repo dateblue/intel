@@ -112,11 +112,11 @@ func (c *Client) SetLogger(log logger.ContextLogger) {
 		if protocol == "" {
 			protocol = "h2"
 		}
-		log.Info("sbxhttp: client initialized mode=CDN-TLS-split-v1 protocol=", protocol, " path=", c.target.Path)
+		log.Info("sbxhttp: client initialized mode=CDN-TLS-split-v1 protocol=", protocol)
 	} else if c.reliable {
-		log.Info("sbxhttp: client initialized mode=Replay-v2 path=", c.target.Path, " version=", reliableVersion)
+		log.Info("sbxhttp: client initialized mode=Replay-v2", " version=", reliableVersion)
 	} else {
-		log.Warn("sbxhttp: client initialized mode=legacy-v1 path=", c.target.Path,
+		log.Info("sbxhttp: client initialized mode=legacy-v1",
 			" vision_inner_tls=", c.visionInnerTLS,
 			" recovery_h2_read_idle=", c.recoveryHealth.readIdle,
 			" recovery_h2_ping_timeout=", c.recoveryHealth.ping,
@@ -164,7 +164,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	}
 	c.sessions[conn] = struct{}{}
 	c.mu.Unlock()
-	cancelPendingDial(ctx, conn)
+	stopDial := cancelPendingDial(ctx, conn)
 
 	req := (&http.Request{Method: http.MethodPost, URL: &c.target, Header: make(http.Header), Body: pr, ContentLength: -1}).WithContext(requestCtx)
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -194,13 +194,16 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		}
 		return raw, nil
 	}
-	// Probe an idle path without imposing an application idle deadline.
+	// This is an authenticated binary stream. Never ask the peer to
+	// compress ciphertext or transparently decompress its responses.
+	tr.DisableCompression = true
+	tr.MaxHeaderListSize = directHeaderLimit
 	tr.ReadIdleTimeout = c.recoveryHealth.readIdle
 	tr.PingTimeout = c.recoveryHealth.ping
 	tr.WriteByteTimeout = c.recoveryHealth.writeByte
 	go func() {
 		defer tr.CloseIdleConnections()
-		defer pr.Close()
+		defer stopDial()
 		timer := time.AfterFunc(handshakeTimeout, func() {
 			if conn.publish(nil, context.DeadlineExceeded) {
 				_ = conn.Close() // release only if timeout won the response race
@@ -213,16 +216,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			_ = conn.Close()
 			return
 		}
-		if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			conn.publish(nil, fmt.Errorf("sbxhttp: expected HTTP/2 200, got %s %s", resp.Proto, resp.Status))
-			_ = conn.Close()
-			return
-		}
-		conn.publish(resp.Body, nil)
-		// RoundTrip returns as soon as response headers arrive; the response
-		// body must remain open until the caller closes its net.Conn.
-		<-requestCtx.Done()
+		conn.acceptDirectResponse(resp)
 	}()
 	if c.visionInnerTLS {
 		wrapper, err := privateVisionClientTLS(ctx, conn)
@@ -238,6 +232,19 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		return wrapper, nil
 	}
 	return conn, nil
+}
+
+// RoundTrip owns the request pipe reader, including after headers arrive.
+// Keep uploading until the session closes, without parking a goroutine for
+// its entire lifetime. Close the socket before a rejected body can block.
+func (c *clientConn) acceptDirectResponse(resp *http.Response) {
+	if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
+		c.publish(nil, fmt.Errorf("sbxhttp: expected HTTP/2 200, got %s %s", resp.Proto, resp.Status))
+		_ = c.Close()
+		_ = resp.Body.Close()
+		return
+	}
+	c.publish(resp.Body, nil)
 }
 
 func (c *Client) removeSession(conn *clientConn) {

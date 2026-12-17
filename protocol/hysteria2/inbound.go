@@ -19,7 +19,6 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	qtls "github.com/sagernet/sing-quic"
-	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing-quic/hysteria2/realm"
 	"github.com/sagernet/sing/common"
@@ -49,6 +48,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.TLS == nil || !options.TLS.Enabled {
 		return nil, C.ErrTLSRequired
 	}
+	sendBPS, receiveBPS, err := bandwidthBytesPerSecond(options.UpMbps, options.DownMbps)
+	if err != nil {
+		return nil, err
+	}
 	tlsConfig, err := tls.NewServer(ctx, logger, common.PtrValueOrDefault(options.TLS))
 	if err != nil {
 		return nil, err
@@ -71,47 +74,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			return nil, E.New("unknown obfs type: ", options.Obfs.Type)
 		}
 	}
-	var masqueradeHandler http.Handler
-	if options.Masquerade != nil && options.Masquerade.Type != "" {
-		switch options.Masquerade.Type {
-		case C.Hysterai2MasqueradeTypeFile:
-			masqueradeDirectory := filemanager.BasePath(ctx, os.ExpandEnv(options.Masquerade.FileOptions.Directory))
-			_, err = filemanager.ReadDir(ctx, masqueradeDirectory)
-			if err != nil && !os.IsNotExist(err) {
-				return nil, E.Cause(err, "read masquerade directory")
-			}
-			masqueradeHandler = http.FileServer(http.Dir(masqueradeDirectory))
-		case C.Hysterai2MasqueradeTypeProxy:
-			masqueradeURL, err := url.Parse(options.Masquerade.ProxyOptions.URL)
-			if err != nil {
-				return nil, E.Cause(err, "parse masquerade URL")
-			}
-			masqueradeHandler = &httputil.ReverseProxy{
-				Rewrite: func(r *httputil.ProxyRequest) {
-					r.SetURL(masqueradeURL)
-					if !options.Masquerade.ProxyOptions.RewriteHost {
-						r.Out.Host = r.In.Host
-					}
-				},
-				ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-					w.WriteHeader(http.StatusBadGateway)
-				},
-			}
-		case C.Hysterai2MasqueradeTypeString:
-			masqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if options.Masquerade.StringOptions.StatusCode != 0 {
-					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
-				}
-				for key, values := range options.Masquerade.StringOptions.Headers {
-					for _, value := range values {
-						w.Header().Add(key, value)
-					}
-				}
-				w.Write([]byte(options.Masquerade.StringOptions.Content))
-			})
-		default:
-			return nil, E.New("unknown masquerade type: ", options.Masquerade.Type)
-		}
+	masqueradeHandler, err := newMasqueradeHandler(ctx, options.Masquerade)
+	if err != nil {
+		return nil, err
 	}
 	inbound := &Inbound{
 		Adapter: inbound.NewAdapter(C.TypeHysteria2, tag),
@@ -184,8 +149,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Context:            ctx,
 		Logger:             logger,
 		BrutalDebug:        options.BrutalDebug,
-		SendBPS:            uint64(options.UpMbps * hysteria.MbpsToBps),
-		ReceiveBPS:         uint64(options.DownMbps * hysteria.MbpsToBps),
+		SendBPS:            sendBPS,
+		ReceiveBPS:         receiveBPS,
 		SalamanderPassword: salamanderPassword,
 		GeckoPassword:      geckoPassword,
 		GeckoMinPacketSize: geckoMinPacketSize,
@@ -222,6 +187,60 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	inbound.service = hysteriaService
 	inbound.userNameList = userNameList
 	return inbound, nil
+}
+
+func newMasqueradeHandler(ctx context.Context, options *option.Hysteria2Masquerade) (http.Handler, error) {
+	if options == nil || options.Type == "" {
+		return nil, nil
+	}
+	var staticHandler http.Handler
+	switch options.Type {
+	case C.Hysterai2MasqueradeTypeFile:
+		directory := filemanager.BasePath(ctx, os.ExpandEnv(options.FileOptions.Directory))
+		_, err := filemanager.ReadDir(ctx, directory)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, E.Cause(err, "read masquerade directory")
+		}
+		staticHandler = http.FileServer(http.Dir(directory))
+	case C.Hysterai2MasqueradeTypeProxy:
+		masqueradeURL, err := url.Parse(options.ProxyOptions.URL)
+		if err != nil {
+			return nil, E.Cause(err, "parse masquerade URL")
+		}
+		return &httputil.ReverseProxy{
+			Rewrite: func(r *httputil.ProxyRequest) {
+				r.SetURL(masqueradeURL)
+				if !options.ProxyOptions.RewriteHost {
+					r.Out.Host = r.In.Host
+				}
+			},
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				w.WriteHeader(http.StatusBadGateway)
+			},
+		}, nil
+	case C.Hysterai2MasqueradeTypeString:
+		staticHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for key, values := range options.StringOptions.Headers {
+				for _, value := range values {
+					w.Header().Add(key, value)
+				}
+			}
+			if options.StringOptions.StatusCode != 0 {
+				w.WriteHeader(options.StringOptions.StatusCode)
+			}
+			_, _ = w.Write([]byte(options.StringOptions.Content))
+		})
+	default:
+		return nil, E.New("unknown masquerade type: ", options.Type)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A 2xx response to CONNECT would incorrectly acknowledge a tunnel.
+		if r.Method == http.MethodConnect {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		staticHandler.ServeHTTP(w, r)
+	}), nil
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {

@@ -30,7 +30,11 @@ func TestDirectH2WritePolicy(t *testing.T) {
 		}
 		s := &Server{recoveryHealth: policy, cdnMode: tc.cdn, reliable: tc.reliable}
 		h2 := s.sessionH2Server()
-		if h2.WriteByteTimeout != tc.want || h2.IdleTimeout != 0 {
+		var idle time.Duration
+		if !tc.cdn && !tc.reliable {
+			idle = 15 * time.Second
+		}
+		if h2.WriteByteTimeout != tc.want || h2.IdleTimeout != idle {
 			t.Errorf("%+v: WriteByteTimeout=%s IdleTimeout=%s", tc, h2.WriteByteTimeout, h2.IdleTimeout)
 		}
 	}

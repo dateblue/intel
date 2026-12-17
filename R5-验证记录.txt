@@ -1,0 +1,145 @@
+﻿SB-XHTTP R5  |  2026-12-17  |  1.15.0-alpha18-sbxhttp-recovery-r5
+基线 dateblue/intel  ec8d62570e317f6b697b42fb531a21d4d1a36046
+Go 1.27.5。Linux amd64 和 arm64 采用静态 musl，Windows amd64 采用 purego 加配套 DLL。
+精简注册脚本、重点包 go vet 和宿主 Linux amd64 低内存标签下 libbox 编译通过。未执行 Android APK 签名或实机安装。
+
+双进程回环用独立测试程序。容器禁止监听 netlink，测试时模拟网络变更监听不可用。交付版本不含该测试替换。
+三组互通测试，各 9 个模式，每个模式 4 个会话。每行字节数为该模式 4 个会话单向合计。
+总计 108 个会话，每方向 173,629,953 字节。静默及单独回退测试另计。未测公网、TUN、真实 CDN H3、Windows 或 ARM64 实机。
+微基准使用内存计数写入端，仅供观察 ENC 分配和底层调用次数。时间含宿主机调度差异，不可换算为线路带宽。
+
+【客户端 R5 → 服务端 R5】
+PASS r5 -> r5 direct: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 direct-enc: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 direct-enc-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 direct-inner-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 direct-vless-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 cdn: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 hy2: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 tuic: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r5 naive: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+
+【客户端 R4-rc2 → 服务端 R5】
+PASS r4 -> r5 direct: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 direct-enc: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 direct-enc-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 direct-inner-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 direct-vless-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 cdn: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 hy2: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 tuic: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r4 -> r5 naive: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+
+【客户端 R5 → 服务端 R4-rc2】
+PASS r5 -> r4 direct: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 direct-enc: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 direct-enc-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 direct-inner-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 direct-vless-vision: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 cdn: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 hy2: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 tuic: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+PASS r5 -> r4 naive: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+
+【静默后续传测试，原连接保持】
+PASS r5 -> r5 direct-enc: 4 sessions, 1187859 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=26s)
+
+【静默后同一连接继续读写】
+PASS r5 -> r5 cdn: 4 sessions, 1187859 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=26s)
+
+【UDP 无响应回退】
+PASS r5 -> r5 cdn-auto: 4 sessions, 6430739 payload bytes each direction, verified upstream hash and exact downstream bytes (idle=0s)
+
+【故障注入及直连生命周期，使用 Go 模拟时钟】
+=== RUN   TestCDNSlowPacketAndLostAcknowledgements
+    cdn_window_test.go:99: verified 6291456 bytes, 409=0, lost acknowledgements=2
+--- PASS: TestCDNSlowPacketAndLostAcknowledgements (1.82s)
+=== RUN   TestCDNFirstSmallWriteNoTimer
+--- PASS: TestCDNFirstSmallWriteNoTimer (0.01s)
+=== RUN   TestDirectRejectedResponseReleasesSocketFirst
+--- PASS: TestDirectRejectedResponseReleasesSocketFirst (0.00s)
+=== RUN   TestDirectPendingWriteError
+--- PASS: TestDirectPendingWriteError (0.00s)
+=== RUN   TestDirectIdlePolicyKeepsOpenStream
+--- PASS: TestDirectIdlePolicyKeepsOpenStream (0.08s)
+PASS
+ok  	github.com/sagernet/sing-box/transport/sbxhttp	3.219s
+
+【正式交付版 Linux amd64 配置检查】
+PASS actual Linux amd64 config check direct client and server
+PASS actual Linux amd64 config check direct-enc client and server
+PASS actual Linux amd64 config check cdn client and server
+PASS actual Linux amd64 config check hy2 client and server
+PASS actual Linux amd64 config check tuic client and server
+PASS actual Linux amd64 config check direct-enc-vision client and server
+PASS actual Linux amd64 config check direct-inner-vision client and server
+PASS actual Linux amd64 config check direct-vless-vision client and server
+PASS actual Linux amd64 config check naive client and server
+PASS actual Linux amd64 config check cdn-auto client and server
+
+【竞态检测，两轮，重点包】
+ok  	github.com/sagernet/sing-box/transport/sbxhttp	28.559s
+ok  	github.com/sagernet/sing-box/protocol/vless	3.070s
+ok  	github.com/sagernet/sing-box/protocol/vless/encryption	1.900s
+ok  	github.com/sagernet/sing-box/protocol/hysteria2	1.193s
+ok  	github.com/sagernet/sing-box/protocol/naive	1.084s
+ok  	github.com/sagernet/sing-box/transport/http	1.046s
+?   	github.com/sagernet/sing-box/transport/v2ray	[no test files]
+ok  	github.com/sagernet/sing-box/common/sniff	7.176s
+ok  	github.com/sagernet/sing-box/dns	2.371s
+ok  	github.com/sagernet/sing-box/option	1.314s
+
+【ENC 测试】
+ok  	github.com/sagernet/sing-box/protocol/vless/encryption	1.154s
+
+【模块校验】
+all modules verified
+
+【govulncheck，Linux amd64 Go 调用路径，未覆盖原生库】
+=== Symbol Results ===
+
+No vulnerabilities found.
+
+Your code is affected by 0 vulnerabilities.
+This scan also found 4 vulnerabilities in packages you import and 0
+vulnerabilities in modules you require, but your code doesn't appear to call
+these vulnerabilities.
+Use '-show verbose' for more details.
+
+【R4-rc2 微基准】
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/protocol/vless/encryption
+cpu: INTEL(R) XEON(R) PLATINUM 8573C
+BenchmarkDirectCarrier/2546-2         	   10000	     17908 ns/op	         1.000 writes/op	    5381 B/op	       3 allocs/op
+BenchmarkDirectCarrier/2546-2         	   14398	     11992 ns/op	         1.000 writes/op	    5381 B/op	       3 allocs/op
+BenchmarkDirectCarrier/8192-2         	   10000	     40846 ns/op	         1.000 writes/op	   18949 B/op	       3 allocs/op
+BenchmarkDirectCarrier/8192-2         	   10000	     29775 ns/op	         1.000 writes/op	   18949 B/op	       3 allocs/op
+BenchmarkDirectCarrier/65536-2        	     235	    642874 ns/op	         8.000 writes/op	  151595 B/op	      24 allocs/op
+BenchmarkDirectCarrier/65536-2        	     534	    662530 ns/op	         8.000 writes/op	  151595 B/op	      24 allocs/op
+BenchmarkDirectCarrier/131072-2       	     159	   1377333 ns/op	        16.00 writes/op	  303190 B/op	      48 allocs/op
+BenchmarkDirectCarrier/131072-2       	     177	    991236 ns/op	        16.00 writes/op	  303190 B/op	      48 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/protocol/vless/encryption	2.146s
+
+【R5 微基准】
+goos: linux
+goarch: amd64
+pkg: github.com/sagernet/sing-box/protocol/vless/encryption
+cpu: INTEL(R) XEON(R) PLATINUM 8573C
+BenchmarkDirectCarrier/2546-2         	   93289	      2104 ns/op	         1.000 writes/op	       0 B/op	       0 allocs/op
+BenchmarkDirectCarrier/2546-2         	  106693	      3635 ns/op	         1.000 writes/op	       0 B/op	       0 allocs/op
+BenchmarkDirectCarrier/8192-2         	   53372	      3376 ns/op	         1.000 writes/op	       0 B/op	       0 allocs/op
+BenchmarkDirectCarrier/8192-2         	   55712	      2823 ns/op	         1.000 writes/op	       0 B/op	       0 allocs/op
+BenchmarkDirectCarrier/65536-2        	    8350	     53717 ns/op	         2.000 writes/op	       4 B/op	       0 allocs/op
+BenchmarkDirectCarrier/65536-2        	    9100	     32822 ns/op	         2.000 writes/op	       0 B/op	       0 allocs/op
+BenchmarkDirectCarrier/131072-2       	    2168	     69279 ns/op	         4.000 writes/op	       0 B/op	       0 allocs/op
+BenchmarkDirectCarrier/131072-2       	    3399	     52045 ns/op	         4.000 writes/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/sagernet/sing-box/protocol/vless/encryption	2.073s
+
+【交付程序 SHA-256】
+26eba389108b09d31006ac3f08c9436fa381a1263049dbfca9e17fb44cb7a525  linux-amd64-musl/sing-box
+5ccd24b3dab5b362af187dbaab2a9df705e50b8a6d83a9ff2e5dc7f683353f1b  linux-arm64-musl/sing-box
+855f9f3e493cbdc35a6f0a977b5aeeb06043e49b9a01b50dc819bd0dcceedd85  windows-amd64/libcronet.dll
+f6e3db08a4e7feee1ee853d64e58d1f03482be6047d821e3c0d869f4d4754891  windows-amd64/sing-box.exe

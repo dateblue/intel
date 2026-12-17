@@ -53,10 +53,9 @@ func (c *clientConn) setPhysical(raw net.Conn) bool {
 func (c *clientConn) publish(reader io.ReadCloser, err error) bool {
 	accepted := false
 	c.once.Do(func() {
-		c.mu.Lock()
+		// Immutable after ready closes. Close also joins this sync.Once.
 		c.reader = reader
 		c.err = err
-		c.mu.Unlock()
 		accepted = true
 		close(c.ready)
 	})
@@ -66,27 +65,40 @@ func (c *clientConn) publish(reader io.ReadCloser, err error) bool {
 	return accepted
 }
 func (c *clientConn) Read(p []byte) (int, error) {
-	<-c.ready
-	c.mu.Lock()
-	reader, err := c.reader, c.err
-	c.mu.Unlock()
-	if err != nil {
-		return 0, err
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if reader == nil {
+	<-c.ready
+	if c.err != nil {
+		return 0, c.err
+	}
+	if c.reader == nil {
 		return 0, net.ErrClosed
 	}
-	n, err := reader.Read(p)
+	n, err := c.reader.Read(p)
 	if err != nil {
 		_ = c.Close()
 	}
 	return n, err
 }
 func (c *clientConn) Write(p []byte) (int, error) {
-	if c.closed.Load() {
-		return 0, net.ErrClosed
+	var n int
+	var err error = net.ErrClosed
+	if !c.closed.Load() {
+		n, err = c.write.Write(p)
 	}
-	return c.write.Write(p)
+	if err != nil {
+		// Preserve the reason for a failed early write without delaying
+		// the first payload until response headers arrive.
+		select {
+		case <-c.ready:
+			if c.err != nil {
+				return n, c.err
+			}
+		default:
+		}
+	}
+	return n, err
 }
 func (c *clientConn) Close() error {
 	c.closeOnce.Do(func() {
@@ -164,26 +176,24 @@ func (c *serverConn) Write(b []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	if len(b) == 0 {
+		return 0, nil
+	}
 	start := time.Now()
 	n, err := c.writer.Write(b)
-	writeDuration := time.Since(start)
 	c.bytesOut.Add(int64(n))
-	if c.report != nil && writeDuration >= 2*time.Second {
-		c.report("write", writeDuration, n)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
 	}
-	if err != nil {
-		return n, err
+	if err == nil {
+		err = c.flush()
 	}
-	start = time.Now()
-	err = c.flush()
-	flushDuration := time.Since(start)
-	if c.report != nil && flushDuration >= 2*time.Second {
-		c.report("flush", flushDuration, n)
+	if c.report != nil {
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			c.report("write+flush", elapsed, n)
+		}
 	}
-	if err != nil {
-		return n, err
-	}
-	return n, nil
+	return n, err
 }
 
 // interruptResponseWrite is called only after the logical connection is
@@ -237,6 +247,11 @@ func (c *serverConn) SetDeadline(time.Time) error      { return os.ErrInvalid }
 func (c *serverConn) SetReadDeadline(time.Time) error  { return os.ErrInvalid }
 func (c *serverConn) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
 func (c *serverConn) NeedAdditionalReadDeadline() bool { return true }
+
+// Allow the ENC layer to submit several complete records together to
+// these byte-stream carriers. Replay and split CDN keep their own framing.
+func (*clientConn) DirectRecordBatching() {}
+func (*serverConn) DirectRecordBatching() {}
 
 var _ net.Conn = (*clientConn)(nil)
 var _ net.Conn = (*serverConn)(nil)

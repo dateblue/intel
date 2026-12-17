@@ -100,8 +100,10 @@ for tag in ["with_quic", "with_utls", "with_naive_outbound", "with_clash_api"]:
 shared_line = next((line for line in libbox.splitlines() if line.strip().startswith('sharedTags = append(sharedTags, "with_quic"')), "")
 for tag in ["with_wireguard", "with_openvpn", "with_openconnect", "with_usbip", "with_tailscale", "with_xhttp"]:
     check(tag not in shared_line, f"unwanted libbox shared tag: {tag}")
-check("go-version: '1.27.3'" in workflow or "go-version: '1.27.4'" in workflow,
-      "CI Go 1.27 version missing")
+check(workflow.count("go-version: '1.27.5'") == 2, "R5 requires Go 1.27.5 for both build jobs")
+check(workflow.count("1.15.0-alpha18-sbxhttp-recovery-r5") == 2, "wrong R5 version")
+for flags_file in ["release/LDFLAGS", "cmd/internal/build_shared/flags.go", ".github/workflows/build-slim.yml"]:
+    check("tlssha1=1" not in source(flags_file), "legacy TLS SHA-1 enabled in " + flags_file)
 
 for path, marker in [
     ("option/tun.go", 'SniffOverrideDestination bool `json:"sniff_override_destination'),
@@ -109,8 +111,15 @@ for path, marker in [
     ("protocol/tun/inbound.go", "sniffOverrideDestination"),
 ]:
     check(marker not in source(path), f"deprecated custom sniff shim remains: {path}")
-# The clean baseline is the actual official v1.15.0-alpha.14 dependency set.
+# Guard the R5 core, including the registry ABI used by private Vision.
 mod = source("go.mod")
+for marker in ["sing-vmess v0.2.9-0.20261215040148-b26a184b5b73",
+               "sing-tun v0.9.7-0.20261215065202-9b1f375535b1",
+               "golang.org/x/net v0.65.0", "github.com/andybalholm/brotli v1.3.0"]:
+    check(marker in mod and marker in source("test/go.mod"), "incorrect R5 dependency: " + marker)
+check(source(".github/CRONET_GO_VERSION").strip()[:12] in mod, "Cronet version mismatch")
+check(source("dns/r4_direct_ipv6_adaptive.go").count("func (r *Router) r4AdaptDirectAAAA") == 1 and
+      "r.r4AdaptDirectAAAA(" in source("dns/router.go"), "Windows adaptive DNS missing")
 check("go 1.26.11" in mod and "github.com/sagernet/quic-go v0.66.0-sing-box-mod.1" in mod,
       "official alpha14 Go/QUIC dependencies missing")
 check("func (h *Inbound) References() ([]string, []string)" in source("protocol/vless/inbound.go"),

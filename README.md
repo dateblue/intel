@@ -1,3 +1,7 @@
+# SB-XHTTP R5
+
+私有精简版。升级、兼容性、依赖版本和复验方法见 [R5 升级说明](SBXHTTP-R5.md) 和 [验证记录](R5-验证记录.txt)。旧版文档仅供回顾。
+
 # sing-box
 
 The universal proxy platform.
