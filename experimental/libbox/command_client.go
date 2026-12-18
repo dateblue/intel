@@ -814,27 +814,21 @@ func (c *CommandClient) StartNetworkQualityTest(configURL string, outboundTag st
 		return failStart(err, "start network quality test")
 	}
 
-	standalone := c.standalone
-	go func() {
-		defer func() {
-			close(session.closeDone)
-			if standalone {
-				c.closeConnection()
-			}
-		}()
+	c.receiveStream(&session.streamSession, func() func() {
 		for {
 			event, recvErr := stream.Recv()
 			if recvErr != nil {
-				if session.ctx.Err() != nil {
-					return
+				return func() {
+					handler.OnError(E.Cause(recvErr, "network quality test recv").Error())
 				}
-				handler.OnError(E.Cause(recvErr, "network quality test recv").Error())
-				return
 			}
 			if event.IsFinal {
 				if event.Error != "" {
-					handler.OnError(event.Error)
-				} else {
+					return func() {
+						handler.OnError(event.Error)
+					}
+				}
+				return func() {
 					handler.OnResult(&NetworkQualityResult{
 						DownloadCapacity:         event.DownloadCapacity,
 						UploadCapacity:           event.UploadCapacity,
@@ -847,11 +841,10 @@ func (c *CommandClient) StartNetworkQualityTest(configURL string, outboundTag st
 						UploadRPMAccuracy:        event.UploadRPMAccuracy,
 					})
 				}
-				return
 			}
 			handler.OnProgress(networkQualityProgressFromGRPC(event))
 		}
-	}()
+	})
 
 	return session, nil
 }
@@ -887,27 +880,21 @@ func (c *CommandClient) StartSTUNTest(server string, outboundTag string, handler
 		return failStart(err, "start stun test")
 	}
 
-	standalone := c.standalone
-	go func() {
-		defer func() {
-			close(session.closeDone)
-			if standalone {
-				c.closeConnection()
-			}
-		}()
+	c.receiveStream(&session.streamSession, func() func() {
 		for {
 			event, recvErr := stream.Recv()
 			if recvErr != nil {
-				if session.ctx.Err() != nil {
-					return
+				return func() {
+					handler.OnError(E.Cause(recvErr, "stun test recv").Error())
 				}
-				handler.OnError(E.Cause(recvErr, "stun test recv").Error())
-				return
 			}
 			if event.IsFinal {
 				if event.Error != "" {
-					handler.OnError(event.Error)
-				} else {
+					return func() {
+						handler.OnError(event.Error)
+					}
+				}
+				return func() {
 					handler.OnResult(&STUNTestResult{
 						ExternalAddr:     event.ExternalAddr,
 						LatencyMs:        event.LatencyMs,
@@ -916,11 +903,10 @@ func (c *CommandClient) StartSTUNTest(server string, outboundTag string, handler
 						NATTypeSupported: event.NatTypeSupported,
 					})
 				}
-				return
 			}
 			handler.OnProgress(stunTestProgressFromGRPC(event))
 		}
-	}()
+	})
 
 	return session, nil
 }
@@ -947,30 +933,40 @@ func subscribeStatus[T any](c *CommandClient, session *streamSession, name strin
 		return E.Cause(err, "subscribe ", name)
 	}
 
-	standalone := c.standalone
-	go func() {
-		defer func() {
-			close(session.closeDone)
-			if standalone {
-				c.closeConnection()
-			}
-		}()
+	c.receiveStream(session, func() func() {
 		for {
 			event, recvErr := stream.Recv()
 			if recvErr != nil {
-				if session.ctx.Err() != nil {
-					return
+				if parentCtx.Err() != nil || status.Code(recvErr) == codes.NotFound || status.Code(recvErr) == codes.Unavailable {
+					return nil
 				}
-				if status.Code(recvErr) == codes.NotFound || status.Code(recvErr) == codes.Unavailable {
-					return
+				return func() {
+					onError(E.Cause(recvErr, name, " recv").Error())
 				}
-				onError(E.Cause(recvErr, name, " recv").Error())
-				return
 			}
 			onUpdate(event)
 		}
-	}()
+	})
 	return nil
+}
+
+func (c *CommandClient) receiveStream(session *streamSession, receive func() func()) {
+	standalone := c.standalone
+	go func() {
+		onEnd := receive()
+		var ended bool
+		session.closeOnce.Do(func() {
+			ended = true
+			session.cancel()
+		})
+		if standalone {
+			c.closeConnection()
+		}
+		close(session.closeDone)
+		if ended && onEnd != nil {
+			onEnd()
+		}
+	}()
 }
 
 func (c *CommandClient) SubscribeTailscaleStatus(handler TailscaleStatusHandler) (*TailscaleStatusSubscription, error) {

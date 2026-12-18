@@ -33,7 +33,8 @@ type Client struct {
 	serverAddr       M.Socksaddr
 	rawDialer        N.Dialer
 	cdnProtocol      string
-	cdnH3RetryAfter  atomic.Int64
+	cdnH3RetryAfter  time.Time // protected by mu
+	cdnEpoch         uint64    // protected by mu
 	tlsDialer        tls.Dialer
 	config           tls.Config
 	target           url.URL
@@ -177,23 +178,6 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		req.Host = name
 	}
 
-	// Distinct transport per logical VLESS session: no cross-stream sharing.
-	tr.DialTLSContext = func(dialCtx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
-		raw, err := c.tlsDialer.DialTLSContext(dialCtx, c.serverAddr)
-		if err != nil {
-			return nil, err
-		}
-		negotiated := raw.ConnectionState().NegotiatedProtocol
-		if !privateH2ALPNAllowed(negotiated) {
-			raw.Close()
-			return nil, fmt.Errorf("sbxhttp: Reality negotiated ALPN %q instead of h2", negotiated)
-		}
-		if !conn.setPhysical(raw) {
-			raw.Close()
-			return nil, net.ErrClosed
-		}
-		return raw, nil
-	}
 	// This is an authenticated binary stream. Never ask the peer to
 	// compress ciphertext or transparently decompress its responses.
 	tr.DisableCompression = true
@@ -202,18 +186,18 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	tr.PingTimeout = c.recoveryHealth.ping
 	tr.WriteByteTimeout = c.recoveryHealth.writeByte
 	go func() {
-		defer tr.CloseIdleConnections()
 		defer stopDial()
 		timer := time.AfterFunc(handshakeTimeout, func() {
 			if conn.publish(nil, context.DeadlineExceeded) {
 				_ = conn.Close() // release only if timeout won the response race
 			}
 		})
-		resp, err := tr.RoundTrip(req)
+		resp, err := c.roundTripDirect(conn, tr, req)
 		timer.Stop()
 		if err != nil {
 			conn.publish(nil, fmt.Errorf("sbxhttp: HTTP/2 request: %w", err))
 			_ = conn.Close()
+			_ = pr.Close()
 			return
 		}
 		conn.acceptDirectResponse(resp)
@@ -234,12 +218,41 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
+// A direct POST carries a live, non-replayable pipe. Give it exactly one
+// verified connection. Bypass pool acquisition, dial coalescing and HTTP
+// retries. The pending deadline owns both the handshake and the H2 preface.
+func (c *Client) roundTripDirect(conn *clientConn, tr *http2.Transport, req *http.Request) (*http.Response, error) {
+	raw, err := c.tlsDialer.DialTLSContext(req.Context(), c.serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	if !conn.setPhysical(raw) {
+		_ = raw.Close()
+		return nil, net.ErrClosed
+	}
+	if negotiated := raw.ConnectionState().NegotiatedProtocol; !privateH2ALPNAllowed(negotiated) {
+		return nil, fmt.Errorf("sbxhttp: Reality negotiated ALPN %q instead of h2", negotiated)
+	}
+	cc, err := tr.NewClientConn(raw)
+	if err != nil {
+		return nil, err
+	}
+	// clientConn owns the physical connection beyond the response headers.
+	return cc.RoundTrip(req)
+}
+
 // RoundTrip owns the request pipe reader, including after headers arrive.
 // Keep uploading until the session closes, without parking a goroutine for
 // its entire lifetime. Close the socket before a rejected body can block.
 func (c *clientConn) acceptDirectResponse(resp *http.Response) {
 	if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
 		c.publish(nil, fmt.Errorf("sbxhttp: expected HTTP/2 200, got %s %s", resp.Proto, resp.Status))
+		_ = c.Close()
+		_ = resp.Body.Close()
+		return
+	}
+	if !binaryBodyAllowed(resp.Header) {
+		c.publish(nil, errors.New("sbxhttp: unexpected response content encoding"))
 		_ = c.Close()
 		_ = resp.Body.Close()
 		return

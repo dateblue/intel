@@ -119,6 +119,12 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 	s.listener = ln
 	s.mu.Unlock()
+	// Accept and a peer stalled before the H2 preface cannot observe
+	// ctx.Done directly. One hook per listener also releases those sockets.
+	if s.ctx != nil {
+		stop := context.AfterFunc(s.ctx, func() { _ = s.Close() })
+		defer stop()
+	}
 	if s.reliable {
 		go s.sweepReliable()
 	}
@@ -202,6 +208,7 @@ func (s *Server) sessionH2Server() *http2.Server {
 		// A peer that completes TLS but never opens a request should not
 		// occupy a socket slot indefinitely. Quiet live streams are safe.
 		h2.IdleTimeout = C.TCPTimeout
+		h2.MaxReadFrameSize = directMaxFrame
 		// Bound a stalled physical write, never the age of a quiet stream.
 		h2.WriteByteTimeout = s.recoveryHealth.writeByte
 		if s.directWindow > 0 {
@@ -222,6 +229,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if !s.reliable && !binaryBodyAllowed(r.Header) {
+		http.Error(w, "unsupported content encoding", http.StatusUnsupportedMediaType)
+		return
+	}
 	if !privateVisionModeHeaderMatches(s.visionInnerTLS, r.Header.Get(privateVisionModeHeader)) {
 		s.logger.Debug("sbxhttp: reject incompatible private Vision mode remote=", r.RemoteAddr,
 			" server_enabled=", s.visionInnerTLS,
@@ -237,10 +248,6 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	controller := http.NewResponseController(w)
-	if err := controller.Flush(); err != nil {
-		s.logger.Debug("sbxhttp: initial Flush: ", err)
-		return
-	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	conn := &serverConn{
@@ -259,7 +266,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			s.logger.Debug("sbxhttp: response close deadline: ", err)
 		}
 	}()
-	done := make(chan struct{})
+	// The VLESS handler may synchronously wait for the first request.
+	// Do not wait for it to return before interrupting blocked I/O on RST.
+	stop := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+	defer stop()
+	if err := conn.flushHeaders(); err != nil {
+		s.logger.Debug("sbxhttp: initial Flush: ", err)
+		return
+	}
 	source := M.ParseSocksaddr(r.RemoteAddr)
 	var app net.Conn = conn
 	if s.visionInnerTLS {
@@ -271,14 +285,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		app = wrapped
 		s.logger.Debug("sbxhttp: private Vision TLS 1.3 ready remote=", r.RemoteAddr)
 	}
-	s.handler.NewConnectionEx(ctx, app, source, M.Socksaddr{}, N.OnceClose(func(error) { close(done) }))
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-	// Close signals cancellation before interrupting a blocked response write.
-	// The deferred finishResponse joins the writer before ServeHTTP returns.
-	_ = conn.Close()
+	// Close is idempotent. A synchronous completion also interrupts an
+	// outstanding read or write even before NewConnectionEx returns.
+	s.handler.NewConnectionEx(ctx, app, source, M.Socksaddr{}, func(error) { _ = conn.Close() })
+	<-ctx.Done()
 	s.logger.Debug("sbxhttp: session-end remote=", r.RemoteAddr, " upstream_bytes=", conn.bytesIn.Load(), " downstream_bytes=", conn.bytesOut.Load(), " error=", ctx.Err())
 }
 func (s *Server) Close() error {

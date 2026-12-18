@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline two-process smoke tests. Requires Python 3.10+, openssl and a local key generator.
 
-Example: python3 test_sbxhttp_loopback.py --client ./r5 --server ./r4 --keygen ./sb-vlessenc-keygen
+Example: python3 test_sbxhttp_loopback.py --client ./sing-box --server ./sing-box --keygen ./sb-vlessenc-keygen
 No remote address, system route, user credential or existing configuration is used.
 Optional --modes naive requires Naive outbound support and the matching Cronet library.
 Optional --modes cdn-auto checks H2 fallback behind a local UDP sink, not successful H3.
@@ -203,6 +203,8 @@ def run_mode(args, folder, target_port, origin_port, mode):
     else:
         uid = str(uuid.uuid4())
         transport = {"type": "sbxhttp", "path": "/local-test"}
+        if mode == "direct-fast":
+            transport.update(recovery_profile="fast", direct_receive_window=8 << 20)
         if mode in {"cdn", "cdn-auto"}:
             transport["mode"] = "cdn"
         inbound.update(type="vless", transport=transport, users=[{"name": "test", "uuid": uid}])
@@ -259,7 +261,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("client", "server", "keygen"):
         p.add_argument("--" + name, required=True, type=lambda path: Path(path).resolve(strict=True))
-    p.add_argument("--modes", nargs="+", choices=MODES + ["naive", "cdn-auto"], default=MODES)
+    p.add_argument("--modes", nargs="+", choices=MODES + ["naive", "cdn-auto", "direct-fast"], default=MODES)
     p.add_argument("--mib", type=int, default=6, choices=range(1, 33))
     p.add_argument("--idle", type=int, default=0, choices=range(0, 41),
                    help="Pause in the middle of the first live data stream for this many seconds.")

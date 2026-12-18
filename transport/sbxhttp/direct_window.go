@@ -9,6 +9,12 @@ import (
 	"golang.org/x/net/http2"
 )
 
+// Both endpoints advertise this SETTINGS_MAX_FRAME_SIZE on independent
+// direct sessions. It covers four 8192-byte ENC records with their overhead.
+// Go sizes its streaming upload scratch space using the peer's SETTINGS.
+// This is separate from receive credit. Never cap a CDN edge's uploads here.
+const directMaxFrame = 64 << 10
+
 // This is a per-stream upper bound on receive credit, not a rate setting.
 // Keep expansion opt-in, especially for memory-constrained clients.
 func directReceiveWindow(opts option.V2RaySBXHTTPOptions) (int, error) {
@@ -27,7 +33,7 @@ func directReceiveWindow(opts option.V2RaySBXHTTPOptions) (int, error) {
 
 func newDirectTransport(window int) (*http2.Transport, error) {
 	if window == 0 {
-		return &http2.Transport{}, nil
+		return &http2.Transport{MaxReadFrameSize: directMaxFrame}, nil
 	}
 	// Use the public HTTP2Config API, preserving the custom TLS dialer and
 	// independent H2 transport per VLESS connection.
@@ -41,5 +47,6 @@ func newDirectTransport(window int) (*http2.Transport, error) {
 		return nil, fmt.Errorf("sbxhttp: configure direct HTTP/2 receive window: %w", err)
 	}
 	tr.ConnPool = nil
+	tr.MaxReadFrameSize = directMaxFrame
 	return tr, nil
 }

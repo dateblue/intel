@@ -19,9 +19,7 @@ type streamSession struct {
 }
 
 func (s *streamSession) Close() error {
-	s.closeOnce.Do(func() {
-		s.cancel()
-	})
+	s.closeOnce.Do(s.cancel)
 	<-s.closeDone
 	return nil
 }

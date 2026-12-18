@@ -125,3 +125,56 @@ func TestNonStaticMasqueradeUnchanged(t *testing.T) {
 		t.Fatalf("proxy masquerade returned %T, %v", h, err)
 	}
 }
+
+func TestHY2RejectMissingOrDuplicatePassword(t *testing.T) {
+	for _, users := range [][]option.Hysteria2User{
+		{{Password: ""}}, {{Name: "a", Password: "sensitive"}, {Name: "b", Password: "sensitive"}},
+	} {
+		if err := validateHY2Users(users); err == nil || strings.Contains(err.Error(), "sensitive") {
+			t.Fatal("expected a credential-free error")
+		}
+	}
+	if err := validateHY2Users([]option.Hysteria2User{{Password: "one"}, {Password: "two"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHY2NoCredentialsToMasquerade(t *testing.T) {
+	h, err := newMasqueradeHandler(t.Context(), &option.Hysteria2Masquerade{
+		Type:         C.Hysterai2MasqueradeTypeProxy,
+		ProxyOptions: option.Hysteria2MasqueradeProxy{URL: "https://example.org", RewriteHost: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := httptest.NewRequest(http.MethodPost, "https://hysteria/auth", nil)
+	in.Trailer = make(http.Header)
+	in.Header.Set("Accept", "text/plain")
+	keys := []string{"Hysteria-Auth", "Hysteria-CC-RX", "Hysteria-Padding", "Hysteria-UDP", "Proxy-Authorization"}
+	for _, k := range keys {
+		in.Header.Set(k, "sensitive")
+		in.Trailer.Set(k, "sensitive")
+	}
+	out := in.Clone(t.Context())
+	h.(*httputil.ReverseProxy).Rewrite(&httputil.ProxyRequest{In: in, Out: out})
+	for _, k := range keys {
+		if out.Header.Get(k) != "" || out.Trailer.Get(k) != "" || in.Header.Get(k) != "sensitive" {
+			t.Fatalf("header handling for %s", k)
+		}
+	}
+	if out.URL.Host != "example.org" || out.Header.Get("Accept") != "text/plain" {
+		t.Fatal("lost normal proxy settings")
+	}
+}
+
+func TestHY2RejectInvalidMasquerade(t *testing.T) {
+	for _, opt := range []*option.Hysteria2Masquerade{
+		{Type: C.Hysterai2MasqueradeTypeString, StringOptions: option.Hysteria2MasqueradeString{StatusCode: 233}},
+		{Type: C.Hysterai2MasqueradeTypeProxy, ProxyOptions: option.Hysteria2MasqueradeProxy{URL: "file:///not-a-web-host"}},
+		{Type: C.Hysterai2MasqueradeTypeFile},
+	} {
+		if _, err := newMasqueradeHandler(t.Context(), opt); err == nil {
+			t.Fatal("invalid masquerade accepted")
+		}
+	}
+}

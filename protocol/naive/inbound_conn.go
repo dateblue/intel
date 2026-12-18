@@ -5,7 +5,6 @@ import (
 	"io"
 	"math/rand"
 	"net"
-	"net/http"
 	"os"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"github.com/sagernet/sing/common/baderror"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/rw"
 )
 
 const paddingCount = 8
@@ -33,6 +31,8 @@ func generatePaddingHeader() string {
 }
 
 type paddingConn struct {
+	readHeader       [3]byte
+	readHeaderN      int
 	readPadding      int
 	writePadding     int
 	readRemaining    int
@@ -40,50 +40,55 @@ type paddingConn struct {
 }
 
 func (p *paddingConn) readWithPadding(reader io.Reader, buffer []byte) (n int, err error) {
-	if p.readRemaining > 0 {
-		if len(buffer) > p.readRemaining {
-			buffer = buffer[:p.readRemaining]
-		}
-		n, err = reader.Read(buffer)
-		if err != nil {
-			return
-		}
-		p.readRemaining -= n
-		return
+	if len(buffer) == 0 {
+		return 0, nil
 	}
-	if p.paddingRemaining > 0 {
-		err = rw.SkipN(reader, p.paddingRemaining)
-		if err != nil {
+	// Each of the first eight frames has a header, payload and padding.
+	// Keep partial state across short reads, and never expose padding as data.
+	for {
+		if p.readRemaining > 0 {
+			n, err = reader.Read(buffer[:min(p.readRemaining, len(buffer))])
+			p.readRemaining -= n
+			if err == io.EOF && (p.readRemaining > 0 || p.paddingRemaining > 0) {
+				err = io.ErrUnexpectedEOF
+			}
 			return
 		}
-		p.paddingRemaining = 0
-	}
-	if p.readPadding < paddingCount {
-		var paddingHeader []byte
-		if len(buffer) >= 3 {
-			paddingHeader = buffer[:3]
-		} else {
-			paddingHeader = make([]byte, 3)
+		if p.paddingRemaining > 0 {
+			skipped, e := io.ReadFull(reader, buffer[:min(p.paddingRemaining, len(buffer))])
+			p.paddingRemaining -= skipped
+			if e == io.EOF {
+				e = io.ErrUnexpectedEOF
+			}
+			if e != nil {
+				return 0, e
+			}
+			continue
 		}
-		_, err = io.ReadFull(reader, paddingHeader)
-		if err != nil {
-			return
+		if p.readPadding >= paddingCount {
+			return reader.Read(buffer)
 		}
-		originalDataSize := int(binary.BigEndian.Uint16(paddingHeader[:2]))
-		paddingSize := int(paddingHeader[2])
-		if len(buffer) > originalDataSize {
-			buffer = buffer[:originalDataSize]
+		got, e := io.ReadFull(reader, p.readHeader[p.readHeaderN:])
+		p.readHeaderN += got
+		if e != nil {
+			if e == io.EOF && p.readHeaderN != 0 {
+				e = io.ErrUnexpectedEOF
+			}
+			return 0, e
 		}
-		n, err = reader.Read(buffer)
-		if err != nil {
-			return
-		}
+		p.readHeaderN = 0
+		p.readRemaining = int(binary.BigEndian.Uint16(p.readHeader[:2]))
+		p.paddingRemaining = int(p.readHeader[2])
 		p.readPadding++
-		p.readRemaining = originalDataSize - n
-		p.paddingRemaining = paddingSize
-		return
 	}
-	return reader.Read(buffer)
+}
+
+func writeNaiveFrame(writer io.Writer, frame []byte) error {
+	n, err := writer.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func (p *paddingConn) writeWithPadding(writer io.Writer, data []byte) (n int, err error) {
@@ -96,12 +101,12 @@ func (p *paddingConn) writeWithPadding(writer io.Writer, data []byte) (n int, er
 		header[2] = byte(paddingSize)
 		common.Must1(buffer.Write(data))
 		common.Must(buffer.WriteZeroN(paddingSize))
-		_, err = writer.Write(buffer.Bytes())
-		if err == nil {
-			n = len(data)
+		err = writeNaiveFrame(writer, buffer.Bytes())
+		if err != nil {
+			return 0, err
 		}
 		p.writePadding++
-		return
+		return len(data), nil
 	}
 	return writer.Write(data)
 }
@@ -118,13 +123,24 @@ func (p *paddingConn) writeBufferWithPadding(writer io.Writer, buffer *buf.Buffe
 		binary.BigEndian.PutUint16(header, uint16(bufferLen))
 		header[2] = byte(paddingSize)
 		common.Must(buffer.WriteZeroN(paddingSize))
+		if err := writeNaiveFrame(writer, buffer.Bytes()); err != nil {
+			return err
+		}
 		p.writePadding++
+		return nil
 	}
-	return common.Error(writer.Write(buffer.Bytes()))
+	return writeNaiveFrame(writer, buffer.Bytes())
 }
 
 func (p *paddingConn) writeChunked(writer io.Writer, data []byte) (n int, err error) {
 	for len(data) > 0 {
+		if p.writerReplaceable() {
+			written, e := writer.Write(data)
+			if e == nil && written != len(data) {
+				e = io.ErrShortWrite
+			}
+			return n + written, e
+		}
 		var chunk []byte
 		if len(data) > 65535 {
 			chunk = data[:65535]
@@ -165,7 +181,7 @@ func (p *paddingConn) writerMTU() int {
 }
 
 func (p *paddingConn) readerReplaceable() bool {
-	return p.readPadding == paddingCount
+	return p.readPadding == paddingCount && p.readRemaining == 0 && p.paddingRemaining == 0
 }
 
 func (p *paddingConn) writerReplaceable() bool {
@@ -203,7 +219,7 @@ func (c *naiveConn) WriterReplaceable() bool { return c.writerReplaceable() }
 type naiveH2Conn struct {
 	reader        io.Reader
 	writer        io.Writer
-	flusher       http.Flusher
+	flush         func() error
 	remoteAddress net.Addr
 	paddingConn
 }
@@ -216,7 +232,7 @@ func (c *naiveH2Conn) Read(p []byte) (n int, err error) {
 func (c *naiveH2Conn) Write(p []byte) (n int, err error) {
 	n, err = c.writeChunked(c.writer, p)
 	if err == nil {
-		c.flusher.Flush()
+		err = c.flush()
 	}
 	return n, wrapError(err)
 }
@@ -225,7 +241,7 @@ func (c *naiveH2Conn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
 	err := c.writeBufferWithPadding(c.writer, buffer)
 	if err == nil {
-		c.flusher.Flush()
+		err = c.flush()
 	}
 	return wrapError(err)
 }
@@ -254,4 +270,6 @@ func (c *naiveH2Conn) FrontHeadroom() int                 { return c.frontHeadro
 func (c *naiveH2Conn) RearHeadroom() int                  { return c.rearHeadroom() }
 func (c *naiveH2Conn) WriterMTU() int                     { return c.writerMTU() }
 func (c *naiveH2Conn) ReaderReplaceable() bool            { return c.readerReplaceable() }
-func (c *naiveH2Conn) WriterReplaceable() bool            { return c.writerReplaceable() }
+
+// The HTTP response still needs a flush after the padding phase.
+func (c *naiveH2Conn) WriterReplaceable() bool { return false }

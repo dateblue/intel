@@ -2,6 +2,8 @@ package sbxhttp
 
 import (
 	"context"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,4 +67,11 @@ func startHandshakeDeadline(cancel context.CancelFunc, timeout time.Duration) fu
 		access.Unlock()
 		timer.Stop()
 	}
+}
+
+// Transformed bytes cannot be part of the authenticated stream. Refuse
+// ambiguous duplicate encodings as well as encodings we did not request.
+func binaryBodyAllowed(header http.Header) bool {
+	values := header.Values("Content-Encoding")
+	return len(values) == 0 || (len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), "identity"))
 }

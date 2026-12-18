@@ -102,6 +102,9 @@ func TestDirectWindowOnWire(t *testing.T) {
 		if !ok {
 			t.Fatalf("bad first frame %T", first)
 		}
+		if size, found := settings.Value(http2.SettingMaxFrameSize); !found || size != 64<<10 {
+			t.Fatalf("client frame limit %d, present=%v", size, found)
+		}
 		actual, ok := settings.Value(http2.SettingInitialWindowSize)
 		expected := window
 		if window == 0 {

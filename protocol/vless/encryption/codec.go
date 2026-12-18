@@ -113,10 +113,10 @@ func readAll(r io.Reader, b []byte) error { _, err := io.ReadFull(r, b); return 
 // Concurrent Write calls and concurrent Read calls are serialized separately.
 type CommonConn struct {
 	net.Conn
-	tx, rx     *recordAEAD
-	txMu, rxMu sync.Mutex
-	txErr      error
-	rxHeader   [5]byte
+	tx, rx       *recordAEAD
+	txMu, rxMu   sync.Mutex
+	txErr, rxErr error
+	rxHeader     [5]byte
 	// Match the exact field types of Xray/sing-box-lx SPEC 105: Vision
 	// reflectively accesses these unexported fields via the TLS registry.
 	rawInput bytes.Buffer
@@ -176,30 +176,53 @@ func (c *CommonConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if c.rxErr != nil {
+		return 0, c.rxErr
+	}
 	if c.input.Len() > 0 {
 		return c.input.Read(p)
 	}
 	header := c.rxHeader[:]
-	if err := readAll(c.Conn, header); err != nil {
+	if n, err := io.ReadFull(c.Conn, header); err != nil {
+		// No bytes consumed: a read deadline can be reset and retried.
+		// A truncated header cannot be recovered by treating its tail as a new one.
+		if n != 0 {
+			c.rxErr = err
+		}
 		return 0, err
 	}
 	size := int(binary.BigEndian.Uint16(header[3:]))
 	if header[0] != 23 || header[1] != 3 || header[2] != 3 || size < 17 || size > maxRecordCiphertext {
-		return 0, errors.New("invalid VLESS Encryption record header")
+		c.rxErr = errors.New("invalid VLESS Encryption record header")
+		return 0, c.rxErr
 	}
-	c.rawInput.Reset()
-	c.rawInput.Grow(size)
-	// There is no read-ahead here. Reserve scratch space without publishing
-	// these bytes to Vision, which drains rawInput on transition to direct
-	// reads. Only input may hold a partial record after decryption. We do
-	// not reuse the backing array until that plaintext has been consumed.
-	ciphertext := c.rawInput.AvailableBuffer()[:size]
-	if err := readAll(c.Conn, ciphertext); err != nil {
+	// Read exactly one complete record. Vision can switch to raw traffic
+	// after it, so neither path may speculatively consume the next header.
+	// Never retain caller memory beyond the call.
+	inPlace := len(p) >= size
+	var ciphertext []byte
+	if inPlace {
+		ciphertext = p[:size]
+	} else {
+		c.rawInput.Reset()
+		c.rawInput.Grow(size)
+		ciphertext = c.rawInput.AvailableBuffer()[:size]
+	}
+	if _, err := io.ReadFull(c.Conn, ciphertext); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		c.rxErr = err
 		return 0, err
 	}
 	decoded, err := c.rx.open(ciphertext[:0], ciphertext, header)
 	if err != nil {
+		// An authentication failure is terminal, including on a subsequent Read.
+		c.rxErr = err
 		return 0, err
+	}
+	if inPlace {
+		return len(decoded), nil
 	}
 	n := copy(p, decoded)
 	if n < len(decoded) {

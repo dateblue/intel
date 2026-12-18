@@ -6,6 +6,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -26,9 +30,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c" //nolint:staticcheck
+	uotProtocol "github.com/sagernet/sing/common/uot"
 )
 
 var (
@@ -106,18 +108,25 @@ func (n *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		n.httpServer = &http.Server{
-			//nolint:staticcheck
-			Handler: h2c.NewHandler(n, &http2.Server{}),
+			Handler:           n,
+			MaxHeaderBytes:    64 << 10,
+			ReadHeaderTimeout: C.TCPTimeout,
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout:  45 * time.Second,
+				PingTimeout:      20 * time.Second,
+				WriteByteTimeout: 75 * time.Second,
+			},
 			BaseContext: func(listener net.Listener) context.Context {
 				return n.ctx
 			},
 		}
+		badhttp.ConfigureHTTP2(n.httpServer)
 		listener := net.Listener(tcpListener)
 		if n.tlsConfig != nil {
 			if len(n.tlsConfig.NextProtos()) == 0 {
-				n.tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
-			} else if !common.Contains(n.tlsConfig.NextProtos(), http2.NextProtoTLS) {
-				n.tlsConfig.SetNextProtos(append([]string{http2.NextProtoTLS}, n.tlsConfig.NextProtos()...))
+				n.tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
+			} else if !slices.Contains(n.tlsConfig.NextProtos(), "h2") {
+				n.tlsConfig.SetNextProtos(append([]string{"h2"}, n.tlsConfig.NextProtos()...))
 			}
 			listener = aTLS.NewListener(tcpListener, n.tlsConfig)
 		}
@@ -144,6 +153,24 @@ func (n *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+// Parse the port before narrowing to uint16. UoT uses two reserved
+// destinations with port zero, resolved by the UoT router after CONNECT.
+func parseCONNECTDestination(authority string) (M.Socksaddr, bool) {
+	if authority == uotProtocol.MagicAddress || authority == uotProtocol.LegacyMagicAddress {
+		return M.Socksaddr{Fqdn: authority}, true
+	}
+	host, portText, err := net.SplitHostPort(authority)
+	if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n/?#@") {
+		return M.Socksaddr{}, false
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || (port == 0 && host != uotProtocol.MagicAddress && host != uotProtocol.LegacyMagicAddress) {
+		return M.Socksaddr{}, false
+	}
+	destination := M.ParseSocksaddrHostPort(host, uint16(port)).Unwrap()
+	return destination, destination.IsValid() && !strings.Contains(destination.Fqdn, ":")
+}
+
 func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if request.Method == http.MethodGet || request.Method == http.MethodHead {
 		http.NotFound(writer, request)
@@ -168,10 +195,6 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		n.badRequest(ctx, request, E.New("authorization failed"))
 		return
 	}
-	writer.Header().Set("Padding", generatePaddingHeader())
-	writer.WriteHeader(http.StatusOK)
-	writer.(http.Flusher).Flush()
-
 	hostPort := request.Header.Get("-connect-authority")
 	if hostPort == "" {
 		hostPort = request.URL.Host
@@ -180,7 +203,19 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 	source := badhttp.SourceAddress(request)
-	destination := M.ParseSocksaddr(hostPort).Unwrap()
+	destination, valid := parseCONNECTDestination(hostPort)
+	if !valid {
+		rejectHTTP(writer, http.StatusBadRequest)
+		n.badRequest(ctx, request, E.New("invalid CONNECT destination"))
+		return
+	}
+	writer.Header().Set("Padding", generatePaddingHeader())
+	writer.WriteHeader(http.StatusOK)
+	controller := http.NewResponseController(writer)
+	if err := controller.Flush(); err != nil {
+		n.badRequest(ctx, request, E.Cause(err, "flush CONNECT response"))
+		return
+	}
 
 	if hijacker, isHijacker := writer.(http.Hijacker); isHijacker {
 		conn, reader, err := hijacker.Hijack()
@@ -204,7 +239,7 @@ func (n *Inbound) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		n.newConnection(ctx, true, &naiveH2Conn{
 			reader:        request.Body,
 			writer:        writer,
-			flusher:       writer.(http.Flusher),
+			flush:         controller.Flush,
 			remoteAddress: source,
 		}, userName, source, destination)
 	}

@@ -82,6 +82,9 @@ func (c *clientConn) Read(p []byte) (int, error) {
 	return n, err
 }
 func (c *clientConn) Write(p []byte) (int, error) {
+	if len(p) == 0 && !c.closed.Load() {
+		return 0, nil
+	}
 	var n int
 	var err error = net.ErrClosed
 	if !c.closed.Load() {
@@ -165,14 +168,33 @@ type serverConn struct {
 	report           func(stage string, duration time.Duration, transferred int)
 }
 
+func (c *serverConn) flushHeaders() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.flush()
+}
+
 func (c *serverConn) Read(b []byte) (int, error) {
 	n, err := c.reader.Read(b)
 	c.bytesIn.Add(int64(n))
+	// An upload EOF may be a half-close. Leave the response writable.
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = c.Close()
+	}
 	return n, err
 }
-func (c *serverConn) Write(b []byte) (int, error) {
+
+func (c *serverConn) Write(b []byte) (n int, err error) {
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	defer func() {
+		c.writeMu.Unlock()
+		if err != nil {
+			_ = c.Close()
+		}
+	}()
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
@@ -180,7 +202,7 @@ func (c *serverConn) Write(b []byte) (int, error) {
 		return 0, nil
 	}
 	start := time.Now()
-	n, err := c.writer.Write(b)
+	n, err = c.writer.Write(b)
 	c.bytesOut.Add(int64(n))
 	if err == nil && n != len(b) {
 		err = io.ErrShortWrite

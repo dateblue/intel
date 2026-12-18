@@ -52,6 +52,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
+	if err := validateHY2Users(options.Users); err != nil {
+		return nil, err
+	}
 	tlsConfig, err := tls.NewServer(ctx, logger, common.PtrValueOrDefault(options.TLS))
 	if err != nil {
 		return nil, err
@@ -189,6 +192,22 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
+// sing-quic indexes users by password. Never let an unset credential
+// match an empty header, or a later user silently shadow an earlier one.
+func validateHY2Users(users []option.Hysteria2User) error {
+	seen := make(map[string]int, len(users))
+	for i, user := range users {
+		if user.Password == "" {
+			return E.New("hysteria2: missing password for users[", i, "]")
+		}
+		if other, ok := seen[user.Password]; ok {
+			return E.New("hysteria2: duplicate password for users[", other, "] and users[", i, "]")
+		}
+		seen[user.Password] = i
+	}
+	return nil
+}
+
 func newMasqueradeHandler(ctx context.Context, options *option.Hysteria2Masquerade) (http.Handler, error) {
 	if options == nil || options.Type == "" {
 		return nil, nil
@@ -196,7 +215,11 @@ func newMasqueradeHandler(ctx context.Context, options *option.Hysteria2Masquera
 	var staticHandler http.Handler
 	switch options.Type {
 	case C.Hysterai2MasqueradeTypeFile:
-		directory := filemanager.BasePath(ctx, os.ExpandEnv(options.FileOptions.Directory))
+		root := os.ExpandEnv(options.FileOptions.Directory)
+		if root == "" {
+			return nil, E.New("hysteria2: empty masquerade directory")
+		}
+		directory := filemanager.BasePath(ctx, root)
 		_, err := filemanager.ReadDir(ctx, directory)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, E.Cause(err, "read masquerade directory")
@@ -207,8 +230,17 @@ func newMasqueradeHandler(ctx context.Context, options *option.Hysteria2Masquera
 		if err != nil {
 			return nil, E.Cause(err, "parse masquerade URL")
 		}
+		if (masqueradeURL.Scheme != "https" && masqueradeURL.Scheme != "http") || masqueradeURL.Hostname() == "" {
+			return nil, E.New("hysteria2: expected HTTP(S) masquerade URL with a host")
+		}
 		return &httputil.ReverseProxy{
 			Rewrite: func(r *httputil.ProxyRequest) {
+				// Rejected auth also passes through this handler. Do not send
+				// credentials or protocol metadata to an unrelated upstream.
+				for _, name := range []string{"Hysteria-Auth", "Hysteria-CC-RX", "Hysteria-Padding", "Hysteria-UDP", "Proxy-Authorization"} {
+					r.Out.Header.Del(name)
+					r.Out.Trailer.Del(name)
+				}
 				r.SetURL(masqueradeURL)
 				if !options.ProxyOptions.RewriteHost {
 					r.Out.Host = r.In.Host
@@ -219,6 +251,9 @@ func newMasqueradeHandler(ctx context.Context, options *option.Hysteria2Masquera
 			},
 		}, nil
 	case C.Hysterai2MasqueradeTypeString:
+		if code := options.StringOptions.StatusCode; code != 0 && (code < 200 || code > 599 || code == 233) {
+			return nil, E.New("hysteria2: invalid or reserved masquerade status_code")
+		}
 		staticHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for key, values := range options.StringOptions.Headers {
 				for _, value := range values {
@@ -255,7 +290,11 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	userID, _ := auth.UserFromContext[int](ctx)
+	userID, ok := auth.UserFromContext[int](ctx)
+	if !ok || userID < 0 || userID >= len(h.userNameList) {
+		N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
+		return
+	}
 	if userName := h.userNameList[userID]; userName != "" {
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
@@ -277,7 +316,11 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
-	userID, _ := auth.UserFromContext[int](ctx)
+	userID, ok := auth.UserFromContext[int](ctx)
+	if !ok || userID < 0 || userID >= len(h.userNameList) {
+		N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
+		return
+	}
 	if userName := h.userNameList[userID]; userName != "" {
 		metadata.User = userName
 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)

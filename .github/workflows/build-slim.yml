@@ -1,4 +1,4 @@
-name: Build sing-box PQC Slim + SB-XHTTP R5
+name: Build sing-box PQC Slim + SB-XHTTP R5.1
 
 # Source profile is permanent in include/registry.go and include/quic.go.
 # All five proxy families have inbound + outbound support.
@@ -21,7 +21,7 @@ on:
       version:
         description: '写入二进制的版本号'
         required: false
-        default: '1.15.0-alpha18-sbxhttp-recovery-r5'
+        default: '1.15.0-alpha18-sbxhttp-recovery-r5.1'
         type: string
 
 permissions:
@@ -29,7 +29,7 @@ permissions:
 
 env:
   CORE_REF: ${{ inputs.core_ref || github.sha }}
-  VERSION: ${{ inputs.version || '1.15.0-alpha18-sbxhttp-recovery-r5' }}
+  VERSION: ${{ inputs.version || '1.15.0-alpha18-sbxhttp-recovery-r5.1' }}
   # QUIC=HY2/TUIC/HTTP3 DNS; uTLS=Reality/PQC; Naive outbound is a build-tag opt-in.
   # SB-XHTTP, TUN, Fake-IP, SOCKS, VLESS inbound/outbound and sniff override are not build-tag gated.
   BASE_TAGS: with_quic,with_utls,with_clash_api,with_naive_outbound,badlinkname,tfogo_checklinkname0
@@ -351,7 +351,19 @@ jobs:
           go test -mod=readonly -race -count=1 -timeout=300s \
             -tags 'with_quic,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0' \
             -ldflags '-checklinkname=0' \
-            ./transport/sbxhttp ./transport/v2ray ./protocol/vless ./protocol/vless/encryption ./option ./protocol/hysteria2 ./protocol/naive ./transport/http ./dns ./common/sniff
+            ./transport/sbxhttp ./transport/v2ray ./protocol/vless ./protocol/vless/encryption \
+            ./option ./protocol/hysteria2 ./protocol/naive ./transport/http ./dns ./common/sniff \
+            ./protocol/tun ./common/dialer ./common/sourceaddr ./route/rule ./experimental/libbox
+
+      - name: Prepare loopback key generator on runner
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          cd core
+          go build -mod=readonly -trimpath -buildvcs=false -ldflags=-checklinkname=0 \
+            -o "$RUNNER_TEMP/sb-vlessenc-keygen" ./cmd/sb-vlessenc-keygen
 
       - name: Resolve cronet-go version
         run: |
@@ -440,18 +452,23 @@ jobs:
           fi
           echo 'PASS: no ELF interpreter or shared library dependencies'
 
-      # ---------------- Windows: purego 需要随附 libcronet.dll ----------------
-      - name: Fetch libcronet.dll
-        if: matrix.cgo == '0'
+      - name: Verify direct and fallback modes on Linux amd64
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        timeout-minutes: 7
         run: |
-          set -xeuo pipefail
-          LIB="lib/windows_${{ matrix.goarch }}/libcronet.dll"
-          git clone --filter=blob:none --no-checkout https://github.com/sagernet/cronet-go.git "$RUNNER_TEMP/cronet-go-lib"
-          cd "$RUNNER_TEMP/cronet-go-lib"
-          git sparse-checkout set --no-cone "/$LIB"
-          git checkout "$CRONET_GO_VERSION"
-          cp "$LIB" "$GITHUB_WORKSPACE/dist/"
-          test -s "$GITHUB_WORKSPACE/dist/libcronet.dll"
+          set -euo pipefail
+          bin="$GITHUB_WORKSPACE/dist/sing-box"
+          "$bin" version
+          suite=(python3 core/scripts/test_sbxhttp_loopback.py --client "$bin" --server "$bin" --keygen "$RUNNER_TEMP/sb-vlessenc-keygen")
+          "${suite[@]}" --jobs 2 --mib 4 --modes direct direct-fast direct-enc direct-enc-vision direct-inner-vision direct-vless-vision hy2 tuic naive cdn cdn-auto
+          "${suite[@]}" --jobs 2 --mib 1 --idle 26 --modes direct-enc cdn
+
+      - name: Verify and stage Windows Cronet DLL
+        if: matrix.goos == 'windows'
+        run: |
+          set -euo pipefail
+          python3 core/scripts/stage_cronet_windows.py "${{ matrix.goarch }}" dist
+          test -s dist/libcronet.dll
 
       - name: Package
         run: |
@@ -461,6 +478,7 @@ jobs:
           cp dist/* "pkg/${NAME}/"
           git -C core rev-parse HEAD > "pkg/${NAME}/source-commit.txt"
           if [ -f core/LICENSE ]; then cp core/LICENSE "pkg/${NAME}/"; fi
+          (cd "pkg/${NAME}" && sha256sum ./* > SHA256SUMS)
           ls -l "pkg/${NAME}"
           cd pkg
           if [ "${{ matrix.archive }}" = "zip" ]; then

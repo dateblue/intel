@@ -79,7 +79,8 @@ func init() {
 		}
 
 		h3Server := &http3.Server{
-			Handler: handler,
+			Handler:        handler,
+			MaxHeaderBytes: 64 << 10,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				conn.SetCongestionControl(congestionControl(conn))
 				return log.ContextWithNewID(ctx)

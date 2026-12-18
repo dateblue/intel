@@ -26,18 +26,18 @@ import (
 
 	"github.com/sagernet/sing-box/common/tls"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/net/http2"
 )
 
 const (
-	cdnWireVersion  = "1"
-	cdnPreamble     = "SBX1"
-	cdnMaxFrame     = 32 * 1024
-	cdnSessionLimit = 128
-	cdnHeartbeat    = 20 * time.Second
-	cdnUplinkWait   = 30 * time.Second
-	cdnPacketWindow = 32
+	cdnWireVersion         = "1"
+	cdnPreamble            = "SBX1"
+	cdnMaxFrame            = 32 * 1024
+	cdnResponseHeaderLimit = 64 << 10
+	cdnSessionLimit        = 128
+	cdnHeartbeat           = 20 * time.Second
+	cdnUplinkWait          = 30 * time.Second
+	cdnPacketWindow        = 32
 	// A tick can fall just before a heartbeat becomes due, leaving up to
 	// two ticks between frames. Allow a missed heartbeat and CDN jitter.
 	cdnDownloadReadStall = 4*cdnHeartbeat + 10*time.Second
@@ -49,6 +49,12 @@ const (
 // VLESS payload encryption.
 func cdnReadFrame(r io.Reader) ([]byte, error) {
 	var head [4]byte
+	return readCDNFrameInto(r, &head, nil)
+}
+
+// Reuse at most one bounded frame per session. Only the readMu owner calls
+// this with retained storage, after the previous frame is fully consumed.
+func readCDNFrameInto(r io.Reader, head *[4]byte, storage []byte) ([]byte, error) {
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return nil, err
 	}
@@ -59,9 +65,12 @@ func cdnReadFrame(r io.Reader) ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	b := make([]byte, n)
-	_, err := io.ReadFull(r, b)
-	return b, err
+	if cap(storage) < int(n) {
+		storage = make([]byte, n)
+	}
+	frame := storage[:n]
+	_, err := io.ReadFull(r, frame)
+	return frame, err
 }
 
 func cdnWriteFrame(w io.Writer, b []byte) error {
@@ -119,6 +128,8 @@ type cdnClientConn struct {
 	closeErr       error // immutable once closed is published
 	readMu         sync.Mutex
 	pending        []byte
+	frameHeader    [4]byte
+	frameStorage   []byte
 	readTimer      *time.Timer // protected by mu, never by the blocking readMu
 	readDeadline   time.Time
 }
@@ -130,38 +141,66 @@ type cdnRoundTripper interface {
 	CloseIdleConnections()
 }
 
+// Keep part of a short caller deadline available for the H2 fallback.
+func cdnProbeBudget(ctx context.Context) time.Duration {
+	limit := 2500 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		return max(0, min(limit, time.Until(deadline)/2))
+	}
+	return limit
+}
+
 func (c *Client) dialCDN(ctx context.Context) (net.Conn, error) {
+	c.mu.Lock()
+	epoch, retryAfter := c.cdnEpoch, c.cdnH3RetryAfter
+	c.mu.Unlock()
 	switch c.cdnProtocol {
 	case "", "h2":
-		return c.dialCDNProtocol(ctx, "h2")
+		return c.dialCDNProtocol(ctx, "h2", epoch)
 	case "h3":
-		return c.dialCDNProtocol(ctx, "h3")
+		return c.dialCDNProtocol(ctx, "h3", epoch)
 	case "auto":
 		// An office that filters UDP/443 must not pay a QUIC timeout on
 		// every new proxy connection. Circuit-break H3 for two minutes.
-		if time.Now().UnixNano() >= c.cdnH3RetryAfter.Load() {
-			h3Ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			conn, err := c.dialCDNProtocol(h3Ctx, "h3")
+		if !time.Now().Before(retryAfter) {
+			h3Ctx, cancel := context.WithTimeout(ctx, cdnProbeBudget(ctx))
+			conn, err := c.dialCDNProtocol(h3Ctx, "h3", epoch)
 			cancel() // session owns a detached lifetime after successful dial
-			if err == nil {
-				c.cdnH3RetryAfter.Store(0)
-				return conn, nil
-			}
-			if ctx.Err() != nil {
+			if err != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			c.cdnH3RetryAfter.Store(time.Now().Add(2 * time.Minute).UnixNano())
+			// A stale probe must neither poison a new network's cooldown
+			// nor recreate a session that Reset just closed.
+			c.mu.Lock()
+			stale := epoch != c.cdnEpoch || c.closed.Load()
+			if !stale {
+				if err == nil {
+					c.cdnH3RetryAfter = time.Time{}
+				} else {
+					c.cdnH3RetryAfter = time.Now().Add(2 * time.Minute)
+				}
+			}
+			c.mu.Unlock()
+			if stale {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return nil, net.ErrClosed
+			}
+			if err == nil {
+				return conn, nil
+			}
 			if c.logger != nil {
 				c.logger.Debug("sbxhttp CDN: H3 dial failed; backing off to H2: ", err)
 			}
 		}
-		return c.dialCDNProtocol(ctx, "h2")
+		return c.dialCDNProtocol(ctx, "h2", epoch)
 	default:
 		return nil, fmt.Errorf("sbxhttp CDN: unsupported protocol %q", c.cdnProtocol)
 	}
 }
 
-func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn, error) {
+func (c *Client) dialCDNProtocol(ctx context.Context, protocol string, epoch uint64) (net.Conn, error) {
 	if c.closed.Load() {
 		return nil, net.ErrClosed
 	}
@@ -187,6 +226,8 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 		session.protoMajor = 3
 	} else {
 		h2 := &http2.Transport{
+			DisableCompression: true,
+			MaxHeaderListSize:  cdnResponseHeaderLimit,
 			DialTLSContext: func(dialCtx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
 				raw, dialErr := c.tlsDialer.DialTLSContext(dialCtx, c.serverAddr)
 				if dialErr != nil {
@@ -223,7 +264,7 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 	// Register the fully initialized session before starting RoundTrip. Close
 	// and network Reset must also cancel a dial waiting for response headers.
 	c.mu.Lock()
-	if c.closed.Load() {
+	if c.closed.Load() || epoch != c.cdnEpoch {
 		c.mu.Unlock()
 		_ = session.Close()
 		return nil, net.ErrClosed
@@ -256,7 +297,7 @@ func (c *Client) dialCDNProtocol(ctx context.Context, protocol string) (net.Conn
 			deliver(result{err: err})
 			return
 		}
-		if resp.StatusCode != http.StatusOK || resp.ProtoMajor != session.protoMajor || resp.Header.Get("X-SBXHTTP-CDN") != cdnWireVersion {
+		if resp.StatusCode != http.StatusOK || resp.ProtoMajor != session.protoMajor || resp.Header.Get("X-SBXHTTP-CDN") != cdnWireVersion || !binaryBodyAllowed(resp.Header) {
 			_ = resp.Body.Close()
 			deliver(result{err: fmt.Errorf("sbxhttp CDN downlink rejected: %s", resp.Status)})
 			return
@@ -345,8 +386,13 @@ func (s *cdnClientConn) sendPacket(baseURL, authority string, seq uint64, data [
 			// H2/H3 can abandon an error response stream without closing the
 			// session transport. Do not drain an arbitrarily long CDN error body.
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusNoContent && resp.ProtoMajor == s.protoMajor {
+			if resp.StatusCode == http.StatusNoContent {
 				cancel()
+				// The origin already returns its version on every ACK. A bare
+				// 204 from an intermediary must not advance the send window.
+				if resp.ProtoMajor != s.protoMajor || resp.Header.Get("X-SBXHTTP-CDN") != cdnWireVersion {
+					return fmt.Errorf("sbxhttp CDN packet %d: invalid acknowledgement", seq)
+				}
 				return nil
 			}
 			// Authentication/WAF/upgrade errors should surface immediately.
@@ -456,14 +502,17 @@ func (s *cdnClientConn) Read(p []byte) (int, error) {
 		if s.closed.Load() {
 			return 0, s.closeErr
 		}
-		frame, err := cdnReadFrame(cdnDownloadReader{s})
+		frame, err := readCDNFrameInto(cdnDownloadReader{s}, &s.frameHeader, s.frameStorage)
 		if err != nil {
 			if !s.closed.Load() {
 				s.closeWithError(err)
 			}
 			return 0, s.closeErr
 		}
-		s.pending = frame // zero-length heartbeat never enters VLESS/ENC
+		if len(frame) != 0 {
+			s.frameStorage = frame[:0]
+			s.pending = frame
+		} // zero-length heartbeat never enters VLESS/ENC
 	}
 	n := copy(p, s.pending)
 	s.pending = s.pending[n:]
@@ -540,6 +589,8 @@ func (*cdnClientConn) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
 func (*cdnClientConn) NeedAdditionalReadDeadline() bool { return true }
 func (c *Client) cdnReset() {
 	c.mu.Lock()
+	c.cdnEpoch++
+	c.cdnH3RetryAfter = time.Time{}
 	items := make([]*cdnClientConn, 0, len(c.cdnSessions))
 	for x := range c.cdnSessions {
 		items = append(items, x)
@@ -593,6 +644,20 @@ type cdnServerConn struct {
 	closeOnce        sync.Once
 	closeErr         error
 	lastWrite        time.Time
+}
+
+func (c *cdnServerConn) startDownload() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	if n, err := io.WriteString(c.writer, cdnPreamble); err != nil {
+		return err
+	} else if n != len(cdnPreamble) {
+		return io.ErrShortWrite
+	}
+	return c.flush()
 }
 
 func (c *cdnServerConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
@@ -670,7 +735,7 @@ func (*cdnServerConn) NeedAdditionalReadDeadline() bool { return true }
 func (s *Server) serveCDNHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.ProtoMajor != 2 || r.Header.Get("X-SBXHTTP-CDN") != cdnWireVersion || r.URL.RawQuery != "" {
+	if r.ProtoMajor != 2 || r.Header.Get("X-SBXHTTP-CDN") != cdnWireVersion || r.URL.RawQuery != "" || r.URL.ForceQuery || !binaryBodyAllowed(r.Header) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -725,24 +790,22 @@ func (s *Server) cdnDown(w http.ResponseWriter, r *http.Request, id string) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-SBXHTTP-CDN", cdnWireVersion)
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write([]byte(cdnPreamble)); err != nil {
-		return
-	}
-	if err := controller.Flush(); err != nil {
+	// A peer cancellation must also interrupt the initial flush and a
+	// heartbeat flush, both of which run on the HTTP handler goroutine.
+	stop := context.AfterFunc(r.Context(), sess.Close)
+	defer stop()
+	if err := conn.startDownload(); err != nil {
 		return
 	}
 	ticker := time.NewTicker(cdnHeartbeat)
 	defer ticker.Stop()
 	timeout := time.NewTimer(cdnUplinkWait)
 	defer timeout.Stop()
-	done := make(chan struct{})
 	source := M.ParseSocksaddr(r.RemoteAddr)
 	go sess.assemblePackets()
-	go s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, N.OnceClose(func(error) { close(done) }))
+	go s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, func(error) { sess.Close() })
 	for {
 		select {
-		case <-done:
-			return
 		case <-ctx.Done():
 			return
 		case <-timeout.C:
@@ -817,6 +880,21 @@ func (s *Server) cdnUp(w http.ResponseWriter, r *http.Request, id string, seq ui
 		http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// Ack only a sequence already received in full. Another request which
+	// merely started reading has no slot in pending and cannot cause an
+	// early ACK. Retain the second check below for simultaneous first copies.
+	sess.packetMu.Lock()
+	_, buffered := sess.pending[seq]
+	duplicate := seq < sess.next || buffered
+	sess.packetMu.Unlock()
+	if duplicate {
+		if sess.ctx.Err() != nil {
+			http.Error(w, "unknown session", http.StatusConflict)
+			return
+		}
+		writeCDNAck(w)
+		return
+	}
 	// Keep concurrent request-body allocations bounded independently of
 	// the reorder window. Never hold the packet mutex across body reads.
 	if !sess.bodyReaders.acquire(cdnSessionBodyLimit) {
@@ -872,6 +950,10 @@ func (s *Server) cdnUp(w http.ResponseWriter, r *http.Request, id string, seq ui
 	}
 	sess.upStarted.Store(true)
 	sess.packetMu.Unlock()
+	writeCDNAck(w)
+}
+
+func writeCDNAck(w http.ResponseWriter) {
 	w.Header().Set("X-SBXHTTP-CDN", cdnWireVersion)
 	w.WriteHeader(http.StatusNoContent)
 }

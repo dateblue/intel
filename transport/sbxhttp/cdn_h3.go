@@ -49,9 +49,10 @@ func newCDNH3Transport(c *Client) (cdnRoundTripper, func(), error) {
 		}
 	}
 	tr := &http3.Transport{
-		TLSClientConfig:    clientTLS,
-		QUICConfig:         quicConfig,
-		DisableCompression: true,
+		TLSClientConfig:        clientTLS,
+		QUICConfig:             quicConfig,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: cdnResponseHeaderLimit,
 		Dial: func(ctx context.Context, _ string, _ *stdtls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			udp, dialErr := c.rawDialer.DialContext(ctx, N.NetworkUDP, c.serverAddr)
 			if dialErr != nil {
