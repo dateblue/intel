@@ -93,7 +93,7 @@ func (o V2RayTransportOptions) DescribeSchema(builder schema.Builder) (*schema.N
 // Each direct session retains its own H2 transport.
 type V2RaySBXHTTPOptions struct {
 	// Local H2 receive credit for a direct session. Client controls download,
-	// server controls upload. Omitted keeps the existing transport defaults.
+	// server controls upload. Omit for bounded client adaptation and a 4 MiB server window.
 	DirectReceiveWindow *byteformats.MemoryBytes `json:"direct_receive_window,omitempty"`
 
 	CDNProtocol     string   `json:"cdn_protocol,omitempty"`     // CDN client only: h2 (default), h3, auto

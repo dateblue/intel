@@ -16,7 +16,7 @@ import (
 const directMaxFrame = 64 << 10
 
 // This is a per-stream upper bound on receive credit, not a rate setting.
-// Keep expansion opt-in, especially for memory-constrained clients.
+// Explicit values override the bounded client hint for bulk downloads.
 func directReceiveWindow(opts option.V2RaySBXHTTPOptions) (int, error) {
 	if opts.DirectReceiveWindow == nil {
 		return 0, nil

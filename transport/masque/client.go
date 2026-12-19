@@ -164,7 +164,12 @@ func (c *Client) loop() {
 
 func (c *Client) connect() (bool, error) {
 	dialCtx, cancelDial := context.WithTimeout(c.ctx, C.TCPTimeout)
-	stream, err := c.httpClient.OpenTunnel(dialCtx, upgradeToken, c.template.Expand())
+	request, err := transportHTTP.NewClientTunnelRequest(upgradeToken, c.template.Expand(), "extended")
+	if err != nil {
+		cancelDial()
+		return false, err
+	}
+	stream, err := c.httpClient.OpenTunnel(dialCtx, request)
 	cancelDial()
 	if err != nil {
 		return false, err

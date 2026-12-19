@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sagernet/sing/common/pipe"
 )
 
 func cleanPath(value string) (string, error) {
@@ -25,7 +27,11 @@ func cleanPath(value string) (string, error) {
 // clientConn is an early-write net.Conn backed by a bidirectional H2 request.
 // Close never waits for a blocked Write/Flush, preventing a second deadlock.
 type clientConn struct {
-	write     *io.PipeWriter
+	sample    directSample
+	write     io.WriteCloser
+	read      directRead
+	progress  directProgress
+	stalled   atomic.Bool
 	cancel    context.CancelFunc
 	remove    func(*clientConn)
 	ready     chan struct{}
@@ -38,8 +44,8 @@ type clientConn struct {
 	closed    atomic.Bool
 }
 
-func newClientConn(pw *io.PipeWriter, cancel context.CancelFunc, remove func(*clientConn)) *clientConn {
-	return &clientConn{write: pw, cancel: cancel, remove: remove, ready: make(chan struct{})}
+func newClientConn(pw io.WriteCloser, cancel context.CancelFunc, remove func(*clientConn)) *clientConn {
+	return &clientConn{write: pw, cancel: cancel, remove: remove, ready: make(chan struct{}), read: directRead{deadline: pipe.MakeDeadline(), done: make(chan struct{})}}
 }
 func (c *clientConn) setPhysical(raw net.Conn) bool {
 	c.mu.Lock()
@@ -64,33 +70,19 @@ func (c *clientConn) publish(reader io.ReadCloser, err error) bool {
 	}
 	return accepted
 }
-func (c *clientConn) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	<-c.ready
-	if c.err != nil {
-		return 0, c.err
-	}
-	if c.reader == nil {
-		return 0, net.ErrClosed
-	}
-	n, err := c.reader.Read(p)
-	if err != nil {
-		_ = c.Close()
-	}
-	return n, err
-}
 func (c *clientConn) Write(p []byte) (int, error) {
 	if len(p) == 0 && !c.closed.Load() {
 		return 0, nil
 	}
 	var n int
-	var err error = net.ErrClosed
+	var err error = c.closedError()
 	if !c.closed.Load() {
 		n, err = c.write.Write(p)
 	}
 	if err != nil {
+		if c.stalled.Load() {
+			return n, os.ErrDeadlineExceeded
+		}
 		// Preserve the reason for a failed early write without delaying
 		// the first payload until response headers arrive.
 		select {
@@ -106,10 +98,13 @@ func (c *clientConn) Write(p []byte) (int, error) {
 func (c *clientConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
-		c.publish(nil, net.ErrClosed)
+		c.progress.stop()
+		c.publish(nil, c.closedError())
+		close(c.read.done)
 		c.cancel()
-		_ = c.write.CloseWithError(net.ErrClosed)
+		_ = c.write.Close()
 		c.mu.Lock()
+		c.read.deadline.Set(time.Time{})
 		reader, physical := c.reader, c.physical
 		c.mu.Unlock()
 		// Release the physical socket before a response body whose Close
@@ -142,18 +137,12 @@ func (c *clientConn) RemoteAddr() net.Addr {
 	}
 	return &net.TCPAddr{}
 }
-func (c *clientConn) SetDeadline(t time.Time) error      { return os.ErrInvalid }
-func (c *clientConn) SetReadDeadline(t time.Time) error  { return os.ErrInvalid }
-func (c *clientConn) SetWriteDeadline(t time.Time) error { return os.ErrInvalid }
-
-// The upstream reader may be a streaming HTTP response without a native
-// deadline. sing-box should use its additional read-deadline mechanism.
-func (c *clientConn) NeedAdditionalReadDeadline() bool { return true }
 
 // serverConn passes request bytes to VLESS and VLESS writes back to H2.
 // Serializing writes keeps http.ResponseWriter safe. Close signals cancellation
 // and interrupts an active HTTP/2 write before the handler joins that writer.
 type serverConn struct {
+	progress         directProgress
 	reader           io.ReadCloser
 	writer           io.Writer
 	flush            func() error
@@ -174,6 +163,8 @@ func (c *serverConn) flushHeaders() error {
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
+	c.progress.begin()
+	defer c.progress.end()
 	return c.flush()
 }
 
@@ -202,13 +193,27 @@ func (c *serverConn) Write(b []byte) (n int, err error) {
 		return 0, nil
 	}
 	start := time.Now()
-	n, err = c.writer.Write(b)
-	c.bytesOut.Add(int64(n))
-	if err == nil && n != len(b) {
-		err = io.ErrShortWrite
+	for len(b) > 0 {
+		part := b[:min(len(b), directMaxFrame)]
+		c.progress.begin()
+		written, writeErr := c.writer.Write(part)
+		c.progress.end()
+		n += written
+		c.bytesOut.Add(int64(written))
+		if writeErr != nil {
+			err = writeErr
+			break
+		}
+		if written != len(part) {
+			err = io.ErrShortWrite
+			break
+		}
+		b = b[written:]
 	}
 	if err == nil {
+		c.progress.begin()
 		err = c.flush()
+		c.progress.end()
 	}
 	if c.report != nil {
 		if elapsed := time.Since(start); elapsed >= 2*time.Second {
@@ -247,6 +252,7 @@ func finishResponseWrite(mu *sync.Mutex, setDeadline func(time.Time) error, clos
 func (c *serverConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		c.progress.stop()
 		c.closeFn()
 		c.closeErr = interruptResponseWrite(&c.writeMu, c.setWriteDeadline)
 		// Canceling the child context does not interrupt r.Body.Read.

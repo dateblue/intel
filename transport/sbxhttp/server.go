@@ -257,10 +257,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		closeFn:          cancel,
 		report: func(stage string, elapsed time.Duration, transferred int) {
 			// A Write/Flush was actually pending, unlike a quiet stream.
-			// Do not automatically kill it: a slow recipient may be valid.
+			// Log slow writes well before the no-progress guard fires.
 			s.logger.Debug("sbxhttp: slow-", stage, " remote=", r.RemoteAddr, " duration=", elapsed, " bytes=", transferred)
 		},
 	}
+	conn.progress.limit = s.recoveryHealth.writeByte
+	conn.progress.abort = func() { _ = conn.Close() }
 	defer func() {
 		if err := conn.finishResponse(); err != nil {
 			s.logger.Debug("sbxhttp: response close deadline: ", err)

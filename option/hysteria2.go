@@ -24,7 +24,7 @@ type Hysteria2InboundOptions struct {
 	InboundTLSOptionsContainer
 	QUICOptions
 	Masquerade  *Hysteria2Masquerade   `json:"masquerade,omitempty"`
-	BBRProfile  string                 `json:"bbr_profile,omitempty" enum:"standard,conservative,aggressive"`
+	BBRProfile  string                 `json:"bbr_profile,omitempty" enum:"standard,conservative,aggressive,bbr3,bbrv3"`
 	BrutalDebug bool                   `json:"brutal_debug,omitempty"`
 	Realm       *Hysteria2InboundRealm `json:"realm,omitempty"`
 }
@@ -217,7 +217,7 @@ type Hysteria2OutboundOptions struct {
 	Network        NetworkList            `json:"network,omitempty"`
 	OutboundTLSOptionsContainer
 	QUICOptions
-	BBRProfile          string          `json:"bbr_profile,omitempty" enum:"standard,conservative,aggressive"`
+	BBRProfile          string          `json:"bbr_profile,omitempty" enum:"standard,conservative,aggressive,bbr3,bbrv3"`
 	BrutalDebug         bool            `json:"brutal_debug,omitempty"`
 	DisableChromeParrot bool            `json:"disable_chrome_parrot,omitempty"`
 	Realm               *Hysteria2Realm `json:"realm,omitempty"`

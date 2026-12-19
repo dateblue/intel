@@ -3639,6 +3639,9 @@
             "on_demand": {
               "type": "boolean"
             },
+            "connection_rotation_interval": {
+              "$ref": "#/$defs/Duration"
+            },
             "idle_timeout": {
               "$ref": "#/$defs/Duration"
             },
@@ -5266,6 +5269,9 @@
         "headers": {
           "$ref": "#/$defs/HTTPHeader"
         },
+        "connection_rotation_interval": {
+          "$ref": "#/$defs/Duration"
+        },
         "tls": {
           "$ref": "#/$defs/OutboundTLSOptions"
         },
@@ -5438,6 +5444,9 @@
             },
             "headers": {
               "$ref": "#/$defs/HTTPHeader"
+            },
+            "connection_rotation_interval": {
+              "$ref": "#/$defs/Duration"
             },
             "tls": {
               "$ref": "#/$defs/OutboundTLSOptions"
@@ -6936,7 +6945,9 @@
               "enum": [
                 "standard",
                 "conservative",
-                "aggressive"
+                "aggressive",
+                "bbr3",
+                "bbrv3"
               ]
             },
             "brutal_debug": {
@@ -8169,7 +8180,9 @@
               "enum": [
                 "cubic",
                 "new_reno",
-                "bbr"
+                "bbr",
+                "bbr3",
+                "bbrv3"
               ]
             },
             "auth_timeout": {
@@ -11889,6 +11902,9 @@
             "disable_version_fallback": {
               "type": "boolean"
             },
+            "connection_rotation_interval": {
+              "$ref": "#/$defs/Duration"
+            },
             "idle_timeout": {
               "$ref": "#/$defs/Duration"
             },
@@ -12416,7 +12432,9 @@
               "enum": [
                 "standard",
                 "conservative",
-                "aggressive"
+                "aggressive",
+                "bbr3",
+                "bbrv3"
               ]
             },
             "brutal_debug": {
@@ -12610,7 +12628,10 @@
                 "reno"
               ]
             },
-            "quic_session_receive_window": {
+            "tls": {
+              "$ref": "#/$defs/OutboundTLSOptions"
+            },
+            "connection_receive_window": {
               "anyOf": [
                 {
                   "type": "integer",
@@ -12621,8 +12642,20 @@
                 }
               ]
             },
-            "tls": {
-              "$ref": "#/$defs/OutboundTLSOptions"
+            "connection_rotation_interval": {
+              "$ref": "#/$defs/Duration"
+            },
+            "quic_session_receive_window": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "deprecated": true
             }
           },
           "required": [
@@ -14310,7 +14343,9 @@
               "enum": [
                 "cubic",
                 "new_reno",
-                "bbr"
+                "bbr",
+                "bbr3",
+                "bbrv3"
               ]
             },
             "udp_relay_mode": {
@@ -16622,6 +16657,9 @@
                         "headers": {
                           "$ref": "#/$defs/HTTPHeader"
                         },
+                        "connection_rotation_interval": {
+                          "$ref": "#/$defs/Duration"
+                        },
                         "tls": {
                           "$ref": "#/$defs/OutboundTLSOptions"
                         },
@@ -16803,6 +16841,9 @@
                           },
                           "headers": {
                             "$ref": "#/$defs/HTTPHeader"
+                          },
+                          "connection_rotation_interval": {
+                            "$ref": "#/$defs/Duration"
                           },
                           "tls": {
                             "$ref": "#/$defs/OutboundTLSOptions"
@@ -18186,6 +18227,60 @@
             },
             "headers": {
               "$ref": "#/$defs/HTTPHeader"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "sbxhttp"
+            },
+            "path": {
+              "type": "string"
+            },
+            "mode": {
+              "enum": [
+                "",
+                "cdn"
+              ]
+            },
+            "reliable": {
+              "type": "boolean"
+            },
+            "vision_inner_tls": {
+              "type": "boolean"
+            },
+            "recovery_profile": {
+              "enum": [
+                "",
+                "balanced",
+                "fast"
+              ]
+            },
+            "cdn_protocol": {
+              "enum": [
+                "",
+                "auto",
+                "h2",
+                "h3"
+              ]
+            },
+            "direct_receive_window": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1048576,
+                  "maximum": 16777216
+                },
+                {
+                  "type": "string"
+                }
+              ]
             }
           },
           "required": [

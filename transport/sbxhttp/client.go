@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,7 +33,10 @@ type Client struct {
 	rawDialer        N.Dialer
 	cdnProtocol      string
 	cdnH3RetryAfter  time.Time // protected by mu
-	cdnEpoch         uint64    // protected by mu
+	cdnH3Ready       bool
+	cdnH3Probing     bool
+	cdnH3Generation  uint64
+	cdnEpoch         uint64 // protected by mu
 	tlsDialer        tls.Dialer
 	config           tls.Config
 	target           url.URL
@@ -44,6 +46,7 @@ type Client struct {
 	reliable         bool
 	recoveryHealth   h2HealthPolicy
 	directWindow     int
+	credit           directCredit
 	logger           logger.ContextLogger
 	visionInnerTLS   bool
 	reliableSessions map[*reliableSession]struct{}
@@ -145,16 +148,18 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr, err := newDirectTransport(c.directWindow)
-	if err != nil {
-		return nil, err
-	}
+	handshakeDeadline := time.Now().Add(handshakeTimeout)
 	// VLESS uses early writes; the request must be full-duplex and must live
 	// longer than a transient per-dial context. It is explicitly cancelled on
 	// Close, handshake failure, interface update, or transport shutdown.
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	pr, pw := io.Pipe()
+	pr, pw := net.Pipe()
 	conn := newClientConn(pw, cancel, c.removeSession)
+	conn.progress.limit = c.recoveryHealth.writeByte
+	conn.progress.abort = func() {
+		conn.stalled.Store(true)
+		_ = conn.Close()
+	}
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
@@ -163,11 +168,18 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		pw.Close()
 		return nil, net.ErrClosed
 	}
+	window := c.reserveWindow(conn, time.Now())
 	c.sessions[conn] = struct{}{}
 	c.mu.Unlock()
+	tr, err := newDirectTransport(window)
+	if err != nil {
+		_ = conn.Close()
+		_ = pr.Close()
+		return nil, err
+	}
 	stopDial := cancelPendingDial(ctx, conn)
 
-	req := (&http.Request{Method: http.MethodPost, URL: &c.target, Header: make(http.Header), Body: pr, ContentLength: -1}).WithContext(requestCtx)
+	req := (&http.Request{Method: http.MethodPost, URL: &c.target, Header: make(http.Header), Body: &directUpload{pr, &conn.progress}, ContentLength: -1}).WithContext(requestCtx)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Cache-Control", "no-store")
 	if c.visionInnerTLS {
@@ -187,7 +199,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	tr.WriteByteTimeout = c.recoveryHealth.writeByte
 	go func() {
 		defer stopDial()
-		timer := time.AfterFunc(handshakeTimeout, func() {
+		timer := time.AfterFunc(time.Until(handshakeDeadline), func() {
 			if conn.publish(nil, context.DeadlineExceeded) {
 				_ = conn.Close() // release only if timeout won the response race
 			}
@@ -238,7 +250,13 @@ func (c *Client) roundTripDirect(conn *clientConn, tr *http2.Transport, req *htt
 		return nil, err
 	}
 	// clientConn owns the physical connection beyond the response headers.
-	return cc.RoundTrip(req)
+	started := time.Now()
+	resp, err := cc.RoundTrip(req)
+	if err == nil && conn.sample.owner != nil {
+		conn.sample.start = time.Now()
+		conn.sample.headers = conn.sample.start.Sub(started)
+	}
+	return resp, err
 }
 
 // RoundTrip owns the request pipe reader, including after headers arrive.
@@ -262,6 +280,9 @@ func (c *clientConn) acceptDirectResponse(resp *http.Response) {
 
 func (c *Client) removeSession(conn *clientConn) {
 	c.mu.Lock()
+	if _, active := c.sessions[conn]; active && conn.sample.window > directBaseCredit {
+		c.credit.extra -= conn.sample.window - directBaseCredit
+	}
 	delete(c.sessions, conn)
 	c.mu.Unlock()
 }
@@ -271,6 +292,9 @@ func (c *Client) removeSession(conn *clientConn) {
 // it must not mark the Client permanently closed.
 func (c *Client) Reset() {
 	c.mu.Lock()
+	c.credit.epoch++
+	c.credit.next = 0
+	c.credit.until = time.Time{}
 	sessions := make([]*clientConn, 0, len(c.sessions))
 	for s := range c.sessions {
 		sessions = append(sessions, s)

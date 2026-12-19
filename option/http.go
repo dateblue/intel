@@ -28,17 +28,18 @@ type QUICOptions struct {
 }
 
 type _HTTPClientOptions struct {
-	Tag                     string               `json:"tag,omitempty"`
-	Engine                  string               `json:"engine,omitempty" enum:"go,apple"`
-	Version                 int                  `json:"version,omitempty" enum:"0,1,2,3"`
-	DisableVersionFallback  bool                 `json:"disable_version_fallback,omitempty"`
-	Headers                 badoption.HTTPHeader `json:"headers,omitempty"`
-	HTTP2Options            HTTP2Options         `json:"-"`
-	HTTP3Options            QUICOptions          `json:"-"`
-	DefaultOutbound         bool                 `json:"-"`
-	DisableEmptyDirectCheck bool                 `json:"-"`
-	ResolveOnDetour         bool                 `json:"-"`
-	DirectResolver          bool                 `json:"-"`
+	Tag                        string               `json:"tag,omitempty"`
+	Engine                     string               `json:"engine,omitempty" enum:"go,apple"`
+	Version                    int                  `json:"version,omitempty" enum:"0,1,2,3"`
+	DisableVersionFallback     bool                 `json:"disable_version_fallback,omitempty"`
+	ConnectionRotationInterval badoption.Duration   `json:"connection_rotation_interval,omitempty"`
+	Headers                    badoption.HTTPHeader `json:"headers,omitempty"`
+	HTTP2Options               HTTP2Options         `json:"-"`
+	HTTP3Options               QUICOptions          `json:"-"`
+	DefaultOutbound            bool                 `json:"-"`
+	DisableEmptyDirectCheck    bool                 `json:"-"`
+	ResolveOnDetour            bool                 `json:"-"`
+	DirectResolver             bool                 `json:"-"`
 	OutboundTLSOptionsContainer
 	DialerOptions
 }

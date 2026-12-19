@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/common/dialer"
@@ -14,7 +15,26 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+type versionFallback struct {
+	fallbackAccess    sync.RWMutex
+	fallbackAuthority map[string]struct{}
+	brokenAccess      sync.Mutex
+	broken            map[string]http3BrokenEntry
+}
+
+type http3BrokenEntry struct {
+	until   time.Time
+	backoff time.Duration
+}
+
+func newVersionFallback() *versionFallback {
+	return &versionFallback{fallbackAuthority: make(map[string]struct{}), broken: make(map[string]http3BrokenEntry)}
+}
+
 func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, options option.HTTPClientOptions) (*ManagedTransport, error) {
+	if options.ConnectionRotationInterval < 0 || (options.ConnectionRotationInterval != 0 && (options.Version == 1 || options.Engine == C.TLSEngineApple)) {
+		return nil, E.New("connection_rotation_interval requires HTTP/2 or HTTP/3 with the Go engine")
+	}
 	rawDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:                 ctx,
 		Options:                 options.DialerOptions,
@@ -51,7 +71,7 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 			detour:          options.Detour,
 			domainResolver:  domainResolver,
 			defaultOutbound: options.DefaultOutbound,
-			factory: func() (innerTransport, error) {
+			factory: func(*versionFallback) (innerTransport, error) {
 				return newAppleTransport(ctx, logger, rawDialer, options)
 			},
 		}, nil
@@ -73,28 +93,28 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 	if err != nil {
 		return nil, err
 	}
-	inner, err := newTransport(rawDialer, baseTLSConfig, options)
-	if err != nil {
-		return nil, err
-	}
 	managedTransport := &ManagedTransport{
-		cheapRebuild:    cheapRebuild,
-		dialer:          rawDialer,
-		headers:         headers,
-		host:            host,
-		tag:             tag,
-		detour:          options.Detour,
-		domainResolver:  domainResolver,
-		defaultOutbound: options.DefaultOutbound,
-		factory: func() (innerTransport, error) {
-			return newTransport(rawDialer, baseTLSConfig, options)
+		cheapRebuild:     cheapRebuild,
+		rotationInterval: time.Duration(options.ConnectionRotationInterval),
+		allowFallback:    !options.DisableVersionFallback,
+		dialer:           rawDialer,
+		headers:          headers,
+		host:             host,
+		tag:              tag,
+		detour:           options.Detour,
+		domainResolver:   domainResolver,
+		defaultOutbound:  options.DefaultOutbound,
+		factory: func(fallback *versionFallback) (innerTransport, error) {
+			return newTransport(rawDialer, baseTLSConfig, options, fallback)
 		},
 	}
-	managedTransport.epoch.Store(&transportEpoch{transport: inner})
+	if err := managedTransport.rebuild(nil); err != nil {
+		return nil, err
+	}
 	return managedTransport, nil
 }
 
-func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.HTTPClientOptions) (innerTransport, error) {
+func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.HTTPClientOptions, fallback *versionFallback) (innerTransport, error) {
 	version := options.Version
 	if version == 0 {
 		version = 2
@@ -112,7 +132,7 @@ func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.H
 		if options.DisableVersionFallback {
 			transport, err = newHTTP2Transport(rawDialer, baseTLSConfig, options.HTTP2Options)
 		} else {
-			transport, err = newHTTP2FallbackTransport(rawDialer, baseTLSConfig, options.HTTP2Options)
+			transport, err = newHTTP2FallbackTransport(rawDialer, baseTLSConfig, options.HTTP2Options, fallback)
 		}
 	case 3:
 		if baseTLSConfig != nil {
@@ -125,11 +145,11 @@ func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.H
 			transport, err = newHTTP3Transport(rawDialer, baseTLSConfig, options.HTTP3Options)
 		} else {
 			var h2Fallback innerTransport
-			h2Fallback, err = newHTTP2FallbackTransport(rawDialer, baseTLSConfig, options.HTTP2Options)
+			h2Fallback, err = newHTTP2FallbackTransport(rawDialer, baseTLSConfig, options.HTTP2Options, fallback)
 			if err != nil {
 				return nil, err
 			}
-			transport, err = newHTTP3FallbackTransport(rawDialer, baseTLSConfig, h2Fallback, options.HTTP3Options, fallbackDelay)
+			transport, err = newHTTP3FallbackTransport(rawDialer, baseTLSConfig, h2Fallback, options.HTTP3Options, fallbackDelay, fallback)
 		}
 	default:
 		return nil, E.New("unknown HTTP version: ", version)

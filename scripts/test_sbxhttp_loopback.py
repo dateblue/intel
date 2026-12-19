@@ -165,8 +165,8 @@ def launch(binary, folder, name, config):
 
 
 def run_mode(args, folder, target_port, origin_port, mode):
-    proxy_port = free_port(mode in ("hy2", "tuic"))
-    cfg = {"enabled": True, "server_name": SNI, "alpn": ["h3" if mode in ("hy2", "tuic") else "h2"]}
+    proxy_port = free_port(mode in ("hy2", "tuic", "hy2-bbr3", "tuic-bbr3"))
+    cfg = {"enabled": True, "server_name": SNI, "alpn": ["h3" if mode in ("hy2", "tuic", "hy2-bbr3", "tuic-bbr3") else "h2"]}
     inbound = {"listen": HOST, "listen_port": proxy_port, "tag": "tunnel",
                "tls": cfg.copy()}
     outbound = {"server": HOST, "server_port": proxy_port, "tag": "tunnel",
@@ -186,15 +186,19 @@ def run_mode(args, folder, target_port, origin_port, mode):
     else:
         inbound["tls"].update(certificate_path=str(folder / "cert.pem"), key_path=str(folder / "key.pem"))
         outbound["tls"].update(certificate_path=str(folder / "cert.pem"), insecure=False)
-    if mode == "hy2":
+    if mode in ("hy2", "hy2-bbr3"):
         shared = {"type": "hysteria2", "obfs": {"type": "gecko", "password": secrets.token_hex(16)}}
         password = secrets.token_hex(16)
         inbound.update(shared, users=[{"name": "test", "password": password}])
         outbound.update(shared, password=password)
-    elif mode == "tuic":
+        if mode == "hy2-bbr3":
+            inbound["bbr_profile"] = outbound["bbr_profile"] = "bbr3"
+    elif mode in ("tuic", "tuic-bbr3"):
         user = {"uuid": str(uuid.uuid4()), "password": secrets.token_hex(16)}
         inbound.update(type="tuic", users=[user])
         outbound.update(user, type="tuic")
+        if mode == "tuic-bbr3":
+            inbound["congestion_control"] = outbound["congestion_control"] = "bbr3"
     elif mode == "naive":
         user = {"username": "loopback", "password": secrets.token_hex(16)}
         inbound.update(type="naive", users=[user], network="tcp")
@@ -261,7 +265,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("client", "server", "keygen"):
         p.add_argument("--" + name, required=True, type=lambda path: Path(path).resolve(strict=True))
-    p.add_argument("--modes", nargs="+", choices=MODES + ["naive", "cdn-auto", "direct-fast"], default=MODES)
+    p.add_argument("--modes", nargs="+", choices=MODES + ["hy2-bbr3", "tuic-bbr3", "naive", "cdn-auto", "direct-fast"], default=MODES)
     p.add_argument("--mib", type=int, default=6, choices=range(1, 33))
     p.add_argument("--idle", type=int, default=0, choices=range(0, 41),
                    help="Pause in the middle of the first live data stream for this many seconds.")

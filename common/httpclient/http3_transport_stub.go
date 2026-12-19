@@ -17,6 +17,7 @@ func newHTTP3FallbackTransport(
 	h2Fallback innerTransport,
 	options option.QUICOptions,
 	fallbackDelay time.Duration,
+	fallback *versionFallback,
 ) (innerTransport, error) {
 	return nil, E.New("HTTP/3 requires building with the with_quic tag")
 }

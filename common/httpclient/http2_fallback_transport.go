@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"sync"
 
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
@@ -20,13 +19,12 @@ import (
 var errHTTP2Fallback = E.New("fallback to HTTP/1.1")
 
 type http2FallbackTransport struct {
-	h2Transport       *http2.Transport
-	h1Transport       *http1Transport
-	fallbackAccess    sync.RWMutex
-	fallbackAuthority map[string]struct{}
+	h2Transport *http2.Transport
+	h1Transport *http1Transport
+	*versionFallback
 }
 
-func newHTTP2FallbackTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.HTTP2Options) (*http2FallbackTransport, error) {
+func newHTTP2FallbackTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.HTTP2Options, fallback *versionFallback) (*http2FallbackTransport, error) {
 	h1 := newHTTP1Transport(rawDialer, baseTLSConfig)
 	h2Transport, err := ConfigureHTTP2Transport(options)
 	if err != nil {
@@ -36,9 +34,9 @@ func newHTTP2FallbackTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, opt
 		return dialTLS(ctx, rawDialer, baseTLSConfig, M.ParseSocksaddr(addr), []string{http2.NextProtoTLS, "http/1.1"}, http2.NextProtoTLS)
 	}
 	return &http2FallbackTransport{
-		h2Transport:       h2Transport,
-		h1Transport:       h1,
-		fallbackAuthority: make(map[string]struct{}),
+		h2Transport:     h2Transport,
+		h1Transport:     h1,
+		versionFallback: fallback,
 	}, nil
 }
 

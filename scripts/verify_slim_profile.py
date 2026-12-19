@@ -100,8 +100,8 @@ for tag in ["with_quic", "with_utls", "with_naive_outbound", "with_clash_api"]:
 shared_line = next((line for line in libbox.splitlines() if line.strip().startswith('sharedTags = append(sharedTags, "with_quic"')), "")
 for tag in ["with_wireguard", "with_openvpn", "with_openconnect", "with_usbip", "with_tailscale", "with_xhttp"]:
     check(tag not in shared_line, f"unwanted libbox shared tag: {tag}")
-check(workflow.count("go-version: '1.27.5'") == 2, "R5.1 requires Go 1.27.5 for both build jobs")
-check(workflow.count("1.15.0-alpha18-sbxhttp-recovery-r5.1") == 2, "wrong R5.1 version")
+check(workflow.count("go-version: '1.27.5'") == 2, "R5.2 requires Go 1.27.5 for both build jobs")
+check(workflow.count("1.15.0-alpha18-sbxhttp-recovery-r5.2") == 2, "wrong R5.2 version")
 for flags_file in ["release/LDFLAGS", "cmd/internal/build_shared/flags.go", ".github/workflows/build-slim.yml"]:
     check("tlssha1=1" not in source(flags_file), "legacy TLS SHA-1 enabled in " + flags_file)
 
@@ -111,14 +111,14 @@ for path, marker in [
     ("protocol/tun/inbound.go", "sniffOverrideDestination"),
 ]:
     check(marker not in source(path), f"deprecated custom sniff shim remains: {path}")
-# Guard the R5.1 core, including the registry ABI used by private Vision.
+# Guard the R5.2 core, including the registry ABI used by private Vision.
 mod = source("go.mod")
 for marker in ["sing-vmess v0.2.9-0.20261215040148-b26a184b5b73",
                "sing-tun v0.9.7-0.20261217114808-61fe5bd47106",
-               "github.com/sagernet/sing v0.9.7-0.20261215065026-5380e42d66c5",
+               "github.com/sagernet/sing v0.9.7-0.20261219001901-c2d2d0790875",
                "sing-quic v0.7.2-0.20261207120018-5d931954bd65",
                "golang.org/x/net v0.65.0", "github.com/andybalholm/brotli v1.3.0"]:
-    check(marker in mod and marker in source("test/go.mod"), "incorrect R5.1 dependency: " + marker)
+    check(marker in mod and marker in source("test/go.mod"), "incorrect R5.2 dependency: " + marker)
 check('directMaxFrame = 64 << 10' in source('transport/sbxhttp/direct_window.go'), "direct frame policy changed")
 check('h2.MaxReadFrameSize = directMaxFrame' in source('transport/sbxhttp/server.go'), "missing direct server frame limit")
 check('tr.NewClientConn(raw)' in source('transport/sbxhttp/client.go'), "missing direct session ownership")
@@ -126,7 +126,7 @@ check('--client "$bin" --server "$bin"' in workflow and 'direct-fast direct-enc'
 check('stage_cronet_windows.py' in workflow and 'cronet-go/lib/windows_amd64' in mod, "Windows Cronet payload missing")
 check(source(".github/CRONET_GO_VERSION").strip()[:12] in mod, "Cronet version mismatch")
 check(source("dns/r4_direct_ipv6_adaptive.go").count("func (r *Router) r4AdaptDirectAAAA") == 1 and
-      "r.r4AdaptDirectAAAA(" in source("dns/router.go"), "Windows adaptive DNS missing")
+      source("dns/router.go").count("r.r4AdaptDirectAAAA(") == 2, "Windows adaptive DNS missing")
 check("go 1.26.11" in mod and "github.com/sagernet/quic-go v0.66.0-sing-box-mod.1" in mod,
       "official alpha14 Go/QUIC dependencies missing")
 check("func (h *Inbound) References() ([]string, []string)" in source("protocol/vless/inbound.go"),
@@ -135,6 +135,14 @@ check('"__VLESS_UUID__"' in source("cdn-deployment/config/kr-server-inbound.temp
       "CDN server template contains an unsanitized UUID")
 check('"__VLESS_UUID__"' in source("cdn-deployment/config/wrt-client-outbound.template.json"),
       "CDN client template contains an unsanitized UUID")
+check("replace github.com/sagernet/sing-quic => ./third_party/sing-quic" in mod and
+      "replace github.com/sagernet/sing-quic => ../third_party/sing-quic" in source("test/go.mod"), "R5.2 QUIC module not selected")
+for name in ["go.mod", "LICENSE", "bbr3/LICENSE", "bbr3/LICENSE.bbr3", "bbr3/sagernet.go",
+             "bbr3/bbr_sender.go", "tuic/congestion.go", "hysteria2/packet.go", "internal/datagram/budget.go"]:
+    check((root / "third_party/sing-quic" / name).is_file(), "missing R5.2 source or license: " + name)
+check("hy2-bbr3 tuic-bbr3" in workflow and "github.com/sagernet/sing-quic/bbr3" in workflow, "missing BBRv3 test matrix")
+check("bbr3.New(initialPacketSize)" in source("third_party/sing-quic/tuic/congestion.go"), "missing TUIC BBRv3 implementation")
+check("bbr3.New(initialMaxDatagramSize)" in source("third_party/sing-quic/congestion_meta2/bbr_sender.go"), "missing HY2 BBRv3 implementation")
 if errors:
     print("FAIL: PQC slim source/profile consistency")
     for error in errors:

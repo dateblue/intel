@@ -150,9 +150,48 @@ func cdnProbeBudget(ctx context.Context) time.Duration {
 	return limit
 }
 
+// In auto mode only the first dial on a new path (or after cooldown)
+// tests H3. Concurrent dials can immediately start independent H2 sessions.
+// Healthy H3 sessions are not serialized. The generation prevents a late
+// success or failure from an earlier cohort changing the next probe.
+func (c *Client) beginCDNH3(epoch uint64, now time.Time) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.cdnEpoch || c.closed.Load() || c.cdnH3Probing || now.Before(c.cdnH3RetryAfter) {
+		return 0, false
+	}
+	if !c.cdnH3Ready {
+		c.cdnH3Probing = true
+	}
+	return c.cdnH3Generation, true
+}
+
+func (c *Client) finishCDNH3(epoch, generation uint64, now time.Time, success, canceled bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.cdnEpoch || c.closed.Load() {
+		return false
+	}
+	if generation != c.cdnH3Generation {
+		return true
+	}
+	c.cdnH3Probing = false
+	if canceled {
+		return true
+	}
+	c.cdnH3Ready = success
+	if success {
+		c.cdnH3RetryAfter = time.Time{}
+	} else {
+		c.cdnH3Generation++
+		c.cdnH3RetryAfter = now.Add(2 * time.Minute)
+	}
+	return true
+}
+
 func (c *Client) dialCDN(ctx context.Context) (net.Conn, error) {
 	c.mu.Lock()
-	epoch, retryAfter := c.cdnEpoch, c.cdnH3RetryAfter
+	epoch := c.cdnEpoch
 	c.mu.Unlock()
 	switch c.cdnProtocol {
 	case "", "h2":
@@ -162,30 +201,22 @@ func (c *Client) dialCDN(ctx context.Context) (net.Conn, error) {
 	case "auto":
 		// An office that filters UDP/443 must not pay a QUIC timeout on
 		// every new proxy connection. Circuit-break H3 for two minutes.
-		if !time.Now().Before(retryAfter) {
+		if generation, useH3 := c.beginCDNH3(epoch, time.Now()); useH3 {
 			h3Ctx, cancel := context.WithTimeout(ctx, cdnProbeBudget(ctx))
 			conn, err := c.dialCDNProtocol(h3Ctx, "h3", epoch)
 			cancel() // session owns a detached lifetime after successful dial
-			if err != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			// A stale probe must neither poison a new network's cooldown
-			// nor recreate a session that Reset just closed.
-			c.mu.Lock()
-			stale := epoch != c.cdnEpoch || c.closed.Load()
-			if !stale {
-				if err == nil {
-					c.cdnH3RetryAfter = time.Time{}
-				} else {
-					c.cdnH3RetryAfter = time.Now().Add(2 * time.Minute)
-				}
-			}
-			c.mu.Unlock()
-			if stale {
+			callerErr := ctx.Err()
+			if !c.finishCDNH3(epoch, generation, time.Now(), err == nil, callerErr != nil) {
 				if conn != nil {
 					_ = conn.Close()
 				}
 				return nil, net.ErrClosed
+			}
+			if callerErr != nil {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return nil, callerErr
 			}
 			if err == nil {
 				return conn, nil
@@ -590,6 +621,9 @@ func (*cdnClientConn) NeedAdditionalReadDeadline() bool { return true }
 func (c *Client) cdnReset() {
 	c.mu.Lock()
 	c.cdnEpoch++
+	c.cdnH3Ready = false
+	c.cdnH3Probing = false
+	c.cdnH3Generation++
 	c.cdnH3RetryAfter = time.Time{}
 	items := make([]*cdnClientConn, 0, len(c.cdnSessions))
 	for x := range c.cdnSessions {

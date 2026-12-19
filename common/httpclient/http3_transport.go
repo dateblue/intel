@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -25,17 +24,11 @@ type http3Transport struct {
 	h3Transport *http3.Transport
 }
 
-type http3BrokenEntry struct {
-	until   time.Time
-	backoff time.Duration
-}
-
 type http3FallbackTransport struct {
 	h3Transport   *http3.Transport
 	h2Fallback    innerTransport
 	fallbackDelay time.Duration
-	brokenAccess  sync.Mutex
-	broken        map[string]http3BrokenEntry
+	*versionFallback
 }
 
 func newHTTP3RoundTripper(
@@ -102,12 +95,13 @@ func newHTTP3FallbackTransport(
 	h2Fallback innerTransport,
 	options option.QUICOptions,
 	fallbackDelay time.Duration,
+	fallback *versionFallback,
 ) (innerTransport, error) {
 	return &http3FallbackTransport{
-		h3Transport:   newHTTP3RoundTripper(rawDialer, baseTLSConfig, options),
-		h2Fallback:    h2Fallback,
-		fallbackDelay: fallbackDelay,
-		broken:        make(map[string]http3BrokenEntry),
+		h3Transport:     newHTTP3RoundTripper(rawDialer, baseTLSConfig, options),
+		h2Fallback:      h2Fallback,
+		fallbackDelay:   fallbackDelay,
+		versionFallback: fallback,
 	}, nil
 }
 
@@ -237,6 +231,8 @@ func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, autho
 				if raceResult.h3 {
 					winner = 0
 					t.clearH3Broken(authority)
+				} else if h3Err == nil {
+					t.markH3Broken(authority)
 				}
 				finish(winner)
 				raceResult.response.Body = &cancelOnCloseBody{ReadCloser: raceResult.response.Body, cancel: cancels[winner]}
