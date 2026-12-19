@@ -17,41 +17,41 @@ func tooLarge(limit int) error {
 func TestDatagramLearnShrinkAndRecover(t *testing.T) {
 	var b Budget
 	const header = 20
-	payload := bytes.Repeat([]byte("abc"), 440)
-	var calls int
-	capacity := 1210
-	var got bytes.Buffer
-	send := func(id, total uint8, data []byte) error {
-		calls++
-		if len(data)+header > capacity {
-			return tooLarge(capacity)
+	payload := bytes.Repeat([]byte("abc"), 440) // 1320 bytes
+	check := func(capacity, wantCalls int, wantCeiling int64, wantParts ...int) {
+		t.Helper()
+		var got bytes.Buffer
+		var calls, accepted int
+		err := b.Send(header, payload, func(id, total uint8, data []byte) error {
+			calls++
+			if len(data)+header > capacity {
+				return tooLarge(capacity)
+			}
+			if accepted >= len(wantParts) || int(id) != accepted || int(total) != len(wantParts) || len(data) != wantParts[accepted] {
+				t.Fatalf("capacity %d, attempt %d: fragment %d/%d has %d bytes, want parts %v", capacity, b.attempts.Load(), id, total, len(data), wantParts)
+			}
+			got.Write(data)
+			accepted++
+			return nil
+		})
+		if err != nil || calls != wantCalls || accepted != len(wantParts) || !bytes.Equal(got.Bytes(), payload) {
+			t.Fatalf("capacity %d: calls %d, want %d, accepted %d, bytes %d, err %v", capacity, calls, wantCalls, accepted, got.Len(), err)
 		}
-		if total == 2 && id == 0 && len(data) != capacity-header {
-			t.Fatalf("wrong first fragment %d", len(data))
-		}
-		got.Write(data)
-		return nil
-	}
-	check := func(want int) {
-		got.Reset()
-		calls = 0
-		if err := b.Send(header, payload, send); err != nil || calls != want || !bytes.Equal(got.Bytes(), payload) {
-			t.Fatal(err, calls, want, got.Len())
+		if limit := b.ceiling.Load(); limit != wantCeiling {
+			t.Fatalf("capacity %d: cached ceiling %d, want %d", capacity, limit, wantCeiling)
 		}
 	}
-	check(3)
-	check(2)
-	capacity = 1190
-	check(3)
-	capacity = 1400
-	for range 61 {
-		check(2)
+
+	check(1210, 3, 1210, 1190, 130) // initial rejection and two fragments
+	check(1210, 2, 1210, 1190, 130) // eligible send 1
+	check(1190, 3, 1190, 1170, 150) // eligible send 2 learns a smaller ceiling
+
+	// Path capacity recovers, but the sender only learns that on probe 64.
+	for range 61 { // eligible sends 3 through 63
+		check(1400, 2, 1190, 1170, 150)
 	}
-	check(1)
-	check(1)
-	if b.ceiling.Load() != 0 {
-		t.Fatal("stale ceiling after probe")
-	}
+	check(1400, 1, 0, 1320) // successful probe clears the cached ceiling
+	check(1400, 1, 0, 1320) // subsequent send stays unfragmented
 }
 
 func TestDatagramNeverReplayPartial(t *testing.T) {
