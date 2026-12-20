@@ -633,7 +633,7 @@ e66a8a3e0e7df3eda8c5a1437264610c1767fe5ffa4150d79a9b0cf5a7514876  vendor/clash-l
 c4bd1f6b6ebfe843b1b4ce5cfb80b70d2cc674e18f19bf9119e3f7c1f62e368b  vendor/clash-lib/src/proxy/tuic/test_utils.rs
 191d7d2f82f568a3d69a47547b1c46f8f7840ea6aa3d9b2c7084a75ba8862925  vendor/clash-lib/src/proxy/tuic/types.rs
 0f619c8cc735df37a6025c279479e68a84e250356f8204fe3786c10f975c0906  vendor/clash-lib/src/proxy/tun/datagram.rs
-01dac8de94b10c6c07130101181f199b7bef691b7d80f8a277e27bfcb439b070  vendor/clash-lib/src/proxy/tun/device.rs
+99f9850ead42b65a63477f840c13f8ee3a16c4b1c18e8972034e6848e08f46f9  vendor/clash-lib/src/proxy/tun/device.rs
 c3f59f28c57d9459cc3db5eee0a647af374e0b00d869163438b4578f4dfd025b  vendor/clash-lib/src/proxy/tun/dns.rs
 d53ed6e4bae8e5113f6e0464ee8c4a572a1387421a052ce025497774eb38d1d2  vendor/clash-lib/src/proxy/tun/mod.rs
 622027d695cf7993ba9ebf89f2171e045259db9f7cae9d1318ad844c0a615279  vendor/clash-lib/src/proxy/tun/network_watch.rs
