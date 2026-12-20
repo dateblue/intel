@@ -85,6 +85,8 @@ pub fn convert(
             }
             Ok(config::TunConfig {
                 sb_dns_addresses: Vec::new(),
+                #[cfg(target_os = "linux")]
+                sb_lan_dns: None,
                 enable: t.enable,
                 stack: t.stack,
                 device_id: t.device_id,

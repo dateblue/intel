@@ -1,8 +1,12 @@
-# SB-Rust R2 · R5.2 直连与分流预览版
+# SB-Rust R2.1 · R5.2 直连与分流预览版
 
-用于两端同时更新的独立试验。参考基准是 2026 年 12 月的 sb-R5.2-fixed.zip。Rust 实现了 R5.2 的一部分，命令行程序名为 sb-rust。保留旧的 Go 服务、配置和安装包即可回退。两个程序测试时使用不同的端口、数据目录和 TUN 设备名。
+R2.1 新增 Linux 旁路由 DNS 转送和局域网面板，沿用 R2 的协议格式。服务器可继续使用 R2。参考基准是 2026 年 12 月的 sb-R5.2-fixed.zip。Rust 实现了 R5.2 的一部分，命令行程序名为 sb-rust。保留旧的 Go 服务、配置和安装包即可回退。两个程序测试时使用不同的端口、数据目录和 TUN 设备名。
 
 参考代码和差异见 [WutherCore 对照](docs/WutherCore.md)。已执行的测试和未验证范围见 [验证记录](docs/VALIDATION.md)。
+
+## Linux 旁路由
+
+启用方式见 [LAN DNS](docs/LAN_DNS.md)。未启用 auto_redirect 时不运行 nft。启用后可用 lan_dns_redirect 指定接口、私网地址和来源网段。此功能只处理送往本机 LAN IPv4 的 DNS 查询，保留普通网站连接原有的 TUN 路由。
 
 ## 先选配置
 
@@ -13,14 +17,14 @@
 
 ## 从 Windows 推送远程构建
 
-请把 ZIP 解压到全新目录 D:\dev\sb-rust。不要解压到 D:\dev\sing-box，不要复制原有 .git。保持解压文件原样，测试配置另外保存。在含有 Cargo.toml 的目录使用 PowerShell 5.1。
+在已有的 D:\dev\sb-rust 工作树中保留 .git，先备份未提交的个人改动，解压覆盖发布包。个人配置继续保存在仓库外。不要混入 Go 版本目录。
 
 ~~~powershell
 Set-Location 'D:\dev\sb-rust'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 ~~~
 
-脚本先检查目录、远程分支和源文件摘要。通过后新建独立的 Git 历史，按清单提交源码，只推送到 dateblue/intel 的 sb-rust 新分支。脚本不强推，也不会改动 pqc-new。如果远端已有 sb-rust 会停止。若已有一次本地提交但网络失败，核对 git status 和 git remote -v 后可从这个新目录执行 git push -u origin HEAD:refs/heads/sb-rust。分支已推送后在 [Actions](https://github.com/dateblue/intel/actions?query=branch%3Asb-rust) 查看任务。分支触发依赖仓库允许 Actions 和分支写入。
+脚本检查当前分支和 origin，验证文件摘要，只暂存清单中的源码和清单本身，创建提交后普通推送至已有 sb-rust 分支。已有暂存改动时停止，保留现有历史。
 
 | 任务 | 目标与产物 |
 |---|---|
@@ -39,7 +43,7 @@ APK 复用已有的 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROI
 3. REALITY 要选择服务器能够正常连接的 TLS 1.3 与 h2 站点。双方的 server_name、short_id、路径和 UUID 一致。HY2、TUIC 使用自己的有效域名证书，支持客户端另设 tls.certificate_path 指向 PEM 信任根。服务端 TLS 私钥和证书只保存在服务器。R2 拒绝 insecure 为 true 的配置。
 4. 桌面先复制 examples/client.json 测试回环代理 127.0.0.1 端口 10808。把 yacd 文件夹放到配置文件同级目录。更换节点域名、端口、密码、公钥、UUID 和控制器密钥。示例只做简单分流，使用前应换成自己的规则。
 5. Linux 按真实路径执行 ./sb-rust check -c config.json 和 ./sb-rust run -c config.json。Windows 分别执行 .\sb-rust.exe check -c config.json 和 .\sb-rust.exe run -c config.json。check 只检查本地配置与部分文件，不能验证远端可用性或性能。Linux 解压后若执行权限丢失，可使用包里的 tar.gz 或自行 chmod +x sb-rust。
-6. 打开 [本机 Yacd](http://127.0.0.1:9090/ui/)，通过配置的 secret 接入本机控制器。可切换 PROXY 组。鉴权只保护控制器，静态 UI 本身公开在回环接口。默认拒绝远程控制器。路由器可通过 SSH 端口转发管理。不要让浏览器把 secret 拼进可分享的 URL。
+6. 默认使用本机 Yacd。Linux 旁路由也可显式指定本机的私网 IPv4 和端口，例如将 experimental.clash_api.external_controller 设为 192.168.10.2:9999。保留至少 16 字节、无空格的可打印 ASCII 随机 secret。将 yacd 放在配置文件同级目录，在可信局域网打开 http://192.168.10.2:9999/ui/#/proxies 。面板默认使用网页所在地址作为 API。管理 API 对密码做校验，静态页面可公开读取。HTTP 不加密，请用防火墙限制管理来源，勿做公网端口映射。
 7. 验证普通代理后再试 examples/tun.json。Windows 需要管理员权限，Linux 需要 TUN 设备、路由管理权限及相应系统工具。不要在唯一的远程管理连接中直接开启全局 TUN。Android 复制 examples/android.json，填入相同信息后在应用内导入，按下启动按钮。Yacd 已包含在 APK 中。Android 监听默认网络改变，切换时刷新 DNS 状态。已有长连接仍可能需要重连。
 
 运行时若含 REPLACE_ 占位值会被拒绝。请让个人配置独立于源码仓库。遇到无法解析的旧字段时，先按 R2 示例制作对应的测试配置。不要将生产私钥发到问题报告里。

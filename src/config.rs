@@ -6,6 +6,8 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 use uuid::Uuid;
+#[path = "controller.rs"]
+mod controller;
 #[path = "dns.rs"]
 mod dns;
 #[path = "rules.rs"]
@@ -13,6 +15,8 @@ mod rules;
 pub struct Plan {
     pub dns: Option<clash_lib::sb_dns::Plan>,
     pub tun_dns: Vec<IpAddr>,
+    #[cfg(target_os = "linux")]
+    pub lan_dns: Option<crate::lan_dns::Policy>,
     pub runtime: J,
     pub servers: Vec<J>,
     pub tun: bool,
@@ -440,7 +444,7 @@ fn route_step(spec: &mut clash_lib::sb_dns::Plan, idx: usize, v: &J) -> Result<(
 fn tun(v: &J, rt: &mut J, fd: Option<i32>, ipv6: bool, detect: bool) -> Result<()> {
     only(
         v,
-        "tag type address mtu interface_name auto_route strict_route route_address route_exclude_address dns_mode dns_address",
+        "tag type address mtu interface_name auto_route auto_redirect strict_route route_address route_exclude_address dns_mode dns_address lan_dns_redirect",
     )?;
     ensure!(
         v["dns_mode"].is_null() || v["dns_mode"] == "hijack",
@@ -609,6 +613,8 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
     let mut servers = vec![];
     let mut has_tun = false;
     let mut tun_dns = vec![];
+    #[cfg(target_os = "linux")]
+    let mut lan_dns = None;
     for (i, v) in items(&root["inbounds"])?.iter().enumerate() {
         let kind = string(v, "type")?;
         let name = v["tag"]
@@ -649,6 +655,18 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
                         "one dns_address per family"
                     );
                     tun_dns.push(ip)
+                }
+                // Only explicit Linux auto_redirect enables firewall changes.
+                let redirect = flag(v, "auto_redirect", false)?;
+                if redirect {
+                    ensure!(
+                        cfg!(target_os = "linux") && fd.is_none() && flag(v, "auto_route", true)?,
+                        "auto_redirect requires Linux TUN with auto_route"
+                    );
+                    #[cfg(target_os = "linux")]
+                    {
+                        lan_dns = Some(crate::lan_dns::Policy::parse(v, &nets, &tun_dns)?);
+                    }
                 }
                 has_tun = true;
             }
@@ -756,14 +774,20 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
         let api = &e["clash_api"];
         only(api, "external_controller external_ui secret")?;
         let a = string(api, "external_controller")?.parse::<SocketAddr>()?;
-        ensure!(
-            a.ip().is_loopback(),
-            "R2 controller requires a loopback address"
-        );
-        ensure!(
-            string(api, "secret")?.len() >= 16,
-            "controller secret must be at least 16 bytes"
-        );
+        let origin = controller::lan_origin(
+            a,
+            string(api, "secret")?,
+            cfg!(target_os = "linux") && fd.is_none(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        if let Some(origin) = origin {
+            // Required by the TCP listener for non-loopback controllers.
+            // Restrict the UI to this exact origin, including the chosen port.
+            rt["external-controller-cors"] = json!({
+                "allow-origins": [origin],
+                "allow-private-network": false
+            });
+        }
         rt["external-controller"] = json!(a.to_string());
         rt["secret"] = api["secret"].clone();
         if let Some(dir) = api["external_ui"].as_str() {
@@ -782,6 +806,8 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
         runtime: rt,
         dns,
         tun_dns,
+        #[cfg(target_os = "linux")]
+        lan_dns,
         servers,
         tun: has_tun,
     })

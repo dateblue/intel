@@ -48,7 +48,7 @@ fn cli() -> Result<()> {
         Default::default(),
     )?;
     if check {
-        println!("SB-Rust R2 configuration accepted")
+        println!("SB-Rust {} configuration accepted", env!("CARGO_PKG_VERSION"))
     }
     Ok(())
 }

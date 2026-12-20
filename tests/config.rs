@@ -46,3 +46,58 @@ fn profiles() {
         assert!(p.runtime["tun"]["gateway-v6"].is_string());
     }
 }
+
+#[test]
+fn lan_controller_is_opt_in_and_sets_the_origin() {
+    let mut cfg = profile();
+    let ctl = "192.168.10.2:9999";
+    cfg["experimental"]["clash_api"] = json!({
+        "external_controller": ctl,
+        "external_ui": "yacd",
+        "secret": "local-test-credentials"
+    });
+    let parsed = translate(&cfg, None, true);
+    if cfg!(target_os = "linux") {
+        let plan = parsed.unwrap();
+        assert_eq!(plan.runtime["external-controller"], ctl);
+        assert_eq!(
+            plan.runtime["external-controller-cors"]["allow-origins"],
+            json!(["http://192.168.10.2:9999"])
+        );
+        let yaml = serde_yaml::to_string(&plan.runtime).unwrap();
+        let runtime = clash_lib::Config::Str(yaml).try_parse().unwrap();
+        assert_eq!(
+            runtime.general.controller.cors_allow_origins.unwrap(),
+            vec!["http://192.168.10.2:9999".to_owned()]
+        );
+    } else {
+        assert!(parsed.is_err());
+    }
+    for a in ["0.0.0.0:9999", "[::]:9999", "1.1.1.1:9999"] {
+        cfg["experimental"]["clash_api"]["external_controller"] = json!(a);
+        assert!(translate(&cfg, None, true).is_err());
+    }
+    cfg["experimental"]["clash_api"]["external_controller"] = json!(ctl);
+    cfg["experimental"]["clash_api"]["secret"] = json!("short");
+    assert!(translate(&cfg, None, true).is_err());
+}
+
+#[test]
+fn lan_dns_is_explicit_and_router_only() {
+    let mut profile: Value =
+        serde_json::from_str(include_str!("../examples/linux-lan-dns-test.json")).unwrap();
+    let plan = translate(&profile, None, true);
+    #[cfg(target_os = "linux")]
+    assert!(plan.unwrap().lan_dns.is_some());
+    #[cfg(not(target_os = "linux"))]
+    assert!(plan.is_err());
+    assert!(translate(&profile, Some(42), true).is_err());
+    profile["inbounds"][0]["auto_route"] = json!(false);
+    assert!(translate(&profile, None, true).is_err());
+    profile["inbounds"][0]["auto_route"] = json!(true);
+    profile["inbounds"][0]["auto_redirect"] = json!(false);
+    let ordinary = translate(&profile, None, true).unwrap();
+    assert!(ordinary.tun);
+    #[cfg(target_os = "linux")]
+    assert!(ordinary.lan_dns.is_none());
+}

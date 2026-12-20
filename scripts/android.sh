@@ -24,7 +24,7 @@ for method in prepareCore runCore stopCore networkChanged; do grep -q "Java_net_
 javac --release 11 -encoding UTF-8 -classpath "$jar" -d "$out/classes" android/src/net/sbx/rust/*.java
 "$bt/d8" --lib "$jar" --min-api 26 --output "$out/dex" "$out"/classes/net/sbx/rust/*.class
 "$bt/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml -A "$out/assets" \
-  --version-code "$((521000+${GITHUB_RUN_NUMBER:-1}))" --version-name "5.2.0-rust-preview.2" -o "$out/unsigned.apk"
+  --version-code "$((521100+${GITHUB_RUN_NUMBER:-1}))" --version-name "5.2.0-rust-preview.2.1" -o "$out/unsigned.apk"
 cp "$out/dex/classes.dex" "$out/"
 (cd "$out" && zip -q -0 unsigned.apk classes.dex lib/arm64-v8a/libsb_rust.so)
 "$bt/zipalign" -P 16 -f 4 "$out/unsigned.apk" "$out/aligned.apk"

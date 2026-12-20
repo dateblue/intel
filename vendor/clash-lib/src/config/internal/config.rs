@@ -257,6 +257,10 @@ pub(crate) fn tun_dns_servers(
 #[derive(Default, Clone)]
 pub struct TunConfig {
     pub sb_dns_addresses:Vec<IpAddr>,
+    /// The Linux embedding can install an optional policy after opening the
+    /// TUN. The owner is held for exactly one forwarding task, across rebinds.
+    #[cfg(target_os = "linux")]
+    pub sb_lan_dns: Option<Arc<dyn Fn() -> std::io::Result<Box<dyn Send>> + Send + Sync>>,
     pub enable: bool,
     pub stack: Option<def::TunStack>,
     pub device_id: String,

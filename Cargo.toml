@@ -1,6 +1,6 @@
 [package]
 name = "sb-rust"
-version = "5.2.0-preview.2"
+version = "5.2.0-preview.2.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 default-run = "sb-rust"
@@ -42,6 +42,7 @@ h2 = "0.4"
 serde_yaml = {package="yaml_serde",version="0.10"}
 
 [target.'cfg(target_os = "linux")'.dependencies]
+network-interface = "2"
 core-reality = {path="vendor/core-reality"}
 wind-base = "=0.2.1"
 wind-core = { version="=0.2.1", default-features=false }

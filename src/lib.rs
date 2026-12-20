@@ -1,7 +1,9 @@
-//! SB-Rust R2. The Android VpnService and the CLI use the same JSON loader.
+//! SB-Rust R2.1. The Android VpnService and the CLI use the same JSON loader.
 #[cfg(target_os = "android")]
 mod android;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod lan_dns;
 #[cfg(target_os = "linux")]
 pub mod server;
 use anyhow::{Context, Result, ensure};
@@ -76,6 +78,10 @@ pub fn launch(
             )
         })?;
     conf.tun.sb_dns_addresses = plan.tun_dns;
+    #[cfg(target_os = "linux")]
+    if let Some(redirect) = plan.lan_dns {
+        conf.tun.sb_lan_dns = Some(std::sync::Arc::new(move || redirect.install()));
+    }
     if let Some(mut spec) = plan.dns {
         #[cfg(not(target_os = "android"))]
         {

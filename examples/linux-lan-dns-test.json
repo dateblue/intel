@@ -1,0 +1,87 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "hosts",
+        "tag": "hosts",
+        "predefined": {
+          "localtest.example.test": [
+            "192.0.2.18"
+          ]
+        }
+      },
+      {
+        "type": "udp",
+        "tag": "upstream",
+        "server": "127.0.0.1",
+        "server_port": 1053
+      },
+      {
+        "type": "fakeip",
+        "tag": "pool",
+        "inet4_range": "28.0.0.0/8",
+        "inet6_range": "2001:db8::/32"
+      }
+    ],
+    "strategy": "prefer_ipv6",
+    "final": "upstream",
+    "rules": [
+      {
+        "action": "route",
+        "preferred_by": [
+          "hosts"
+        ],
+        "server": "hosts"
+      },
+      {
+        "action": "route",
+        "domain_suffix": [
+          "example.test"
+        ],
+        "server": "pool"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "test-tun",
+      "address": [
+        "172.18.0.1/30",
+        "fd00:ffff:ffff:ffff::1/126"
+      ],
+      "auto_route": true,
+      "dns_mode": "hijack",
+      "dns_address": [
+        "172.18.0.2",
+        "fd00:ffff:ffff:ffff::2"
+      ],
+      "interface_name": "sb-test",
+      "auto_redirect": true,
+      "lan_dns_redirect": {
+        "interface": "br-lan",
+        "address": "192.168.10.2",
+        "source": "192.168.10.0/24"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "local"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": false,
+    "rules": [
+      {
+        "action": "hijack-dns",
+        "port": 53
+      }
+    ],
+    "final": "local"
+  }
+}

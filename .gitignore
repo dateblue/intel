@@ -12,3 +12,6 @@ __pycache__/
 /server.json
 /client.json
 /.idea/
+/sb-rust-wrt*.json
+/sb-rust-R2-*.json
+/.r2-local-*

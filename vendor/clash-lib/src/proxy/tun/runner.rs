@@ -31,8 +31,10 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+#[cfg(any(windows, target_os = "linux"))]
+use super::device::Opened;
 #[cfg(windows)]
-use super::{device::Opened, strict_route::Policy};
+use super::strict_route::Policy;
 
 use crate::{
     Error,
@@ -135,7 +137,7 @@ impl TunState {
         Some((opened, policy))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn discard_opened(&mut self, cfg: &TunConfig, opened: Opened) {
         // No forwarding task has started, so there are no device I/O workers.
         drop(opened.device);
@@ -252,6 +254,16 @@ impl TunRunner {
         )
         .await
         .inspect_err(log_init_error)?;
+        #[cfg(target_os = "linux")]
+        let lan_dns = match self.cfg.sb_lan_dns.as_ref().map(|install| install()).transpose() {
+            Ok(guard) => guard,
+            Err(e) => {
+                // Opening the device may already have installed the RPDB rules.
+                state.discard_opened(&self.cfg, opened);
+                state.stop(&self.cfg).await;
+                return Err(e.into());
+            }
+        };
         if let Some(requested) = self.cfg.stack {
             info!(
                 "tun.stack={requested:?}: using ClashRS native Rust stack (smoltcp)"
@@ -279,6 +291,11 @@ impl TunRunner {
             // filters when forwarding exits, including on error, or when the
             // process exits. A new forwarding task installs its own policy.
             let _policy = policy;
+            runner.await
+        };
+        #[cfg(target_os = "linux")]
+        let runner = async move {
+            let _lan_dns = lan_dns;
             runner.await
         };
         let task = tokio::spawn(runner);

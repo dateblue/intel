@@ -54,6 +54,10 @@ fn valid(host: &str) -> Option<String> {
         }))
     .then(|| s.to_ascii_lowercase())
 }
+#[path = "sb_http_host.rs"]
+mod sb_http_host;
+use sb_http_host::host_name;
+
 fn http_host(data: &[u8]) -> Option<String> {
     let stop = data.windows(4).position(|b| b == b"\r\n\r\n")?;
     let mut lines = std::str::from_utf8(&data[..stop]).ok()?.split("\r\n");
@@ -64,11 +68,11 @@ fn http_host(data: &[u8]) -> Option<String> {
     let mut names = lines
         .filter_map(|l| l.split_once(':'))
         .filter(|(k, _)| k.eq_ignore_ascii_case("host"));
-    let name = names.next()?.1.trim().split(':').next()?;
+    let authority = names.next()?.1.trim();
     if names.next().is_some() {
         return None;
     }
-    valid(name)
+    valid(host_name(authority)?)
 }
 pub(super) async fn read(mut stream: AnyStream, conf: &Sniff) -> (AnyStream, Option<String>) {
     let mut prefix = Vec::with_capacity(1024);

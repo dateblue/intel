@@ -1,17 +1,21 @@
-# Local PowerShell 5.1. Run only in a new folder extracted from this package.
+# Windows PowerShell 5.1. Use in the existing sb-rust worktree only.
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 function Invoke-PreviewGit {
     & git @args
     if ($LASTEXITCODE -ne 0) { throw "Git failed. Stopping without retry." }
 }
-if (-not (Test-Path -LiteralPath '.github\workflows\rust-r2.yml') -or -not (Test-Path 'Cargo.lock')) { throw 'Wrong directory.' }
-if ((Test-Path '.git') -or (Test-Path 'go.mod') -or (Test-Path 'config.json')) { throw 'Use a fresh directory, separate from sing-box.' }
-$null = & cmd.exe /d /c "git rev-parse --is-inside-work-tree 2>nul"
-if ($LASTEXITCODE -eq 0) { throw 'Do not nest the preview inside another Git worktree.' }
-$origin = 'https://github.com/dateblue/intel.git'
-$remoteBranch = Invoke-PreviewGit ls-remote --heads $origin refs/heads/sb-rust
-if ($remoteBranch) { throw 'Remote sb-rust already exists. Refusing to overwrite it.' }
+if (-not (Test-Path '.git') -or (Test-Path 'go.mod') -or -not (Test-Path '.github\workflows\rust-r2.yml')) {
+    throw 'Extract the source into the existing sb-rust worktree and keep its .git directory.'
+}
+$branch = Invoke-PreviewGit branch --show-current
+if ($branch -cne 'sb-rust') { throw 'Expected branch sb-rust.' }
+$pushUrl = @(Invoke-PreviewGit remote get-url --push --all origin)
+if ($pushUrl.Count -ne 1 -or $pushUrl[0] -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)dateblue/intel(\.git)?/?$') {
+    throw 'Expected origin dateblue/intel on GitHub.'
+}
+& git diff --cached --quiet
+if ($LASTEXITCODE -ne 0) { throw 'There are staged changes. Resolve them first.' }
 if (-not (Test-Path -LiteralPath '.\SOURCE-SHA256.txt' -PathType Leaf)) { throw 'Missing integrity manifest.' }
 $expected = Get-Content -LiteralPath '.\SOURCE-SHA256.txt' -Encoding UTF8
 $pathList = @()
@@ -25,8 +29,6 @@ foreach ($line in $expected) {
     $pathList += $item
 }
 if ($pathList.Count -eq 0) { throw 'Empty manifest.' }
-Invoke-PreviewGit init -b sb-rust
-Invoke-PreviewGit remote add origin $origin
 # Stage only the files listed in the original package, never local configs.
 Invoke-PreviewGit add -- SOURCE-SHA256.txt
 for ($offset=0; $offset -lt $pathList.Count; $offset+=50) {
@@ -34,6 +36,11 @@ for ($offset=0; $offset -lt $pathList.Count; $offset+=50) {
     $chunk = $pathList[$offset..$end]
     Invoke-PreviewGit add -f -- @chunk
 }
-Invoke-PreviewGit commit -m 'SB Rust R2 preview from R5.2, isolated Rust builds'
-Invoke-PreviewGit push --set-upstream origin HEAD:refs/heads/sb-rust
+Invoke-PreviewGit diff --cached --check
+Invoke-PreviewGit diff --cached --stat
+& git diff --cached --quiet
+if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
+if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
+Invoke-PreviewGit commit -m 'SB Rust R2.1: scope LAN DNS forwarding to the Linux TUN and enable private Yacd'
+Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'

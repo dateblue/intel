@@ -1,4 +1,4 @@
-name: SB-Rust R2
+name: SB-Rust R2.1
 on:
   workflow_dispatch:
   push:
@@ -85,6 +85,18 @@ jobs:
           name: sb-rust-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
+      - name: ImmortalWrt LAN DNS integration in isolated network namespaces
+        if: matrix.name == 'linux-amd64-musl'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y iproute2 nftables
+          ./dist/sb-rust check -c examples/linux-lan-dns-test.json
+          if [[ -c /dev/net/tun ]] && sudo unshare --net true; then
+            sudo unshare --net python3 -B scripts/linux_lan_dns.py ./dist/sb-rust
+          else
+            echo "::warning::No TUN or network namespace support. LAN DNS live test skipped."
+          fi
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

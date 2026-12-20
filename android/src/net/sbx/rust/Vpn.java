@@ -78,7 +78,7 @@ public final class Vpn extends VpnService {
         NotificationManager m=getSystemService(NotificationManager.class);
         m.createNotificationChannel(new NotificationChannel("vpn","SB Rust",NotificationManager.IMPORTANCE_LOW));
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,Main.class),PendingIntent.FLAG_IMMUTABLE);
-        startForeground(5,new Notification.Builder(this,"vpn").setContentTitle("SB Rust R2").setContentText("VPN 服务")
+        startForeground(5,new Notification.Builder(this,"vpn").setContentTitle("SB Rust R2.1").setContentText("VPN 服务")
             .setSmallIcon(android.R.drawable.ic_lock_lock).setContentIntent(open).setOngoing(true).build());
         status="准备 VPN";worker=new Thread(this::serve,"sb-vpn");worker.start();return START_NOT_STICKY;
     }
@@ -113,7 +113,7 @@ public final class Vpn extends VpnService {
             cm.registerDefaultNetworkCallback(upstream);
             watching=true;
             boolean v6=!"ipv4_only".equals(root.getJSONObject("dns").optString("strategy"));
-            Builder b=new Builder().setSession("SB Rust R2").setMtu(tun.optInt("mtu",1500));
+            Builder b=new Builder().setSession("SB Rust R2.1").setMtu(tun.optInt("mtu",1500));
             // Exclude only this dedicated VPN process's UID to prevent tunnel recursion.
             b.addDisallowedApplication(getPackageName());
             JSONArray addrs=list(tun,"address");boolean has6=false;
@@ -143,7 +143,7 @@ public final class Vpn extends VpnService {
                 if(closing)stopCore();
                 status="VPN 已建立，内核启动中或运行中";
                 int code=runCore(fd.getFd(),data,getFilesDir().getCanonicalPath().getBytes(StandardCharsets.UTF_8),has6);
-                status=code==0?"已停止":"内核启动或运行失败，请检查 R2 配置";
+                status=code==0?"已停止":"内核启动或运行失败，请检查 R2.1 配置";
             }
         }catch(Exception e){status="VPN 建立失败，请检查系统授权和配置";}
         finally{

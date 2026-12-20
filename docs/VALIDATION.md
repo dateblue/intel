@@ -1,4 +1,13 @@
-# SB-Rust R2 验证记录
+# SB-Rust R2.1 验证记录
+
+## R2.1 本地验证
+
+- Linux x86_64 GNU 调试构建的 40 项 Rust 测试通过，0 项失败。6 份独立示例和配套的旁路由 JSON 通过 check。
+- 独立双进程回环测试通过。额外用客户端和服务器配置的本地副本验证了 IPv4、IPv6 回环地址下的 SB-XHTTP、HY2 和 TUIC TCP 与 UDP 收发。用本地证书、测试 DNS 和规则集替代外部服务。通过 SOCKS 入口检查收发和代理链，未接入生产主机或使用实际 TUN。
+- 本地已检查 Yacd 页面、API 鉴权、分组以及 DNS 分流。打包时校验清单并在临时 Git 仓库模拟暂存。未在 Windows PowerShell 下执行推送。
+- 本机没有 /dev/net/tun。真实 DNS 转发和规则清理需在提供 TUN 的远程测试环境和实际旁路由上验证。步骤见 [LAN DNS 说明](LAN_DNS.md)。
+
+## R2 基线记录
 
 2026 年 12 月 20 日。基线为 sb-R5.2-fixed.zip。验证机为隔离 Linux x86_64 GNU 环境，Rust 1.100.1，未连接生产节点，未改动原有部署。
 

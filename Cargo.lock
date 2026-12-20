@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "sb-rust"
-version = "5.2.0-preview.2"
+version = "5.2.0-preview.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4100,6 +4100,7 @@ dependencies = [
  "http",
  "ipnet",
  "jni-sys",
+ "network-interface",
  "rustls-pemfile",
  "sb-h2",
  "sb-srs",
