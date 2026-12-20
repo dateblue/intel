@@ -1,0 +1,124 @@
+name: SB-Rust R2
+on:
+  workflow_dispatch:
+  push:
+    branches: [sb-rust]
+permissions:
+  contents: read
+concurrency:
+  group: sb-rust-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-amd64-musl, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, ext: ""}
+          - {name: linux-arm64-musl, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, ext: ""}
+          - {name: windows-amd64, os: windows-2025, target: x86_64-pc-windows-msvc, ext: ".exe"}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools cmake pkg-config
+          triple=$(echo '${{ matrix.target }}' | tr '-' '_')
+          echo "CC_${triple}=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${triple^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            "C:\Program Files\NASM" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          }
+      - run: python scripts/profile.py
+      - name: Build CLI
+        run: cargo build --release --locked --bin sb-rust --target ${{ matrix.target }}
+      - name: Validate and stage
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/sb-rust${{ matrix.ext }} dist/
+          cp -r yacd examples docs README.md LICENSE THIRD_PARTY.md dist/
+          exe=./dist/sb-rust${{ matrix.ext }}
+          "$exe" version
+          "$exe" check -c examples/client.json
+          "$exe" check -c examples/tun.json
+          "$exe" check -c examples/r52-tun.json
+          "$exe" check -c examples/r52-android.json
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            readelf -l "$exe" > headers.txt
+            readelf -d "$exe" > dynamic.txt
+            if grep -q 'Requesting program interpreter' headers.txt || grep -q 'NEEDED' dynamic.txt; then exit 1; fi
+            chmod 755 "$exe"
+            tar -czf "dist/sb-rust-${{ matrix.name }}.tar.gz" -C dist sb-rust yacd examples docs README.md LICENSE THIRD_PARTY.md
+          fi
+          cd dist && sha256sum sb-rust* > SHA256SUMS
+      - name: Isolated two-process protocol tests
+        if: matrix.name == 'linux-amd64-musl'
+        run: |
+          python3 scripts/loopback.py ./dist/sb-rust
+          python3 -B scripts/dns_local.py ./dist/sb-rust
+          python3 -B scripts/dns_rules.py ./dist/sb-rust
+          python3 -B scripts/dns_detour.py ./dist/sb-rust
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sb-rust-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo test --locked -p sb-h2 -p sb-srs -p sb-rust --lib --tests
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+      - run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          bash scripts/android.sh
+      - name: Sign isolated preview APK
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PIN: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: bash scripts/sign.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sb-rust-android-arm64
+          path: dist/
+          if-no-files-found: error

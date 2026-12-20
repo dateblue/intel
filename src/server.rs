@@ -1,0 +1,431 @@
+//! Linux inbounds. A single, direct-only egress profile, with OS DNS.
+use crate::config::{self, bind, only, port, string, uuid};
+use anyhow::{Context, Result, bail, ensure};
+use core_reality::{RealityServer, RealityServerConfig, decode_private_key, decode_short_id};
+use serde_json::Value as J;
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::Semaphore,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use wind_base::direct::{DirectOutbound, DirectOutboundOpts};
+use wind_core::{
+    App, FlowContext, RouteAction, Router, StaticTuicAuth, SystemResolver, utils::StackPrefer,
+};
+use wind_tuic::quinn::{
+    CongestionControl as CC,
+    inbound::{TlsProvider, TuicInbound, TuicInboundOpts},
+};
+
+pub enum Server {
+    Direct(SocketAddr, Arc<Direct>),
+    Tuic(SocketAddr, TlsProvider, HashMap<Uuid, String>, CC, bool),
+}
+pub struct Direct {
+    tls: RealityServer,
+    users: HashSet<Uuid>,
+    path: String,
+    window: u32,
+    fast: bool,
+}
+impl Server {
+    pub fn parse(v: &J) -> Result<Self> {
+        let addr = bind(v)?;
+        let t = &v["tls"];
+        ensure!(t["enabled"] == true, "server requires TLS");
+        let users = v["users"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .context("server requires users")?;
+        if v["type"] == "tuic" {
+            only(
+                v,
+                "type tag listen listen_port users tls congestion_control zero_rtt_handshake",
+            )?;
+            only(t, "enabled alpn certificate_path key_path")?;
+            ensure!(
+                t["alpn"].is_null() || t["alpn"] == serde_json::json!(["h3"]),
+                "TUIC requires h3"
+            );
+            let mut account = HashMap::new();
+            for u in users {
+                only(u, "uuid name password")?;
+                ensure!(
+                    account
+                        .insert(uuid(u)?, string(u, "password")?.into())
+                        .is_none(),
+                    "duplicate user"
+                );
+            }
+            let cc = match config::cc(v)? {
+                "bbr3" => CC::Bbr3,
+                "bbr" => CC::Bbr,
+                "new_reno" => CC::NewReno,
+                _ => CC::Cubic,
+            };
+            let read = |key| -> Result<std::io::BufReader<std::fs::File>> {
+                Ok(std::io::BufReader::new(std::fs::File::open(string(
+                    t, key,
+                )?)?))
+            };
+            let certificate = rustls_pemfile::certs(&mut read("certificate_path")?)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            ensure!(!certificate.is_empty(), "empty certificate chain");
+            let private_key = rustls_pemfile::private_key(&mut read("key_path")?)?
+                .context("empty private key")?;
+            return Ok(Self::Tuic(
+                addr,
+                TlsProvider::Files {
+                    certificate,
+                    private_key,
+                },
+                account,
+                cc,
+                v["zero_rtt_handshake"] == true,
+            ));
+        }
+        only(v, "type tag listen listen_port users tls transport")?;
+        only(t, "enabled server_name reality alpn")?;
+        ensure!(
+            t["alpn"].is_null() || t["alpn"] == serde_json::json!(["h2"]),
+            "SB-XHTTP requires h2"
+        );
+        let r = &t["reality"];
+        only(r, "enabled handshake private_key short_id")?;
+        ensure!(r["enabled"] == true, "server requires REALITY");
+        let (path, w, fast) = config::direct(v)?;
+        let mut ids = HashSet::new();
+        for u in users {
+            only(u, "uuid name")?;
+            ensure!(ids.insert(uuid(u)?), "duplicate user")
+        }
+        let h = &r["handshake"];
+        only(h, "server server_port")?;
+        let host = string(h, "server")?;
+        let sni = t["server_name"].as_str().unwrap_or(host);
+        let to = if host.contains(':') {
+            format!("[{host}]:{}", port(h, "server_port")?)
+        } else {
+            format!("{host}:{}", port(h, "server_port")?)
+        };
+        let mut shorts = vec![];
+        for s in r["short_id"]
+            .as_array()
+            .context("expected list of short_id")?
+        {
+            shorts.push(decode_short_id(
+                s.as_str()
+                    .filter(|v| !v.is_empty())
+                    .context("empty short_id")?,
+            )?);
+        }
+        ensure!(!shorts.is_empty(), "at least one short_id needed");
+        let tls = RealityServer::new(RealityServerConfig {
+            camouflage_target: to,
+            private_key: decode_private_key(string(r, "private_key")?)?,
+            server_names: HashSet::from([sni.to_owned()]),
+            short_ids: shorts,
+            min_client_version: None,
+            max_client_version: None,
+            max_time_difference: Some(Duration::from_secs(60)),
+            mldsa65_seed: None,
+            cipher_suites: core_reality::DEFAULT_CIPHER_SUITES.to_vec(),
+            proxy_protocol: Default::default(),
+            fallback_upload: Default::default(),
+            fallback_download: Default::default(),
+            limits: Default::default(),
+        })?;
+        Ok(Self::Direct(
+            addr,
+            Arc::new(Direct {
+                tls,
+                users: ids,
+                path: path.to_owned(),
+                window: if w == 0 { 4 << 20 } else { w as u32 },
+                fast,
+            }),
+        ))
+    }
+    pub async fn run(self, stop: CancellationToken) -> Result<()> {
+        match self {
+            Self::Tuic(addr, tls, users, cc, zero_rtt) => {
+                let app = App::new()
+                    .set_router(DirectRouter)
+                    .set_tuic_authenticator(Arc::new(StaticTuicAuth::from_passwords(&users)))
+                    .add_outbound("uot", Arc::new(Uot))
+                    .add_outbound(
+                        "direct",
+                        Arc::new(DirectOutbound::new(
+                            DirectOutboundOpts {
+                                bind_ipv4: None,
+                                bind_ipv6: None,
+                                bind_device: None,
+                                stream_timeout: sb_h2::DIAL,
+                                tcp_keepalive: None,
+                                ip_mode: None,
+                                routing_mark: None,
+                                tfo: false,
+                                mptcp: false,
+                            },
+                            Arc::new(SystemResolver::new(StackPrefer::V4first)),
+                        )),
+                    )
+                    .add_inbound_with(move |hooks, ctx| {
+                        TuicInbound::new(
+                            ctx,
+                            TuicInboundOpts {
+                                hooks,
+                                listen_addr: addr,
+                                tls,
+                                congestion_control: cc,
+                                zero_rtt,
+                                max_idle_time: Duration::from_secs(60),
+                                ..Default::default()
+                            },
+                        )
+                    });
+                let token = app.context().token.clone();
+                let main = app.run();
+                tokio::pin!(main);
+                tokio::select! {
+                    r=&mut main=>r.map_err(|e|anyhow::anyhow!("{e}")),
+                    _=stop.cancelled()=>{token.cancel();main.await.map_err(|e|anyhow::anyhow!("{e}"))}
+                }
+            }
+            Self::Direct(addr, d) => {
+                let listener = TcpListener::bind(addr).await?;
+                let slots = Arc::new(Semaphore::new(512));
+                let mut workers = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _=stop.cancelled()=>return Ok(()),
+                        Some(_)=workers.join_next()=>{},
+                        next=listener.accept()=>{
+                            let (io,peer)=next?;
+                            let Ok(slot)=slots.clone().try_acquire_owned() else{continue};
+                            let d=d.clone();let end=stop.child_token();
+                            workers.spawn(async move{
+                                let _slot=slot;
+                                let _guard=end.clone().drop_guard();
+                                if let Err(e)=d.accept(io,peer,end).await { if std::env::var_os("SB_TEST_TRACE").is_some(){ eprintln!("SB-XHTTP: {e:#}"); } }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+struct DirectRouter;
+impl Router for DirectRouter {
+    async fn route(&self, ctx: &FlowContext) -> eyre::Result<RouteAction> {
+        if matches!(&ctx.target,wind_core::types::TargetAddr::Domain(n,0) if n=="sp.v2.udp-over-tcp.arpa")
+        {
+            Ok(RouteAction::Forward("uot".into()))
+        } else {
+            Ok(RouteAction::Forward("direct".into()))
+        }
+    }
+}
+impl Direct {
+    async fn accept(&self, s: TcpStream, peer: SocketAddr, stop: CancellationToken) -> Result<()> {
+        s.set_nodelay(true)?;
+        let local = s.local_addr()?;
+        let io = self.tls.accept(s, peer, local, stop).await?;
+        serve_h2(io, &self.path, self.window, self.fast, &self.users).await
+    }
+}
+pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    path: &str,
+    window: u32,
+    fast: bool,
+    users: &HashSet<Uuid>,
+) -> Result<()> {
+    let (mut conn, req, mut reply) = timeout(sb_h2::DIAL, async {
+        let mut conn = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .max_header_list_size(sb_h2::HEADERS)
+            .max_frame_size(sb_h2::FRAME)
+            .initial_window_size(window)
+            .initial_connection_window_size(window)
+            .handshake::<_, bytes::Bytes>(io)
+            .await?;
+        let (req, reply) = conn.accept().await.context("no SB-XHTTP request")??;
+        Ok::<_, anyhow::Error>((conn, req, reply))
+    })
+    .await??;
+    if req.method() != http::Method::POST
+        || req.uri().path() != path
+        || req.uri().query().is_some()
+        || !sb_h2::binary(req.headers())
+    {
+        reply.send_response(http::Response::builder().status(404).body(())?, true)?;
+        conn.graceful_shutdown();
+        let _ = timeout(
+            Duration::from_secs(1),
+            std::future::poll_fn(|cx| conn.poll_closed(cx)),
+        )
+        .await;
+        bail!("rejected H2 envelope")
+    }
+    let tx = reply.send_response(sb_h2::response(), false)?;
+    let stream = sb_h2::Stream::new(req.into_body(), tx, fast);
+    let transfer = relay(stream, users);
+    tokio::pin!(transfer);
+    let result = loop {
+        tokio::select! {
+            r=&mut transfer=>break r,
+            more=conn.accept()=>match more{
+                Some(Ok((_,mut second)))=>second.send_reset(h2::Reason::REFUSED_STREAM),
+                Some(Err(e))=>return Err(e.into()),
+                None=>return Ok(()),
+            }
+        }
+    };
+    conn.graceful_shutdown();
+    let _ = timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| conn.poll_closed(cx)),
+    )
+    .await;
+    result
+}
+async fn header<T: AsyncRead + Unpin>(
+    io: &mut T,
+    users: &HashSet<Uuid>,
+) -> Result<(bool, String, u16)> {
+    let mut pre = [0; 19];
+    io.read_exact(&mut pre).await?;
+    ensure!(
+        pre[0] == 0 && pre[17] == 0 && users.contains(&Uuid::from_slice(&pre[1..17])?),
+        "invalid VLESS header"
+    );
+    ensure!(matches!(pre[18], 1 | 2), "only TCP/UDP");
+    let port = io.read_u16().await?;
+    ensure!(port != 0, "bad port");
+    let host = match io.read_u8().await? {
+        1 => {
+            let mut a = [0u8; 4];
+            io.read_exact(&mut a).await?;
+            IpAddr::from(a).to_string()
+        }
+        2 => {
+            let n = io.read_u8().await? as usize;
+            let mut name = vec![0; n];
+            io.read_exact(&mut name).await?;
+            ensure!(
+                n > 0
+                    && name
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)),
+                "invalid DNS name"
+            );
+            String::from_utf8(name)?
+        }
+        3 => {
+            let mut a = [0u8; 16];
+            io.read_exact(&mut a).await?;
+            IpAddr::from(a).to_string()
+        }
+        _ => bail!("bad address family"),
+    };
+    Ok((pre[18] == 2, host, port))
+}
+async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>) -> Result<()> {
+    let (udp, host, port) = timeout(sb_h2::DIAL, header(&mut io, users)).await??;
+    if !udp {
+        let mut remote = timeout(sb_h2::DIAL, TcpStream::connect((host.as_str(), port))).await??;
+        remote.set_nodelay(true)?;
+        io.write_all(&[0, 0]).await?;
+        tokio::io::copy_bidirectional_with_sizes(&mut io, &mut remote, 32768, 32768).await?;
+    } else {
+        io.write_all(&[0, 0]).await?;
+        udp_relay(io, &host, port).await?;
+    }
+    Ok(())
+}
+async fn udp_relay<T: AsyncRead + AsyncWrite + Unpin>(io: T, host: &str, port: u16) -> Result<()> {
+    let dst = timeout(sb_h2::DIAL, tokio::net::lookup_host((host, port)))
+        .await??
+        .next()
+        .context("DNS")?;
+    let udp = UdpSocket::bind(if dst.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    udp.connect(dst).await?;
+    let (mut rx, mut tx) = tokio::io::split(io);
+    let upload = async {
+        let mut b = vec![0; 65535];
+        loop {
+            let n = timeout(Duration::from_secs(180), rx.read_u16()).await?? as usize;
+            timeout(sb_h2::DIAL, rx.read_exact(&mut b[..n])).await??;
+            udp.send(&b[..n]).await?;
+        }
+    };
+    let download = async {
+        let mut b = vec![0; 65537];
+        loop {
+            let n = udp.recv(&mut b[2..]).await?;
+            b[..2].copy_from_slice(&(n as u16).to_be_bytes());
+            tx.write_all(&b[..n + 2]).await?;
+        }
+    };
+    let result: Result<()> = tokio::select! {r=upload=>r,r=download=>r};
+    result?;
+    Ok(())
+}
+struct Uot;
+#[async_trait::async_trait]
+impl wind_core::Outbound for Uot {
+    async fn handle_tcp(
+        &self,
+        _: FlowContext,
+        mut io: Box<dyn wind_core::tcp::AbstractTcpStream + 'static>,
+    ) -> eyre::Result<()> {
+        let (host, port) = timeout(sb_h2::DIAL, async {
+            eyre::ensure!(io.read_u8().await? == 1, "expected UoT v2 connect");
+            let host = match io.read_u8().await? {
+                1 => {
+                    let mut a = [0; 4];
+                    io.read_exact(&mut a).await?;
+                    IpAddr::from(a).to_string()
+                }
+                3 => {
+                    let mut name = vec![0; io.read_u8().await? as usize];
+                    io.read_exact(&mut name).await?;
+                    eyre::ensure!(
+                        !name.is_empty()
+                            && name
+                                .iter()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)),
+                        "bad domain"
+                    );
+                    String::from_utf8(name)?
+                }
+                4 => {
+                    let mut a = [0; 16];
+                    io.read_exact(&mut a).await?;
+                    IpAddr::from(a).to_string()
+                }
+                _ => eyre::bail!("bad UoT address"),
+            };
+            Ok::<_, eyre::Report>((host, io.read_u16().await?))
+        })
+        .await??;
+        eyre::ensure!(port != 0, "bad UoT port");
+        udp_relay(io, &host, port)
+            .await
+            .map_err(|e| eyre::eyre!("{e}"))
+    }
+    async fn handle_udp(&self, _: FlowContext, _: wind_core::udp::UdpStream) -> eyre::Result<()> {
+        eyre::bail!("expected a TUIC stream")
+    }
+}

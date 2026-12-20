@@ -1,0 +1,14 @@
+/target/
+/dist/
+__pycache__/
+*.pyc
+*.log
+*.db
+*.jks
+*.keystore
+*.p12
+*.key
+/config.json
+/server.json
+/client.json
+/.idea/

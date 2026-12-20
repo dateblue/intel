@@ -1,0 +1,69 @@
+[package]
+name = "sb-rust"
+version = "5.2.0-preview.2"
+edition = "2024"
+license = "GPL-3.0-or-later"
+default-run = "sb-rust"
+
+[workspace]
+resolver = "3"
+exclude = ["external"]
+members = ["vendor/clash-lib", "vendor/clash-dns", "vendor/clash-netstack", "vendor/core-reality", "vendor/sb-srs","vendor/sb-h2"]
+default-members = ["."]
+
+[workspace.package]
+version = "0.13.0"
+repository = "https://github.com/oxi-proxy/clash-rs.git"
+edition = "2024"
+authors = ["clash-rs contributors"]
+homepage = "https://github.com/oxi-proxy/clash-rs"
+
+[workspace.lints.rust]
+unexpected_cfgs = {level = "allow"}
+
+[lib]
+name = "sb_rust"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+sb-h2 = {path="vendor/sb-h2"}
+clash-lib = { path="vendor/clash-lib", default-features=false, features=["tun","tuic"] }
+sb-srs = { path="vendor/sb-srs" }
+serde_json = "1"
+anyhow = "1"
+uuid = "1"
+tokio = {version="1", features=["full"]}
+tokio-util = {version="0.7",features=["rt"]}
+ipnet = "2"
+base64 = "0.23"
+bytes = "1"
+http = "1"
+h2 = "0.4"
+serde_yaml = {package="yaml_serde",version="0.10"}
+
+[target.'cfg(target_os = "linux")'.dependencies]
+core-reality = {path="vendor/core-reality"}
+wind-base = "=0.2.1"
+wind-core = { version="=0.2.1", default-features=false }
+wind-tuic = { version="=0.2.1", default-features=false, features=["server","client","quinn"] }
+eyre = "0.6"
+async-trait = "0.1"
+rustls-pemfile = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.4"
+
+[profile.release]
+opt-level = 3
+codegen-units = 12
+strip = "symbols"
+lto = "thin"
+panic = "abort"
+
+[patch.crates-io]
+rustls = { path="external/rustls/rustls" }
+tokio-rustls = { path="external/tokio-rustls" }
+libyaml-rs = { path="external/libyaml-rs" }
+
+[lints]
+workspace=true

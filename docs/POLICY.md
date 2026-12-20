@@ -1,0 +1,44 @@
+# R2 的 DNS、TUN 与路由
+
+## 同一份配置怎样适应不同网络
+
+保留模板的 `prefer_ipv6`、TUN 双栈地址及两个虚拟 DNS 地址。虚拟接口有 IPv6 地址并不能证明宽带提供 IPv6。Windows 和 Linux 以默认出口网卡的地址为依据，启用 TUN 自动检测时监听网络事件。Android 使用系统默认网络回调和默认路由，应用自身的 UID 排除在 VPN 外。切换时刷新 DNS 缓存并重新建立上游连接。已建立的长连接可能中断，系统和应用也可能另有缓存。
+
+| 物理出口 | 内核拨号解析 | 应用查询 |
+|---|---|---|
+| 确认只有 IPv4 | 自动和优先策略选择 IPv4 | 最终命中直连 dns_direct、正常且仅含公网 IPv6 地址的 AAAA 响应返回 NOERROR 空应答。A 查询继续正常工作 |
+| 双栈 | 按 prefer_ipv6 或 prefer_ipv4 选择，首选族迟迟无结果时允许另一族参与解析 | 按规则返回真实结果或 FakeIP |
+| 确认只有 IPv6 | 自动和优先策略选择 IPv6 | 不全局屏蔽 A，保留 FakeIP 和代理使用域名的能力。没有内置 DNS64 或 NAT64 |
+| 不能确认 | 沿用配置允许的协议族 | 不做直连 AAAA 抑制 |
+
+- 抑制只作用于交给应用的最后一步。hosts、FakeIP、其他上游、内网或混合 IPv6 响应、DNSSEC DO 查询和带 AD 的应答不参与此转换。此保护不提供 DNSSEC 验证。专用模板使用 dns_direct 标签。简易模板缺少此标签时，以无 detour 的真实 final 作为直连目标。
+- 显式 ipv4_only 或 ipv6_only 会限制全局查询类型。纯 IPv6 接入也保留虚拟 IPv4 TUN 地址。上游和节点必须有可达地址，单靠策略无法使纯 IPv6 网络访问仅提供 IPv4 的服务器。接口检测无法识别已分配公网 IPv6 地址但实际丢包的链路。
+- 仅在 Windows 或 Linux 上用 SOCKS 而不启用 TUN 时，桌面网络变化监听不会启动。Android 的默认网络变化经 JNI 发送给 Rust。模拟网络状态验证了接收和刷新路径，实机事件还需验证。
+
+## 有序 DNS
+
+1. 按顺序查 hosts 和节点例外。预置地址用于加密上游的域名引导。模板给出五组静态地址，仅作为配置示例，使用前确认地址仍适用。节点解析器要求直连，避免用代理解析自己的服务器。
+2. ads 命中返回 NXDOMAIN。direct 和 cn 使用真实 DNS。google、netflix 和 proxy 返回双栈 FakeIP。示例沿用 28.0.0.0/8、2001:db8::/32。前者属于公网空间，有真实目的地址重叠风险，部署前检查路由。TUN 地址池与 FakeIP 重叠将拒绝启动。
+3. 未命中时 evaluate 查询 dns_direct。match_response 检查响应中的 IP，命中 privateip 或 cnip 才 respond。其余查询交给最后一条 FakeIP 规则。因此未知域名会先发给直连上游。要求永远不送往直连的域名应提前匹配代理规则。FakeIP 主要用于 A 和 AAAA。
+4. 服务表里声明 dns_proxy、dns_netflix 并不会自动选中它们。模板中 Netflix 客户端先取 FakeIP，再由 route 选择 NETFLIX 组。若需要客户端直接查指定的加密上游，需在 FakeIP 规则之前把相应域名指向该真实服务器。
+5. 可用真实上游类型为 UDP、TCP、TLS、HTTPS 的 /dns-query 和 QUIC。加密域名上游的 domain_resolver 可指向预定义 hosts。规则可匹配域名、后缀、关键词、查询类型、规则集及响应地址，支持逻辑组合、取反、按规则禁用缓存和重写 TTL。缓存按上游、域名和记录类型隔离。optimistic 为 true 时允许过期后 30 秒内短暂返回旧正向答案并限并发刷新。反向记录按 TTL 淘汰，上限一小时。共享 CDN IP 的反查可能对应最近解析的其他域名。
+
+## 路由与系统接管
+
+- route.rules 按顺序匹配。常用条件包括域名、后缀、关键词、正则、目的和源 CIDR、私网、端口及范围、网络、IP 版本、可区分的入站、规则集和可取得的进程信息。逻辑条件支持 and、or、invert。进程和应用元数据因平台不同，不能依赖 Android 包名。端口范围使用 1000:2000。包含逗号或圆括号的正则当前会被拒绝。
+- route 和 reject 为终止动作。首条可选 sniff 支持 TCP 的 HTTP Host 和 TLS SNI，最多读取 16 KiB，默认 300 毫秒，保留原目的 IP 并回放首包。没有 QUIC 嗅探。resolve 可指定真实 DNS、策略及 route_only，按选出的一个地址匹配后续规则。route_only 为 true 时保留原域名，解析失败拒绝连接。域名不会仅因后续 IP 规则就自动做一次真实查询。
+- TUN 的 hijack-dns 接管 TCP 和 UDP 端口 53，不能代替任意端口的协议识别。自定义 dns_address 要在对应子网中且不同于接口地址。Windows strict_route 依赖系统过滤功能。Linux 和 Android 使用各自的路由机制。Linux 旁路由仍须由系统把客户端流量引入 TUN，检查现有 DNS 转发及 IPv6 路由。Android 自定义 route_exclude_address 要求 Android 13 或更高版本。旧系统遇到此项会停止启动，避免漏执行排除规则。
+- SRS 二进制 v1 至 v5 支持本地文件或直连 HTTPS 下载。启动要成功加载全部引用集，初始化等待上限 45 秒。下载源不能依赖尚未启动的代理。没有实测用户自己的远程 SRS 或全部复合规则语义。
+- Linux 的独立 SB-XHTTP、TUIC 服务端仍使用系统解析和直接出口。本文面向客户端。加密配置、代理组、服务端入站等仍须按本项目支持范围迁移。
+
+## 实机验收建议
+
+先用另外的端口和测试配置。Windows 上以管理员权限单独启动 Rust TUN，避免同时开启两个 VPN。选择确定属于直连规则且有双栈记录的域名，保持同一份配置切换网络。以下命令只查本机虚拟 DNS，不会清缓存或修改系统。
+
+~~~powershell
+Resolve-DnsName mp.weixin.qq.com -Type A -Server 172.18.0.2 -DnsOnly
+Resolve-DnsName mp.weixin.qq.com -Type AAAA -Server 172.18.0.2 -DnsOnly
+Resolve-DnsName mp.weixin.qq.com -Type AAAA -Server fd00:ffff:ffff:ffff::2 -DnsOnly
+~~~
+
+确认两条 DNS 入口结果一致，在可用的双栈网络复查 AAAA。再确认代理域名仍取到 FakeIP、广告域名按规则拦截、Yacd 切换节点可用。Android 另查 Wi-Fi 与蜂窝网切换。若需回退，停止测试内核后重新启用原有配置。

@@ -1,0 +1,20 @@
+{
+  "rule_set": [
+    {
+      "type": "remote",
+      "format": "binary",
+      "tag": "cn",
+      "url": "https://rules.example.org/cn.srs",
+      "update_interval": "24h"
+    }
+  ],
+  "rules": [
+    {
+      "rule_set": [
+        "cn"
+      ],
+      "outbound": "local"
+    }
+  ],
+  "final": "PROXY"
+}

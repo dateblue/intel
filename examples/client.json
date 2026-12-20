@@ -1,0 +1,147 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "listen": "127.0.0.1",
+      "listen_port": 10808,
+      "tag": "loopback"
+    }
+  ],
+  "outbounds": [
+    {
+      "server": "node.example.org",
+      "server_port": 443,
+      "tag": "SB",
+      "type": "vless",
+      "uuid": "c0ffee01-1111-4bbb-8000-000000000001",
+      "transport": {
+        "type": "sbxhttp",
+        "path": "/r1-test",
+        "recovery_profile": "fast"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.org",
+        "alpn": [
+          "h2"
+        ],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "short_id": "8badf00d01234567"
+        }
+      }
+    },
+    {
+      "server": "node.example.org",
+      "server_port": 443,
+      "type": "hysteria2",
+      "tag": "HY",
+      "up_mbps": 50,
+      "down_mbps": 200,
+      "password": "REPLACE_HY_PASSWORD",
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.org",
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    {
+      "tag": "TU",
+      "type": "tuic",
+      "server": "node.example.org",
+      "server_port": 8443,
+      "uuid": "c0ffee01-1111-4bbb-8000-000000000001",
+      "password": "REPLACE_TUIC_PASSWORD",
+      "congestion_control": "bbr3",
+      "udp_over_stream": true,
+      "heartbeat": "10s",
+      "zero_rtt_handshake": false,
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.org",
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    {
+      "type": "selector",
+      "tag": "PROXY",
+      "outbounds": [
+        "SB",
+        "HY",
+        "TU"
+      ],
+      "default": "SB"
+    },
+    {
+      "type": "direct",
+      "tag": "local"
+    }
+  ],
+  "dns": {
+    "servers": [
+      {
+        "type": "quic",
+        "tag": "cn",
+        "server": "dns.alidns.com",
+        "server_port": 853
+      },
+      {
+        "type": "fakeip",
+        "tag": "fake",
+        "inet4_range": "198.18.0.1/16",
+        "inet6_range": "fd12:ffff::1/96"
+      }
+    ],
+    "final": "cn",
+    "strategy": "auto",
+    "fake_ip_filter": [
+      "+.cn",
+      "+.qq.com",
+      "+.weixin.qq.com",
+      "+.example.org"
+    ]
+  },
+  "route": {
+    "auto_detect_interface": true,
+    "rules": [
+      {
+        "domain_suffix": [
+          "cn",
+          "qq.com"
+        ],
+        "outbound": "local"
+      },
+      {
+        "ip_cidr": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "127.0.0.0/8",
+          "::1/128",
+          "fc00::/7"
+        ],
+        "outbound": "local"
+      }
+    ],
+    "final": "PROXY"
+  },
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "external_ui": "yacd",
+      "secret": "REPLACE_YACD_SECRET_32_BYTES"
+    }
+  }
+}

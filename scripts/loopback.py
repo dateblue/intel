@@ -1,0 +1,146 @@
+"""Ephemeral local-only regression test, no Internet and no production credentials."""
+import argparse, contextlib, http.client, json, os, pathlib, secrets, socket, socketserver
+import ssl, struct, subprocess as sp, tempfile, threading, time, uuid
+from contextlib import ExitStack
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+H='127.0.0.1'
+def read_exact(s,n):
+    data=bytearray()
+    while len(data)<n:
+        part=s.recv(n-len(data))
+        if not part: raise RuntimeError(f'unexpected EOF after {len(data)}/{n}')
+        data.extend(part)
+    return bytes(data)
+def port(udp=False):
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
+        s.bind((H,0));return s.getsockname()[1]
+def openssl(*a):
+    sp.run(['openssl',*a],check=True,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+def certs():
+    openssl('req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-x509','-subj','/CN=Loopback CA','-days','1','-addext','basicConstraints=critical,CA:TRUE','-keyout','ca.key','-out','ca.pem')
+    openssl('req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-subj','/CN=localhost','-keyout','leaf.key','-out','leaf.csr')
+    pathlib.Path('ext').write_text('basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
+    openssl('x509','-req','-in','leaf.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-days','1','-out','leaf.pem','-extfile','ext')
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(10)
+        while data:=self.request.recv(65536):self.request.sendall(data)
+class UDP(socketserver.BaseRequestHandler):
+    def handle(self):data,s=self.request;s.sendto(data,self.client_address)
+class Cover(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(5)
+        try:
+            with self.server.ctx.wrap_socket(self.request,server_side=True) as s:s.recv(512)
+        except (OSError,ssl.SSLError):pass
+def serve(stack,handler):
+    cls=socketserver.ThreadingUDPServer if handler is UDP else socketserver.ThreadingTCPServer
+    s=stack.enter_context(cls((H,0),handler));s.daemon_threads=True
+    if handler is Cover:
+        s.ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);s.ctx.minimum_version=ssl.TLSVersion.TLSv1_3
+        s.ctx.set_alpn_protocols(['h2']);s.ctx.load_cert_chain('leaf.pem','leaf.key')
+    threading.Thread(target=s.serve_forever,args=(.05,),daemon=True).start();stack.callback(s.shutdown)
+    return s.server_address[1]
+def save(name,v):
+    pathlib.Path(name).write_text(json.dumps(v))
+def start(stack,exe,cfg,name):
+    save(name,cfg);sp.run([exe,'check','-c',name],check=True,timeout=25)
+    log=stack.enter_context(open(name+'.log','wb'))
+    p=sp.Popen([exe,'run','-c',name],stdout=log,stderr=sp.STDOUT)
+    def close():
+        if p.poll() is None:p.terminate()
+        try:p.wait(4)
+        except sp.TimeoutExpired:p.kill();p.wait()
+    stack.callback(close);return p
+def proxy(socks):
+    s=socket.create_connection((H,socks),timeout=6)
+    s.settimeout(10);s.sendall(b'\x05\x01\x00')
+    assert read_exact(s,2)==b'\x05\x00'
+    return s
+def request(s,cmd,p):
+    s.sendall(bytes([5,cmd,0,1])+socket.inet_aton(H)+struct.pack('!H',p))
+    r=read_exact(s,4);assert r[:2]==bytes([5,0]),r
+    ip=socket.inet_ntop(socket.AF_INET if r[3]==1 else socket.AF_INET6,read_exact(s,4 if r[3]==1 else 16))
+    return ip,struct.unpack('!H',read_exact(s,2))[0]
+def dashboard(port,token,mode):
+    def api(method,path,data=None,auth=True):
+        c=http.client.HTTPConnection(H,port,timeout=4)
+        h={'Content-Type':'application/json'}
+        if auth:h['Authorization']='Bearer '+token
+        c.request(method,path,body=None if data is None else json.dumps(data),headers=h)
+        r=c.getresponse();body=r.read();c.close();return r.status,body
+    assert api('GET','/proxies',auth=False)[0] in (401,403)
+    assert api('GET','/ui/',auth=False)[0]==200
+    result=api('PUT','/proxies/PROXY',{'name':mode});assert result[0] in (200,202,204),result
+    assert json.loads(api('GET','/proxies')[1])['proxies']['PROXY']['now']==mode
+def run(exe,mode,skip_udp=False):
+    print('Probing',mode,flush=True)
+    with ExitStack() as st:
+        echo=serve(st,Echo);udp=serve(st,UDP);cover=serve(st,Cover)
+        server=json.loads((ROOT/'examples/server.json').read_text())
+        client=json.loads((ROOT/'examples/client.json').read_text())
+        idx={'sb':0,'hy2':1,'tuic':2,'tuic-native':2}[mode]
+        srv=server['inbounds'][idx];node=client['outbounds'][idx]
+        tunnel=port(idx!=0);ctl=port();local=port()
+        srv.update(listen=H,listen_port=tunnel);node.update(server=H,server_port=tunnel,tag=mode)
+        if idx!=1:srv['users'][0]['uuid']=node['uuid']=str(uuid.uuid4())
+        if idx==0:
+            result=sp.check_output([exe,'generate','reality-keypair'],text=True)
+            kp=dict(x.split(': ',1) for x in result.strip().splitlines())
+            srv['tls']['server_name']=node['tls']['server_name']='localhost'
+            srv['tls']['reality'].update(private_key=kp['PrivateKey'],handshake=dict(server=H,server_port=cover))
+            node['tls']['reality']['public_key']=kp['PublicKey']
+        else:
+            srv['users'][0]['password']=node['password']=secrets.token_hex(16)
+            node['tls'].update(server_name='localhost',certificate_path='ca.pem')
+            srv['tls'].update(certificate_path='leaf.pem',key_path='leaf.key')
+            if mode=='tuic-native':node['udp_over_stream']=False
+        server['inbounds']=[srv];client.pop('dns')
+        client['inbounds']=[dict(type='socks',listen=H,listen_port=local)]
+        client['outbounds']=[node,dict(type='selector',tag='PROXY',outbounds=['local',mode]),dict(type='direct',tag='local')]
+        client['route']={'final':'PROXY'}
+        token=secrets.token_hex(16)
+        client['experimental']['clash_api'].update(external_controller=f'{H}:{ctl}',secret=token)
+        import shutil
+        shutil.copytree(ROOT/'yacd','yacd',dirs_exist_ok=True)
+        a=start(st,exe,server,'server.json');b=start(st,exe,client,'client.json')
+        for _ in range(150):
+            if a.poll()!=None or b.poll()!=None:raise RuntimeError('startup failed')
+            try:
+                with socket.create_connection((H,local),.2):pass
+                with socket.create_connection((H,ctl),.2):pass
+                break
+            except OSError:time.sleep(.1)
+        time.sleep(.25)
+        dashboard(ctl,token,mode)
+        def transfer():
+            with proxy(local) as s:
+                request(s,1,echo)
+                data=os.urandom(192*1024)
+                s.sendall(data);assert read_exact(s,len(data))==data
+        transfer()
+        if not skip_udp:
+            with proxy(local) as s,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                _,bound=request(s,3,0);sock.settimeout(8)
+                for n in (57,1100,1350):
+                    payload=os.urandom(n)
+                    packet=b'\0\0\0\1'+socket.inet_aton(H)+struct.pack('!H',udp)+payload
+                    sock.sendto(packet,(H,bound));assert sock.recvfrom(65536)[0][10:]==payload
+        # Negative control: a misrouted DIRECT would still succeed here.
+        a.kill();a.wait()
+        try:transfer()
+        except (OSError,RuntimeError,AssertionError):pass
+        else:raise AssertionError('traffic survived removal of the selected relay')
+        print('PASS',mode,flush=True)
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','tuic','sb','tuic-native']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
+    exe=str(pathlib.Path(a.exe).resolve())
+    with tempfile.TemporaryDirectory() as tmp,contextlib.chdir(tmp):
+        certs()
+        for mode in ([a.mode] if a.mode else ['sb','hy2','tuic','tuic-native']):
+            try:run(exe,mode,a.skip_udp)
+            except Exception:
+                for f in pathlib.Path('.').glob('*.log'):
+                    print(f.name,f.read_text(errors='ignore')[-2400:])
+                raise
+if __name__=='__main__':main()

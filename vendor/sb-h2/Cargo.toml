@@ -1,0 +1,13 @@
+[package]
+name="sb-h2"
+version="0.1.0"
+edition="2024"
+license="GPL-3.0-or-later"
+[dependencies]
+h2="0.4"
+http="1"
+tokio={version="1",features=["full"]}
+bytes="1"
+
+[lints]
+workspace=true

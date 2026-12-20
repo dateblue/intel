@@ -1,0 +1,24 @@
+# Source, licenses and changes
+
+SB-Rust R2 is a new Rust integration and a partial reimplementation of the user-supplied SB-XHTTP R5.2 direct profile. Original SB-Rust glue and transport are provided under GPL-3.0-or-later. The separate components below retain their respective licenses. Keep source and notices with any distributed build. No user keys, node addresses or original client profiles are provided.
+
+| Component | Upstream and revision | Local scope |
+|---|---|---|
+| R5.2 reference | sb-R5.2-fixed.zip, SHA-256 bd2d3e1faf253f2aa7550fd82e2dc47b8ff2bd0417599ec14f35f17c06253f89 | Port of the direct transport behavior and selected JSON semantics. No Go binary or source used at runtime. |
+| Rust networking libraries | [oxi-proxy/clash-rs v0.13.0](https://github.com/oxi-proxy/clash-rs/tree/v0.13.0), Apache-2.0, see vendor/LICENSE | Selected clash-lib, clash-dns and clash-netstack library sources. Standalone CLI, dashboard build, optional protocols and upstream test targets omitted or disabled. Modified VLESS, Reality ALPN, XHTTP path, HY2 Brutal, custom CA, UoT, SRS, ordered DNS policy, address family monitoring, DoQ detour, rule actions, HTTP/TLS sniffing, controller and TUN descriptor handling. The library still contains some general-purpose protocol modules outside the public R2 profile. |
+| Server transport | [WutherCore core-reality](https://github.com/MiChongs/WutherCore/tree/cb8789df7d6610ee6c1f31caefc72b66af3b01a5/crates/core-reality), MIT | Server portion only. Client exports and dependencies removed. AWS-LC imports adjusted. Only clients offering h2 are accepted for SB-XHTTP. The server explicitly selects h2 via ALPN. Retains WutherCore and Shoes licensing, see vendor/core-reality/NOTICE.md and LICENSE-SHOES. |
+| SRS | [WutherCore core-ruleset](https://github.com/MiChongs/WutherCore/tree/cb8789df7d6610ee6c1f31caefc72b66af3b01a5/crates/core-ruleset), MIT | Parser and matching IR only, new standalone manifest and error module. Data loading and refresh are provided by the separate networking library. |
+| TUIC v5 | [Wind](https://github.com/rust-proxy/wind), wind-tuic 0.2.1, MPL-2.0 | Locked Cargo dependency. Quinn backend. The server assembly is adapted from the clash-rs Wind integration. The UoT v2 endpoint is local to this project. |
+| Yacd | [haishanh/yacd v0.3.8](https://github.com/haishanh/yacd/releases/tag/v0.3.8), MIT | Public release static files. Original archive SHA-256 d5d7ecde91a708a79386116753e32a59f32c8cb8eec80ded56c3ab94e511ba50. License in yacd/LICENSE. |
+
+## Pinned build dependencies
+
+The external directory contains build sources for the original Git patches in clash-rs Cargo.lock, with development-only material and unused workspace members trimmed. Cargo uses local paths. It does not follow development branches. The remaining registry sources and checksums are in Cargo.lock.
+
+- [oxi-proxy/rustls](https://github.com/oxi-proxy/rustls/tree/194ced9447541db91eccf7d87eb50825f1648196)
+- [oxi-proxy/tokio-rustls](https://github.com/oxi-proxy/tokio-rustls/tree/b26e3e2b7a0161d505fd12d6e545b16463f1a45f)
+- [oxi-proxy/libyaml-rs](https://github.com/oxi-proxy/libyaml-rs/tree/957b6b9749b1d0c713663aa21d50ed9c19272740)
+- [oxi-proxy/listeners](https://github.com/oxi-proxy/listeners/tree/30ff235494856724674a794d67d49c6303908f66)
+- [bluecatengineering/dhcproto](https://github.com/bluecatengineering/dhcproto/tree/eece41c9a13b0e4912fb9a8f08401ab01b4123d4)
+
+The Rust service uses native crypto and compression dependencies including AWS-LC and zstd. The Android host uses Java for Android APIs. This is not a claim that all transitive dependencies are implemented entirely in Rust.

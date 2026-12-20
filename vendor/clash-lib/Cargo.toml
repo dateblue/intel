@@ -1,0 +1,217 @@
+[package]
+name = "clash-lib"
+repository = { workspace = true }
+version = { workspace = true }
+edition = { workspace = true }
+
+[features]
+default = []
+tuic = ["dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto"]
+tun = ["dep:tun-rs", "dep:netlink-packet-core", "dep:netlink-packet-route", "dep:route_manager", "dep:watfaq-netstack", "dep:smoltcp"]
+zero_copy = []
+bench = []
+[dependencies]
+sb-h2 = {path="../sb-h2"}
+sb-srs = {path="../sb-srs"}
+# Async
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["net", "codec", "io", "compat", "rt"] }
+futures = "0.3"
+async-trait = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
+hyper-util = "0.1"
+
+# Network proto
+http = { version = "1" }
+http-body-util = "0.1.3"
+socket2 = { version = "0.6", features = ["all"] }
+tokio-tungstenite = "0.30.0"
+
+# TLS
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "brotli"] }
+rustls-pemfile = "2"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+webpki-roots = "1.0"
+
+# Error handing & logging
+thiserror = "2"
+anyhow = "1"
+
+# logging
+time = { version = "0.3", features = ["macros", "local-offset"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
+tracing-appender = { version = "0.2" }
+tracing-log = "0.2"
+
+
+# Data structures
+url = "2"
+idna = "1"
+bytes = "1"
+ipnet = { version = "2", features = ["serde"] }
+regex = "1"
+byteorder = "1"
+lru_time_cache = "0.11"
+hashlink = "0.11"
+uuid = { version = "1", features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
+network-interface = { version = "2" }
+base64 = "0.23"
+hex = "0.4"
+zstd = "0.14"
+portable-atomic = { version = "1", features = ["serde"] }
+generic-array = "1.4"
+
+h2 = "0.4"
+prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
+libc = "0.2"
+
+ip_network_table-deps-treebitmap = "0.5"
+
+# Algorithms
+crc32fast = "1"
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+chacha20poly1305 = "0.11"
+aead = { version = "0.5", features = ["std"] }
+aes = "0.9"
+aes-gcm = "0.11"
+cfb-mode = "0.9"
+const-fnv1a-hash = "1"
+
+axum = { version = "0.8", features = ["ws"] }
+# Held at 0.6: tower-http 0.7's `serve_dir` (pulled in by the `fs` feature, used
+# for the dashboard's ServeDir) imports `std::sync::atomic::AtomicU64`, which
+# does not exist on 32-bit targets — it breaks the mips/mipsel builds. Bump once
+# tower-http uses portable-atomic (or the `fs` feature is dropped).
+tower-http = { version = "0.6", features = ["fs", "trace", "cors"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Dashboard auto-download
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+
+# Builtin dashboard
+
+# TUN
+tun-rs = { version = "2.8.19", features = ["async", "async_framed"], optional = true }
+watfaq-netstack = { path = "../clash-netstack", optional = true }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
+
+# WireGuard
+
+serde = { version = "1", features = ["derive"] }
+serde_yaml = { package = "yaml_serde", version = "0.10" }
+serde_ignored = "0.1"
+serde_json = "1"
+erased-serde = "0.4"
+
+
+# Macro Magic
+educe = "0.8"
+
+# DNS
+watfaq-dns = { path = "../clash-dns" }
+hickory-net = { version = "0.26", default-features = false, features = ["https-aws-lc-rs"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+hickory-proto = { version = "0.26", default-features = false }
+
+dhcproto = { path = "../../external/dhcproto" }
+ssh-key = { version = "0.6", features = ["std"] }
+
+rand = "0.10"
+tracing = "0.1"
+
+maxminddb = "0.33"
+public-suffix = "0.1"
+murmur3 = "0.5"
+
+
+
+# Keep all Wind crates on the same exact release.
+wind-tuic = { version = "=0.2.1", optional = true, default-features = false, features = ["client", "quinn"] }
+wind-core = { version = "=0.2.1", optional = true, default-features = false }
+wind-quic = { version = "=0.2.1", optional = true, default-features = false, features = ["quinn"] }
+# Explicit aliases distinguish the fork's quinn and quinn_proto libraries from Hysteria2's Quinn.
+wind-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false, features = ["runtime-tokio"] }
+wind-quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false }
+
+quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-aws-lc-rs"] }
+
+# hysteria2
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
+blake2 = "0.11.0"
+digest = "0.11.3"
+
+memory-stats = "1.0.0"
+
+# ssh
+
+# shadowquic
+
+# experimental
+
+# Native AEAD for VMess; the TLS/QUIC stack already pulls in aws-lc-rs.
+aws-lc-rs = { version = "1", default-features = false }
+
+# tproxy
+tempfile = "3.27"
+notify = "9"
+percent-encoding = "2.3.2"
+indexmap = { version = "2", features = ["serde"] }
+radix_trie = "0.3"
+aho-corasick = "1.1"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"
+anyhow = "1"
+
+[target.'cfg(any(target_os="linux", target_os="macos", target_os="windows", target_os="freebsd", target_os="openbsd", target_os="netbsd"))'.dependencies]
+# Cross-compile BSD helpers and preserve shared Linux socket owners.
+listeners = { path = "../../external/listeners" }
+
+[target.'cfg(target_os="linux")'.dependencies]
+# The versions tun-rs already uses, through route_manager.
+netlink-packet-core = { version = "0.8", optional = true }
+netlink-packet-route = { version = "0.28", optional = true }
+
+[target.'cfg(target_os="macos")'.dependencies]
+# The version tun-rs already uses.
+route_manager = { version = "0.2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+hyperlocal = { version = "0.9", features = ["client"] }
+
+[target.'cfg(any(target_os="linux", target_os="android"))'.dependencies]
+
+[target.'cfg(macos)'.dependencies]
+security-framework = "3.7.0"
+
+[target.'cfg(target_os="ios")'.dependencies]
+tracing-oslog = "0.3"
+
+[target.'cfg(all(windows, target_env = "msvc", any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+tun-rs = { version = "2.8.19", features = ["wintun-embed"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Networking_WinSock",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_System_Rpc",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading"
+] }
+
+[lints]
+workspace = true

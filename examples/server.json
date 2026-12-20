@@ -1,0 +1,88 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "local"
+    }
+  ],
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "sb-in",
+      "listen": "::",
+      "listen_port": 443,
+      "users": [
+        {
+          "uuid": "c0ffee01-1111-4bbb-8000-000000000001"
+        }
+      ],
+      "transport": {
+        "type": "sbxhttp",
+        "path": "/r1-test",
+        "recovery_profile": "fast"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.org",
+        "alpn": [
+          "h2"
+        ],
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "www.example.org",
+            "server_port": 443
+          },
+          "private_key": "REPLACE_REALITY_PRIVATE_KEY",
+          "short_id": [
+            "8badf00d01234567"
+          ]
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy-in",
+      "listen": "::",
+      "listen_port": 443,
+      "tls": {
+        "enabled": true,
+        "certificate_path": "/opt/sb/server.crt",
+        "key_path": "/opt/sb/server.key",
+        "alpn": [
+          "h3"
+        ]
+      },
+      "users": [
+        {
+          "name": "owner",
+          "password": "REPLACE_HY_PASSWORD"
+        }
+      ]
+    },
+    {
+      "type": "tuic",
+      "tag": "tu-in",
+      "listen": "::",
+      "listen_port": 8443,
+      "congestion_control": "bbr3",
+      "users": [
+        {
+          "uuid": "c0ffee01-1111-4bbb-8000-000000000001",
+          "password": "REPLACE_TUIC_PASSWORD"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "certificate_path": "/opt/sb/server.crt",
+        "key_path": "/opt/sb/server.key",
+        "alpn": [
+          "h3"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,393 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "address": [
+        "172.18.0.1/30",
+        "fd00:ffff:ffff:ffff::1/126"
+      ],
+      "auto_route": true,
+      "strict_route": true,
+      "dns_mode": "hijack",
+      "mtu": 1500,
+      "dns_address": [
+        "172.18.0.2",
+        "fd00:ffff:ffff:ffff::2"
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "server": "node.example.org",
+      "server_port": 443,
+      "tag": "SB",
+      "type": "vless",
+      "uuid": "c0ffee01-1111-4bbb-8000-000000000001",
+      "transport": {
+        "type": "sbxhttp",
+        "path": "/r1-test",
+        "recovery_profile": "fast"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.org",
+        "alpn": [
+          "h2"
+        ],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "short_id": "8badf00d01234567"
+        }
+      },
+      "domain_resolver": {
+        "server": "dns_direct",
+        "strategy": "prefer_ipv6"
+      }
+    },
+    {
+      "server": "node.example.org",
+      "server_port": 443,
+      "type": "hysteria2",
+      "tag": "HY",
+      "up_mbps": 50,
+      "down_mbps": 200,
+      "password": "REPLACE_HY_PASSWORD",
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.org",
+        "alpn": [
+          "h3"
+        ]
+      },
+      "domain_resolver": {
+        "server": "dns_direct",
+        "strategy": "prefer_ipv6"
+      }
+    },
+    {
+      "tag": "TU",
+      "type": "tuic",
+      "server": "node.example.org",
+      "server_port": 8443,
+      "uuid": "c0ffee01-1111-4bbb-8000-000000000001",
+      "password": "REPLACE_TUIC_PASSWORD",
+      "congestion_control": "bbr3",
+      "udp_over_stream": true,
+      "heartbeat": "10s",
+      "zero_rtt_handshake": false,
+      "tls": {
+        "enabled": true,
+        "server_name": "node.example.org",
+        "alpn": [
+          "h3"
+        ]
+      },
+      "domain_resolver": {
+        "server": "dns_direct",
+        "strategy": "prefer_ipv6"
+      }
+    },
+    {
+      "type": "selector",
+      "tag": "PROXY",
+      "outbounds": [
+        "SB",
+        "HY",
+        "TU"
+      ],
+      "default": "SB"
+    },
+    {
+      "type": "selector",
+      "tag": "NETFLIX",
+      "outbounds": [
+        "SB",
+        "HY",
+        "TU"
+      ],
+      "default": "SB"
+    },
+    {
+      "type": "direct",
+      "tag": "local"
+    }
+  ],
+  "dns": {
+    "servers": [
+      {
+        "tag": "hosts",
+        "type": "hosts",
+        "predefined": {
+          "dns.alidns.com": [
+            "223.5.5.5",
+            "223.6.6.6",
+            "2400:3200::1",
+            "2400:3200:baba::1"
+          ],
+          "doh.pub": [
+            "1.12.12.12",
+            "120.53.53.53",
+            "2402:4e00::"
+          ],
+          "dns.google": [
+            "8.8.8.8",
+            "8.8.4.4",
+            "2001:4860:4860::8888",
+            "2001:4860:4860::8844"
+          ],
+          "cloudflare-dns.com": [
+            "1.1.1.1",
+            "1.0.0.1",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001"
+          ],
+          "dns.adguard-dns.com": [
+            "94.140.14.14",
+            "94.140.15.15",
+            "2a10:50c0::ad1:ff",
+            "2a10:50c0::ad2:ff"
+          ]
+        }
+      },
+      {
+        "tag": "dns_proxy",
+        "type": "quic",
+        "server": "dns.adguard-dns.com",
+        "server_port": 853,
+        "domain_resolver": "hosts"
+      },
+      {
+        "tag": "dns_netflix",
+        "type": "quic",
+        "server": "dns.adguard-dns.com",
+        "server_port": 853,
+        "domain_resolver": "hosts",
+        "detour": "NETFLIX"
+      },
+      {
+        "tag": "dns_direct",
+        "type": "quic",
+        "server": "dns.alidns.com",
+        "server_port": 853,
+        "domain_resolver": "hosts"
+      },
+      {
+        "tag": "dns_fakeip",
+        "type": "fakeip",
+        "inet6_range": "2001:db8::/32",
+        "inet4_range": "28.0.0.0/8"
+      }
+    ],
+    "rules": [
+      {
+        "action": "route",
+        "preferred_by": [
+          "hosts"
+        ],
+        "server": "hosts"
+      },
+      {
+        "action": "route",
+        "domain_suffix": [
+          "node.example.org",
+          "rules.example.org"
+        ],
+        "server": "dns_direct"
+      },
+      {
+        "action": "predefined",
+        "rule_set": [
+          "ads"
+        ],
+        "rcode": "NXDOMAIN"
+      },
+      {
+        "action": "route",
+        "rule_set": [
+          "direct"
+        ],
+        "server": "dns_direct"
+      },
+      {
+        "action": "route",
+        "rule_set": [
+          "google",
+          "netflix",
+          "proxy"
+        ],
+        "server": "dns_fakeip"
+      },
+      {
+        "action": "route",
+        "rule_set": [
+          "cn"
+        ],
+        "server": "dns_direct"
+      },
+      {
+        "action": "evaluate",
+        "server": "dns_direct"
+      },
+      {
+        "match_response": true,
+        "rule_set": [
+          "privateip",
+          "cnip"
+        ],
+        "action": "respond"
+      },
+      {
+        "action": "route",
+        "server": "dns_fakeip"
+      }
+    ],
+    "final": "dns_direct",
+    "strategy": "prefer_ipv6",
+    "optimistic": true,
+    "reverse_mapping": true
+  },
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns_direct",
+    "rule_set": [
+      {
+        "tag": "ads",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/ads.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "direct",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/direct.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "google",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/google.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "netflix",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/netflix.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "proxy",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/proxy.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "cn",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/cn.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "privateip",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/privateip.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      },
+      {
+        "tag": "cnip",
+        "type": "remote",
+        "format": "binary",
+        "url": "https://rules.example.org/srs/cnip.srs",
+        "update_interval": "24h",
+        "download_detour": "local"
+      }
+    ],
+    "rules": [
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "domain_suffix": [
+          "node.example.org",
+          "rules.example.org"
+        ],
+        "action": "route",
+        "outbound": "local"
+      },
+      {
+        "rule_set": [
+          "ads"
+        ],
+        "action": "reject"
+      },
+      {
+        "rule_set": [
+          "direct"
+        ],
+        "action": "route",
+        "outbound": "local"
+      },
+      {
+        "rule_set": [
+          "netflix"
+        ],
+        "action": "route",
+        "outbound": "NETFLIX"
+      },
+      {
+        "rule_set": [
+          "google",
+          "proxy"
+        ],
+        "action": "route",
+        "outbound": "PROXY"
+      },
+      {
+        "rule_set": [
+          "cn"
+        ],
+        "action": "route",
+        "outbound": "local"
+      },
+      {
+        "rule_set": [
+          "privateip",
+          "cnip"
+        ],
+        "action": "route",
+        "outbound": "local"
+      }
+    ],
+    "final": "PROXY"
+  },
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "external_ui": "yacd",
+      "secret": "REPLACE_YACD_SECRET_32_BYTES"
+    }
+  }
+}

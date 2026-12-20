@@ -1,0 +1,23 @@
+[package]
+name = "core-reality"
+version = "0.3.9"
+edition = "2024"
+license = "MIT"
+autotests = false
+[dependencies]
+aws-lc-rs = { version="1.19", default-features=false, features=["non-fips", "unstable"] }
+base64 = "0.23"
+bytes = "1"
+hex = "0.4"
+log = "0.4"
+rand = "0.10"
+rcgen = { version="0.14", default-features=false, features=["aws_lc_rs"] }
+subtle = "2.6"
+thiserror = "2"
+tokio = { version="1", features=["full"] }
+tokio-util = { version="0.7", features=["rt"] }
+tracing = "0.1"
+zeroize = "1"
+
+[lints]
+workspace=true
