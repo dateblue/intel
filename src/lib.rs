@@ -1,5 +1,5 @@
-//! SB-Rust R2.1. The Android VpnService and the CLI use the same JSON loader.
-#[cfg(target_os = "android")]
+//! SB-Rust R2.2. The Android VpnService and the CLI use the same JSON loader.
+#[cfg(any(target_os = "android", test))]
 mod android;
 pub mod config;
 #[cfg(target_os = "linux")]
@@ -9,6 +9,15 @@ pub mod server;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
+// clash-lib installs its log collector once per process. An Android VPN can
+// restart many times inside that process. Each controller must subscribe to
+// the same sender. New receivers start at the tail and never replay old logs.
+static LOG_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<clash_lib::LogEvent>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+#[cfg(all(test, target_os = "linux"))]
+mod restart_test;
+
 pub fn ipv6_available() -> bool {
     // Route lookup only. No probe datagram leaves this machine.
     let Ok(s) = std::net::UdpSocket::bind("[::]:0") else {
@@ -110,7 +119,7 @@ pub fn launch(
         .thread_name("sb-rust")
         .build()?;
     let result = rt.block_on(async move {
-        let (logs, _) = tokio::sync::broadcast::channel(256);
+        let logs = LOG_EVENTS.clone();
         clash_lib::setup_logging(
             conf.general.log_level,
             clash_lib::EventCollector::new(vec![logs.clone()]),

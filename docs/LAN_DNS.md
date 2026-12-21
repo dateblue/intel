@@ -1,4 +1,6 @@
-# SB-Rust R2.1 · ImmortalWrt
+# SB-Rust R2.2 · ImmortalWrt
+
+升级时沿用已验证的 R2.1 旁路由 JSON、文件名和 procd 服务参数，不需要重复挂载临时 DNS 转发脚本。重启服务后用全新域名测试，避免把旧连接或缓存命中误认为规则有效。
 
 ## 适用范围
 
@@ -36,28 +38,28 @@ Linux 的 TUN 已能处理流入虚拟网卡的 TCP 和 UDP 53。发给路由器
 
 ## 升级和验证
 
-1. 从 GitHub Actions 的 linux-amd64-musl 产物取出二进制和 yacd 文件夹。保留现有配置、规则缓存和旧内核用于回退。先把新版放到 /opt/sb-rust/sb-rust-r21，私有配置文件放在同一目录。该文件和证书、私钥都不要提交到 Git。
+1. 从 GitHub Actions 的 linux-amd64-musl 产物取出二进制。Yacd 已内置，外部面板目录可以保留。保留现有配置、规则缓存和旧内核用于回退。先把新版放到 /opt/sb-rust/sb-rust-r22，私有配置文件放在同一目录。以下沿用 sb-rust-wrt-r2.1.json 作为配置文件名示例，按实际路径替换。配置和证书、私钥都不要提交到 Git。
 2. 先执行检查。check 不创建 TUN 或向防火墙写规则。
 
 ```sh
 cd /opt/sb-rust
-chmod 755 sb-rust-r21
+chmod 755 sb-rust-r22
 chmod 600 sb-rust-wrt-r2.1.json
-./sb-rust-r21 version
-./sb-rust-r21 check -c sb-rust-wrt-r2.1.json
+./sb-rust-r22 version
+./sb-rust-r22 check -c sb-rust-wrt-r2.1.json
 ```
 
 3. 确认检查通过后，先结束临时 DNS 测试，再结束原客户端。确保旧客户端、socat 已从 9999 和同名 TUN 退出。保留本机控制台。直接启动新内核，无需再开测试脚本。
 
 ```sh
 cd /opt/sb-rust
-./sb-rust-r21 run -c sb-rust-wrt-r2.1.json
+./sb-rust-r22 run -c sb-rust-wrt-r2.1.json
 ```
 
 4. 日志应显示 `auto_redirect LAN DNS active`。在第二个路由器终端用 `nft list tables | grep sb_rust_dns_` 检查独立表。浏览器打开 http://192.168.10.2:9999/ui/#/proxies 。从 Windows 终端发起新查询，避免仅靠原有缓存判断。下面的测试要求使用本次配套的 DNS 分流配置。
 
 ```powershell
-$q = 'r21-' + [guid]::NewGuid().ToString('N') + '.google.com'
+$q = 'r22-' + [guid]::NewGuid().ToString('N') + '.google.com'
 nslookup -type=A $q 192.168.10.2
 nslookup -vc -type=A $q 192.168.10.2
 nslookup -type=AAAA www.google.com 192.168.10.2
@@ -66,7 +68,7 @@ curl.exe -q -4 --noproxy "*" -I --max-time 8 https://www.baidu.com/
 curl.exe -q -4 --noproxy "*" -I --max-time 8 https://www.google.com/generate_204
 ```
 
-5. 等待三分钟，再用新的随机域名验证，以检查续期。按 Ctrl+C 停止，确认本次表消失。如需回退，启动原来的 Go 客户端，或恢复 R2 加原来的临时 DNS 测试。KR 服务器可以继续运行 R2。
+5. 等待三分钟，再用新的随机域名验证，以检查续期。按 Ctrl+C 停止，确认本次表消失。验收通过后先停掉测试进程，将新版程序放回原服务路径，再用原有 procd 服务启动。需要回退时，停止新服务并恢复已备份的程序和对应配置。
 
 ## 验证范围
 

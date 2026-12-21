@@ -18,8 +18,7 @@ fn main() -> anyhow::Result<()> {
     // OpenHarmony apps lack the permission to.
     println!("cargo::rustc-check-cfg=cfg(socket_mark)");
     if (target_os == "linux" && target_env != "ohos")
-        || (target_os == "android"
-            && std::env::var_os("CARGO_FEATURE_TPROXY").is_some())
+        || (target_os == "android" && std::env::var_os("CARGO_FEATURE_TPROXY").is_some())
     {
         println!("cargo::rustc-cfg=socket_mark");
     }
@@ -29,12 +28,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     build_dashboard()?;
+    bundle_yacd()?;
 
     println!("cargo:rerun-if-changed=src/app/geodata/geodata.proto");
 
     // Use protox (pure Rust) instead of system protobuf-compiler
-    let file_descriptors =
-        protox::compile(["src/app/geodata/geodata.proto"], ["src/app/geodata"])?;
+    let file_descriptors = protox::compile(["src/app/geodata/geodata.proto"], ["src/app/geodata"])?;
 
     prost_build::compile_fds(file_descriptors)?;
 
@@ -89,8 +88,7 @@ fn build_dashboard() -> anyhow::Result<()> {
     }
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")?;
-    let dashboard_dir =
-        std::path::PathBuf::from(&manifest_dir).join("../clash-dashboard");
+    let dashboard_dir = std::path::PathBuf::from(&manifest_dir).join("../clash-dashboard");
 
     let dashboard_dir = dashboard_dir.canonicalize().map_err(|e| {
         anyhow::anyhow!(
@@ -146,9 +144,7 @@ fn build_dashboard() -> anyhow::Result<()> {
         .current_dir(&dashboard_dir)
         .status()
         .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to run `npm run build` (is Node.js/npm installed?): {e}"
-            )
+            anyhow::anyhow!("Failed to run `npm run build` (is Node.js/npm installed?): {e}")
         })?;
 
     anyhow::ensure!(
@@ -175,4 +171,43 @@ fn emit_rerun_if_changed(dir: &std::path::Path) {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
+}
+
+// Only the checked-in web files are embedded. Never walk the build directory,
+// pick up extra user files, run npm or download a dashboard during startup.
+fn bundle_yacd() -> anyhow::Result<()> {
+    use std::{fs, io::Write, path::PathBuf};
+    let src = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../yacd");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut code =
+        String::from("fn embedded(name:&str)->Option<(&'static [u8],usize)>{Some(match name {\n");
+    let list = PathBuf::from("src/app/api/yacd-files.txt");
+    println!("cargo:rerun-if-changed={}", list.display());
+    for (i, name) in fs::read_to_string(&list)?.lines().enumerate() {
+        anyhow::ensure!(
+            !name.contains("..")
+                && !name.starts_with('/')
+                && name
+                    .bytes()
+                    .all(|x| x.is_ascii_alphanumeric() || b"-._/".contains(&x))
+        );
+        let path = src.join(name);
+        anyhow::ensure!(fs::symlink_metadata(&path)?.is_file());
+        println!("cargo:rerun-if-changed={}", path.display());
+        let content = fs::read(&path)?;
+        let dst = format!("yacd-{i}.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            fs::File::create(out.join(&dst))?,
+            flate2::Compression::default(),
+        );
+        enc.write_all(&content)?;
+        enc.finish()?;
+        code.push_str(&format!(
+            r#"{name:?} => (include_bytes!(concat!(env!("OUT_DIR"), "/{dst}")).as_slice(), {}),"#,
+            content.len()
+        ));
+    }
+    code.push_str("_=>return None,})}");
+    fs::write(out.join("sb_ui_data.rs"), code)?;
+    Ok(())
 }

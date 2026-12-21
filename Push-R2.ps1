@@ -1,8 +1,9 @@
 # Windows PowerShell 5.1. Use in the existing sb-rust worktree only.
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
+$env:GIT_PAGER = 'cat'
 function Invoke-PreviewGit {
-    & git @args
+    & git --no-pager -c core.autocrlf=false @args
     if ($LASTEXITCODE -ne 0) { throw "Git failed. Stopping without retry." }
 }
 if (-not (Test-Path '.git') -or (Test-Path 'go.mod') -or -not (Test-Path '.github\workflows\rust-r2.yml')) {
@@ -14,7 +15,7 @@ $pushUrl = @(Invoke-PreviewGit remote get-url --push --all origin)
 if ($pushUrl.Count -ne 1 -or $pushUrl[0] -notmatch '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)dateblue/intel(\.git)?/?$') {
     throw 'Expected origin dateblue/intel on GitHub.'
 }
-& git diff --cached --quiet
+& git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -ne 0) { throw 'There are staged changes. Resolve them first.' }
 if (-not (Test-Path -LiteralPath '.\SOURCE-SHA256.txt' -PathType Leaf)) { throw 'Missing integrity manifest.' }
 $expected = Get-Content -LiteralPath '.\SOURCE-SHA256.txt' -Encoding UTF8
@@ -38,9 +39,9 @@ for ($offset=0; $offset -lt $pathList.Count; $offset+=50) {
 }
 Invoke-PreviewGit diff --cached --check
 Invoke-PreviewGit diff --cached --stat
-& git diff --cached --quiet
+& git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'SB Rust R2.1: scope LAN DNS forwarding to the Linux TUN and enable private Yacd'
+Invoke-PreviewGit commit -m 'sb-rust R2.2: per-app Android VPN, launcher, direct H2 relay, DNS and lifecycle'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'

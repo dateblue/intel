@@ -1,4 +1,4 @@
-# R2.1 的 DNS、TUN 与路由
+# R2.2 的 DNS、TUN 与路由
 
 Linux 旁路由上要接管发往网关本地地址的 DNS，请按 [LAN DNS 说明](LAN_DNS.md) 启用 auto_redirect。
 
@@ -25,9 +25,13 @@ Linux 旁路由上要接管发往网关本地地址的 DNS，请按 [LAN DNS 说
 4. 服务表里声明 dns_proxy、dns_netflix 并不会自动选中它们。模板中 Netflix 客户端先取 FakeIP，再由 route 选择 NETFLIX 组。若需要客户端直接查指定的加密上游，需在 FakeIP 规则之前把相应域名指向该真实服务器。
 5. 可用真实上游类型为 UDP、TCP、TLS、HTTPS 的 /dns-query 和 QUIC。加密域名上游的 domain_resolver 可指向预定义 hosts。规则可匹配域名、后缀、关键词、查询类型、规则集及响应地址，支持逻辑组合、取反、按规则禁用缓存和重写 TTL。缓存按上游、域名和记录类型隔离。optimistic 为 true 时允许过期后 30 秒内短暂返回旧正向答案并限并发刷新。反向记录按 TTL 淘汰，上限一小时。共享 CDN IP 的反查可能对应最近解析的其他域名。
 
+### R2.2 的并发查询与网络切换
+
+有序解析器仅合并可缓存、单问题、标准 IN 类、递归请求的普通 A 或 AAAA 查询。合并键区分网络代次、上游、域名和类型。带 EDNS 的请求、DNSSEC 相关标志、附加记录或禁用缓存的请求不参与此次合并。不同请求分别取得自己的事务 ID 和问题原文。后台刷新只有在缓存条目仍为原条目时才可写回。网络切换时清除待合并表，旧任务完成后不能回填新网络的缓存或反向映射。已发出请求的原调用方仍可能收到其原结果。
+
 ## 路由与系统接管
 
-- route.rules 按顺序匹配。常用条件包括域名、后缀、关键词、正则、目的和源 CIDR、私网、端口及范围、网络、IP 版本、可区分的入站、规则集和可取得的进程信息。逻辑条件支持 and、or、invert。进程和应用元数据因平台不同，不能依赖 Android 包名。端口范围使用 1000:2000。包含逗号或圆括号的正则当前会被拒绝。
+- route.rules 按顺序匹配。常用条件包括域名、后缀、关键词、正则、目的和源 CIDR、私网、端口及范围、网络、IP 版本、可区分的入站、规则集和可取得的进程信息。逻辑条件支持 and、or、invert。进程元数据因平台而异。手机的[应用分流](ANDROID.md)在系统 VPN 入口按 UID 处理，在进入内核之前生效，JSON 中不增加应用包名匹配项。端口范围使用 1000:2000。包含逗号或圆括号的正则当前会被拒绝。
 - route 和 reject 为终止动作。首条可选 sniff 支持 TCP 的 HTTP Host 和 TLS SNI，最多读取 16 KiB，默认 300 毫秒，保留原目的 IP 并回放首包。没有 QUIC 嗅探。resolve 可指定真实 DNS、策略及 route_only，按选出的一个地址匹配后续规则。route_only 为 true 时保留原域名，解析失败拒绝连接。域名不会仅因后续 IP 规则就自动做一次真实查询。
 - TUN 的 hijack-dns 接管 TCP 和 UDP 端口 53，不能代替任意端口的协议识别。自定义 dns_address 要在对应子网中且不同于接口地址。Windows strict_route 依赖系统过滤功能。Linux 和 Android 使用各自的路由机制。Linux 旁路由仍须由系统把客户端流量引入 TUN，检查现有 DNS 转发及 IPv6 路由。Android 自定义 route_exclude_address 要求 Android 13 或更高版本。旧系统遇到此项会停止启动，避免漏执行排除规则。
 - SRS 二进制 v1 至 v5 支持本地文件或直连 HTTPS 下载。启动要成功加载全部引用集，初始化等待上限 45 秒。下载源不能依赖尚未启动的代理。没有实测用户自己的远程 SRS 或全部复合规则语义。
@@ -44,3 +48,39 @@ Resolve-DnsName mp.weixin.qq.com -Type AAAA -Server fd00:ffff:ffff:ffff::2 -DnsO
 ~~~
 
 确认两条 DNS 入口结果一致，在可用的双栈网络复查 AAAA。再确认代理域名仍取到 FakeIP、广告域名按规则拦截、Yacd 切换节点可用。Android 另查 Wi-Fi 与蜂窝网切换。若需回退，停止测试内核后重新启用原有配置。
+
+
+## Yacd
+
+Windows 只在本机管理时建议沿用 `127.0.0.1:9999`，浏览器打开 [本机面板](http://127.0.0.1:9999/ui/#/proxies)。ImmortalWrt 可以继续使用自己的 LAN 地址，例如 `192.168.10.2:9999`。手机使用 `127.0.0.1`，从应用内打开。管理端口与 VPN 代理端口独立。
+
+桌面和 Linux 请保留 `experimental.clash_api.external_ui`。填 `yacd` 时先看配置文件同级的 yacd 目录。也可以填 `../ui` 或 `../yacd`。相对路径以配置文件所在目录为准。选用受信任的面板专用目录，不要让其他账号写入。Android 始终读取内置文件。桌面端省略 external_ui 时只启用 API。
+
+下面仅示范确需双栈局域网管理的 Windows 或 Linux 配置片段。使用前将占位值替换为自己生成的随机密钥。普通本机用户无需扩大监听范围。
+
+~~~json
+{
+  "experimental": {
+    "clash_api": {
+      "external_controller": "[::]:9999",
+      "external_ui": "../ui",
+      "secret": "REPLACE_WITH_A_RANDOM_LOCAL_SECRET"
+    }
+  }
+}
+~~~
+
+显式使用 `[::]` 会监听所有接口。该模式检查 TCP 对端和 HTTP Host，允许回环、私网 IPv4 或本地 IPv6 ULA。请使用实际本机或局域网 IP 打开面板。管理 API 要求密钥，局域网密钥至少 16 字节且仅含无空格可打印 ASCII 字符。静态网页无需认证。HTTP 不加密，须用系统防火墙限制可信网段，不能在公网做端口转发。不要在 URL 中放密钥。
+
+若界面异常，先查 `/ui/` 是否返回页面，再检查浏览器是否仍缓存旧资源或旧控制器地址。未携带凭据请求 `/version` 时返回 401 属于预期行为。用 Yacd 填入正确的控制器地址和密钥。日常可用 `"log": {"level":"error"}` 仅保留核心错误，排查连接时短暂改为 `info`。核心日志支持 `silent`，环境变量和第三方库仍可能独立输出诊断。
+
+### Windows 快速检查
+
+Windows 构建包中随附 `Test-Windows.ps1`，源码中位于 `scripts`。它不读取 JSON、不打印节点账号、不清缓存、不写路由。TUN 运行时，在另一个 PowerShell 窗口执行第一条。按 Ctrl+C 正常退出内核，稍等几秒后执行第二条。
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-Windows.ps1 -PanelPort 9999
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-Windows.ps1 -PanelPort 9999 -Stopped
+~~~
+
+默认检查 TUN 地址 172.18.0.1、DNS 172.18.0.2 和回环面板 9090。可用 `-PanelPort 9999`、`-TunAddress` 与 `-TunDns` 指定实际值。添加 `-Offline` 时只查本机进程、网卡、路由、DNS 设置和面板。默认还会用虚拟 DNS 查询百度和 Google 的 A 与 AAAA 记录，经系统解析访问这两个站点的 IPv4 HTTPS。纯 IPv4 网络上直连域名的 AAAA 可以为空。检测到面板页面不代表已通过 API 身份验证，检测到 TUN 路由不代表物理网卡具有 IPv6。停止检查只确认进程和指定地址消失，退出后还要试一次普通网页。

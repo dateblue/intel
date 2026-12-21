@@ -1,4 +1,4 @@
-name: SB-Rust R2.1
+name: sb-rust R2.2
 on:
   workflow_dispatch:
   push:
@@ -59,6 +59,7 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/sb-rust${{ matrix.ext }} dist/
           cp -r yacd examples docs README.md LICENSE THIRD_PARTY.md dist/
+          if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
           "$exe" check -c examples/client.json
@@ -73,6 +74,9 @@ jobs:
             tar -czf "dist/sb-rust-${{ matrix.name }}.tar.gz" -C dist sb-rust yacd examples docs README.md LICENSE THIRD_PARTY.md
           fi
           cd dist && sha256sum sb-rust* > SHA256SUMS
+      - name: Check packaged dashboard, access control and shutdown
+        timeout-minutes: 4
+        run: python -B scripts/dashboard_lifecycle.py "./dist/sb-rust${{ matrix.ext }}"
       - name: Isolated two-process protocol tests
         if: matrix.name == 'linux-amd64-musl'
         run: |
@@ -80,6 +84,7 @@ jobs:
           python3 -B scripts/dns_local.py ./dist/sb-rust
           python3 -B scripts/dns_rules.py ./dist/sb-rust
           python3 -B scripts/dns_detour.py ./dist/sb-rust
+          python3 -B scripts/dns_concurrent.py ./dist/sb-rust
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sb-rust-${{ matrix.name }}

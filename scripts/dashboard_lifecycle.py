@@ -1,0 +1,165 @@
+"""Local dashboard, authentication, cancellation and restart smoke tests."""
+import contextlib
+import gzip
+import http.client
+import json
+import os
+import pathlib
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+H = "127.0.0.1"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind((H, 0))
+        return sock.getsockname()[1]
+
+
+def fetch(p, path, headers=None, host=H):
+    conn = http.client.HTTPConnection(host, p, timeout=5)
+    try:
+        conn.request("GET", path, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, response.read(), response.getheader("Content-Encoding")
+    finally:
+        conn.close()
+
+
+@contextlib.contextmanager
+def launch(exe, cfg):
+    config = pathlib.Path("cfg/profile.json")
+    config.write_text(json.dumps(cfg), encoding="utf-8")
+    subprocess.run([exe, "check", "-c", str(config)], check=True, timeout=25)
+    with open("service.log", "wb") as log:
+        p = subprocess.Popen([exe, "run", "-c", str(config)], stdout=log, stderr=log)
+        try:
+            yield p
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=9)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    raise
+            if os.name != "nt":
+                assert p.returncode == 0, ("unclean shutdown", p.returncode)
+
+
+def wait_ui(p, ctl):
+    for _ in range(150):
+        if p.poll() is not None:
+            raise RuntimeError("dashboard client exited")
+        try:
+            return fetch(ctl, "/ui/")
+        except OSError:
+            time.sleep(.08)
+    raise RuntimeError("dashboard not ready")
+
+
+def run(exe):
+    base = pathlib.Path("cfg")
+    base.mkdir()
+    ctl = port()
+    local = port()
+    while local == ctl:
+        local = port()
+    secret = secrets.token_hex(16) + "!%^&$"
+    api = dict(external_controller=f"{H}:{ctl}", external_ui="yacd", secret=secret)
+    cfg = dict(inbounds=[dict(type="socks", listen=H, listen_port=local)],
+               outbounds=[dict(type="direct", tag="local")], route=dict(final="local"),
+               experimental=dict(clash_api=api))
+    auth = {"Authorization": "Bearer " + secret}
+    index = (ROOT / "yacd/index.html").read_bytes()
+    # Config directory and working directory are different. No external files.
+    with launch(exe, cfg) as p:
+        status, body, _ = wait_ui(p, ctl)
+        assert status == 200 and body == index
+        assert fetch(ctl, "/ui")[0] in (301, 302, 303, 307, 308)
+        assert fetch(ctl, "/version")[0] == 401
+        assert fetch(ctl, "/proxies", auth)[0] == 200
+        manifest = ROOT/"vendor/clash-lib/src/app/api/yacd-files.txt"
+        for name in manifest.read_text().splitlines():
+            code, data, encoding = fetch(ctl, "/ui/"+name, {"Accept-Encoding": "gzip"})
+            assert (code, encoding) == (200, "gzip"), name
+            assert gzip.decompress(data) == (ROOT / "yacd" / name).read_bytes(), name
+        assert fetch(ctl, "/ui/unknown.js")[0] == 404
+        print("PASS bundled Yacd, gzip assets, redirect and authentication", flush=True)
+
+    # Reuse exactly the same port after clean shutdown. Simulate a partial copy.
+    (base/"yacd").mkdir()
+    (base/"yacd/index.html").write_text('<script src="./assets/lost.js"></script>')
+    # TerminateProcess on Windows bypasses normal listener cleanup. Do not
+    # depend on SO_REUSEADDR or an immediate port rebind on that platform.
+    if os.name == "nt":
+        ctl = port()
+        api.update(external_controller=f"{H}:{ctl}")
+    with launch(exe, cfg) as p:
+        assert wait_ui(p, ctl)[1] == index
+        print("PASS incomplete external UI fallback", flush=True)
+    ui = pathlib.Path("ui")
+    ui.mkdir()
+    (ui/"index.html").write_bytes(b"<title>custom UI</title>")
+    (ui/"private.json").write_bytes(b"not a public asset")
+    if os.name == "nt":
+        ctl = port()
+    api.update(external_controller=f"[::]:{ctl}", external_ui="../ui")
+    with launch(exe, cfg) as p:
+        assert wait_ui(p, ctl)[1] == b"<title>custom UI</title>"
+        assert fetch(ctl, "/ui/private.json")[0] == 404
+        assert fetch(ctl, "/version")[0] == 401
+        assert fetch(ctl, "/version", auth)[0] == 200
+        assert fetch(ctl, "/ui/", {"Host": "untrusted.invalid"})[0] == 403
+        assert fetch(ctl, "/version", dict(auth, Origin="https://untrusted.invalid"))[0] == 403
+        assert fetch(ctl, "/version", dict(auth, Origin=f"http://{H}:{ctl}"))[0] == 200
+        try:
+            test6 = socket.socket(socket.AF_INET6)
+            with test6:
+                test6.bind(("::1", 0))
+        except OSError:
+            print("SKIP IPv6 loopback not installed")
+        else:
+            assert fetch(ctl, "/version", auth, "::1")[0] == 200
+        print("PASS desktop [::] controller, ../ui, origin and private file guards", flush=True)
+
+    if os.name == "nt":
+        return
+    # Simulate a rule server that accepts but never completes TLS. Cancellation
+    # during bootstrap must finish without waiting for the provider timeout.
+    with socket.socket() as server:
+        server.bind((H, 0))
+        server.listen(2)
+        server.settimeout(12)
+        target = server.getsockname()[1]
+        api.update(external_controller=f"{H}:{ctl}",external_ui="yacd")
+        cfg["dns"] = dict(servers=[dict(tag="local", type="udp", server=H)],final="local")
+        cfg["route"].update(rule_set=[dict(tag="slow", type="remote", format="binary",
+            url=f"https://{H}:{target}/test.srs")],
+            rules=[dict(rule_set=["slow"], action="route", outbound="local")])
+        with launch(exe, cfg) as p:
+            peer, _ = server.accept()
+            with peer:
+                start = time.monotonic()
+                p.terminate()
+                assert p.wait(timeout=6) == 0
+                print("PASS cancel during blocked SRS initialization (%.3fs)" %
+                      (time.monotonic()-start), flush=True)
+
+
+if __name__ == "__main__":
+    binary = str(pathlib.Path(sys.argv[1]).resolve())
+    with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+        try:
+            run(binary)
+        except Exception:
+            if pathlib.Path("service.log").exists():
+                print(pathlib.Path("service.log").read_text(errors="replace")[-900:])
+            raise

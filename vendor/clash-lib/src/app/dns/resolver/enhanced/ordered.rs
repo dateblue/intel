@@ -9,6 +9,7 @@ use hickory_proto::{
 use lru_time_cache::LruCache;
 use std::{collections::HashMap, net::IpAddr, sync::Mutex};
 type Key = (usize, String, u16);
+type SharedAnswer = std::result::Result<Message, Arc<str>>;
 struct Entry {
     message: Message,
     at: Instant,
@@ -24,6 +25,9 @@ pub(super) struct Ordered {
     pub plan: Plan,
     pub upstreams: Vec<Vec<ThreadSafeDNSClient>>,
     cache: Mutex<Cache>,
+    // Only plain, cacheable A/AAAA misses. The cache epoch separates
+    // lookups created on opposite sides of a link change.
+    pending: SingleFlight<(u64, Key), SharedAnswer>,
     refresh: Arc<tokio::sync::Semaphore>,
 }
 fn secure(q: &Message) -> bool {
@@ -33,6 +37,7 @@ fn eligible(q: &Message) -> bool {
     q.queries.len() == 1
         && q.queries[0].query_class() == rr::DNSClass::IN
         && matches!(q.queries[0].query_type(), RecordType::A | RecordType::AAAA)
+        && q.metadata.recursion_desired
         && !q.metadata.checking_disabled
         && !q.metadata.authentic_data
         && !secure(q)
@@ -51,6 +56,7 @@ impl Ordered {
                 items: LruCache::with_capacity(capacity),
                 epoch: 0,
             }),
+            pending: SingleFlight::default(),
             refresh: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
@@ -60,14 +66,19 @@ impl Ordered {
         (Instant::now() < *until).then(|| name.clone())
     }
     pub fn clear(&self) {
-        self.reverse_map.lock().unwrap().clear();
         let mut c = self.cache.lock().unwrap();
         c.items.clear();
-        c.epoch = c.epoch.wrapping_add(1)
+        c.epoch = c.epoch.wrapping_add(1);
+        self.reverse_map.lock().unwrap().clear();
+        self.pending.clear();
     }
-    fn put(&self, key: Key, epoch: u64, reply: &Message) {
+    fn put(&self, key: Key, epoch: u64, reply: &Message, refreshing: Option<Instant>) {
         let mut c = self.cache.lock().unwrap();
-        if c.epoch != epoch {
+        // Check and replace while holding one lock. A delayed refresh must
+        // never overwrite a newer foreground answer.
+        if c.epoch != epoch
+            || refreshing.is_some_and(|at| c.items.peek(&key).is_none_or(|entry| entry.at != at))
+        {
             return;
         }
         c.items.remove(&key);
@@ -156,7 +167,7 @@ impl Ordered {
                                 && !crate::app::dns::helper::is_server_failure(&response)
                             {
                                 drop(guard);
-                                this.put(key, epoch, &response);
+                                this.put(key, epoch, &response, Some(at));
                             } else if let Some(entry) = guard.items.get_mut(&key) {
                                 entry.refresh = false
                             }
@@ -166,8 +177,34 @@ impl Ordered {
                 }
             }
         }
-        let out = EnhancedResolver::batch_exchange(clients, q).await?;
-        self.put(key, epoch, &out);
+        // Never share a client's EDNS, authentication or extra records.
+        let plain = q.edns.is_none()
+            && q.additionals.is_empty()
+            && q.authorities.is_empty()
+            && q.answers.is_empty()
+            && !q.metadata.truncation;
+        if !plain {
+            let out = EnhancedResolver::batch_exchange(clients, q).await?;
+            self.put(key, epoch, &out, None);
+            return Ok(out);
+        }
+        let mut out = self
+            .pending
+            .work((epoch, key.clone()), || async {
+                match EnhancedResolver::batch_exchange(clients, q).await {
+                    Ok(out) => {
+                        self.put(key, epoch, &out, None);
+                        Ok(out)
+                    }
+                    Err(err) => Err(Arc::<str>::from(err.to_string())),
+                }
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        // The wire txid and original question (including its case) belong
+        // to the individual caller, not to the first request in the group.
+        out.metadata.id = q.metadata.id;
+        out.queries.clone_from(&q.queries);
         Ok(out)
     }
 }
@@ -207,6 +244,7 @@ impl EnhancedResolver {
             .to_ascii_lowercase();
         let ty = qr.query_type();
         let plan = &o.plan;
+        let reverse_epoch = (external && plan.reverse).then(|| o.cache.lock().unwrap().epoch);
         let empty = || build_dns_response_message(q, true);
         let ips = plan.hosts.get(&name);
         let mut previous: HashMap<String, (usize, Message)> = HashMap::new();
@@ -348,23 +386,28 @@ impl EnhancedResolver {
                 a.ttl = n
             }
         }
-        if external && plan.reverse && reply.metadata.response_code == ResponseCode::NoError {
-            for ip in ip_list {
-                let lifetime = reply
-                    .answers
-                    .iter()
-                    .map(|a| a.ttl)
-                    .min()
-                    .unwrap_or(0)
-                    .min(3600);
-                if lifetime > 0 {
-                    o.reverse_map.lock().unwrap().insert(
-                        ip,
-                        (
-                            name.clone(),
-                            Instant::now() + Duration::from_secs(lifetime.into()),
-                        ),
-                    );
+        if let Some(epoch) = reverse_epoch
+            && reply.metadata.response_code == ResponseCode::NoError
+            && !reply.metadata.truncation
+            && !ip_list.is_empty()
+        {
+            let lifetime = reply
+                .answers
+                .iter()
+                .map(|a| a.ttl)
+                .min()
+                .unwrap_or(0)
+                .min(3600);
+            if lifetime > 0 {
+                // Same lock order as clear(): network switches cannot reinsert
+                // the old response into the new network's reverse map.
+                let generation = o.cache.lock().unwrap();
+                if generation.epoch == epoch {
+                    let expiry = Instant::now() + Duration::from_secs(lifetime.into());
+                    let mut map = o.reverse_map.lock().unwrap();
+                    for ip in ip_list {
+                        map.insert(ip, (name.clone(), expiry));
+                    }
                 }
             }
         }

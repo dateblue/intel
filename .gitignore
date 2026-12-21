@@ -15,3 +15,6 @@ __pycache__/
 /sb-rust-wrt*.json
 /sb-rust-R2-*.json
 /.r2-local-*
+/sb-rust-android*.json
+/sb-rust-win*.json
+/sb-rust*.json

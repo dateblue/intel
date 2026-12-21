@@ -13,6 +13,7 @@ mod ipc;
 mod mcp;
 mod middlewares;
 mod runner;
+mod sb_ui;
 mod tcp;
 mod websocket;
 

@@ -1,9 +1,14 @@
 //! The framework owns the ParcelFileDescriptor until launch returns.
 //! The device driver duplicates it before handing ownership to tun-rs.
 use anyhow::{Result, ensure};
+#[cfg(target_os = "android")]
+use clash_lib::ANDROID_ACTIVATED;
 use jni_sys::{JNIEnv, jboolean, jbyteArray, jclass, jint};
 use std::{path::Path, sync::Mutex};
 use tokio_util::sync::CancellationToken;
+#[cfg(all(test, not(target_os = "android")))]
+static ANDROID_ACTIVATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static ACTIVE: Mutex<Option<CancellationToken>> = Mutex::new(None);
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_net_sbx_rust_Vpn_prepareCore(_: *mut JNIEnv, _: jclass) -> jint {
@@ -11,6 +16,7 @@ pub extern "system" fn Java_net_sbx_rust_Vpn_prepareCore(_: *mut JNIEnv, _: jcla
     if slot.is_some() {
         return -1;
     }
+    ANDROID_ACTIVATED.store(false, std::sync::atomic::Ordering::Release);
     *slot = Some(CancellationToken::new());
     0
 }
@@ -31,30 +37,13 @@ pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_runCore(
     v6: jboolean,
 ) -> jint {
     let result = (|| -> Result<()> {
-        let bytes = |a: jbyteArray| -> Result<Vec<u8>> {
-            ensure!(!a.is_null(), "null array");
-            // SAFETY: JNI owns both byte arrays for the duration of the call.
-            // Read exactly the length reported by the VM into an owned buffer.
-            unsafe {
-                let t = &(**env).v1_2;
-                let n = (t.GetArrayLength)(env, a);
-                ensure!((1..=4194304).contains(&n), "invalid length");
-                let mut b = vec![0u8; n as usize];
-                (t.GetByteArrayRegion)(env, a, 0, n, b.as_mut_ptr().cast());
-                ensure!(
-                    (t.ExceptionCheck)(env) == jni_sys::JNI_FALSE,
-                    "byte array exception"
-                );
-                Ok(b)
-            }
-        };
         let stop = ACTIVE
             .lock()
             .unwrap()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("not prepared"))?;
-        let path = String::from_utf8(bytes(dir)?)?;
-        let cfg = bytes(data)?;
+        let path = String::from_utf8(unsafe { copy_bytes(env, dir) }?)?;
+        let cfg = unsafe { copy_bytes(env, data) }?;
         if !stop.is_cancelled() {
             crate::launch(
                 &cfg,
@@ -67,8 +56,13 @@ pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_runCore(
         }
         Ok(())
     })();
+    ANDROID_ACTIVATED.store(false, std::sync::atomic::Ordering::Release);
     ACTIVE.lock().unwrap().take();
-    if result.is_ok() { 0 } else { -1 }
+    match result {
+        Ok(()) => 0,
+        Err(e) if format!("{e:#}").contains("SRS initialization failed") => -2,
+        Err(_) => -1,
+    }
 }
 
 // The Android TUN is intentionally dual stack. Only the physical network
@@ -82,5 +76,106 @@ pub fn network_events() -> tokio::sync::watch::Receiver<u8> {
 pub extern "system" fn Java_net_sbx_rust_Vpn_networkChanged(_: *mut JNIEnv, _: jclass, mask: jint) {
     if (0..=3).contains(&mask) {
         NETWORK.send_replace(mask as u8);
+    }
+}
+
+unsafe fn copy_bytes(env: *mut JNIEnv, data: jbyteArray) -> Result<Vec<u8>> {
+    ensure!(!data.is_null() && !env.is_null(), "missing data");
+    // The caller owns the Java references for this native call.
+    unsafe {
+        let t = &(**env).v1_2;
+        let n = (t.GetArrayLength)(env, data);
+        ensure!((1..=4_194_304).contains(&n), "invalid size");
+        let mut buf = vec![0u8; n as usize];
+        (t.GetByteArrayRegion)(env, data, 0, n, buf.as_mut_ptr().cast());
+        ensure!(
+            (t.ExceptionCheck)(env) == jni_sys::JNI_FALSE,
+            "JNI copy failed"
+        );
+        Ok(buf)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_net_sbx_rust_Vpn_coreReady(_: *mut JNIEnv, _: jclass) -> jboolean {
+    if ANDROID_ACTIVATED.load(std::sync::atomic::Ordering::Acquire) {
+        jni_sys::JNI_TRUE
+    } else {
+        jni_sys::JNI_FALSE
+    }
+}
+
+// Validate the Android branch before replacing the previous profile. A sentinel fd is
+// passed only to the non-activating parser. No TUN, listeners or remote downloads.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_checkCore(
+    env: *mut JNIEnv,
+    _: jclass,
+    data: jbyteArray,
+    dir: jbyteArray,
+    v6: jboolean,
+) -> jint {
+    let check = (|| -> Result<()> {
+        let cfg = unsafe { copy_bytes(env, data) }?;
+        let path = String::from_utf8(unsafe { copy_bytes(env, dir) }?)?;
+        crate::launch(
+            &cfg,
+            Path::new(&path),
+            Some(42),
+            v6 != jni_sys::JNI_FALSE,
+            true,
+            CancellationToken::new(),
+        )
+    })();
+    if check.is_ok() { 0 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    #[test]
+    fn failed_start_releases_slot_and_resets_readiness() {
+        let env = null_mut();
+        let cls = null_mut();
+        assert_eq!(Java_net_sbx_rust_Vpn_prepareCore(env, cls), 0);
+        assert_eq!(Java_net_sbx_rust_Vpn_prepareCore(env, cls), -1);
+        assert_eq!(
+            Java_net_sbx_rust_Vpn_coreReady(env, cls),
+            jni_sys::JNI_FALSE
+        );
+        let token = ACTIVE.lock().unwrap().clone().unwrap();
+        Java_net_sbx_rust_Vpn_stopCore(env, cls);
+        assert!(token.is_cancelled());
+        ANDROID_ACTIVATED.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(Java_net_sbx_rust_Vpn_coreReady(env, cls), jni_sys::JNI_TRUE);
+        // Null inputs are rejected before any JNI table is dereferenced.
+        let result = unsafe {
+            Java_net_sbx_rust_Vpn_runCore(env, cls, -1, null_mut(), null_mut(), jni_sys::JNI_FALSE)
+        };
+        assert_eq!(result, -1);
+        assert!(ACTIVE.lock().unwrap().is_none());
+        assert_eq!(
+            Java_net_sbx_rust_Vpn_coreReady(env, cls),
+            jni_sys::JNI_FALSE
+        );
+        let result = unsafe {
+            Java_net_sbx_rust_Vpn_checkCore(env, cls, null_mut(), null_mut(), jni_sys::JNI_TRUE)
+        };
+        assert_eq!(result, -1);
+    }
+
+    #[test]
+    fn uplink_accepts_only_valid_family_masks() {
+        let mut events = network_events();
+        for mask in [1, 3, 2, 0] {
+            Java_net_sbx_rust_Vpn_networkChanged(null_mut(), null_mut(), mask);
+            assert_eq!(*events.borrow_and_update(), mask as u8);
+        }
+        for mask in [-1, 4, 256] {
+            Java_net_sbx_rust_Vpn_networkChanged(null_mut(), null_mut(), mask);
+        }
+        assert!(!events.has_changed().unwrap());
     }
 }

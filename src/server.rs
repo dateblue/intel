@@ -347,7 +347,8 @@ async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>) -> Result<()> {
         let mut remote = timeout(sb_h2::DIAL, TcpStream::connect((host.as_str(), port))).await??;
         remote.set_nodelay(true)?;
         io.write_all(&[0, 0]).await?;
-        tokio::io::copy_bidirectional_with_sizes(&mut io, &mut remote, 32768, 32768).await?;
+        let (reader, writer) = remote.split();
+        io.relay_tcp(reader, writer).await?;
     } else {
         io.write_all(&[0, 0]).await?;
         udp_relay(io, &host, port).await?;

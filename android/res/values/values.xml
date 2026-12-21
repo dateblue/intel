@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name" translatable="false">sb-rust</string>
+    <color name="icon_navy">#0A1D33</color>
+    <style name="SbTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/icon_navy</item>
+        <item name="android:colorAccent">#008777</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

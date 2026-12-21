@@ -114,6 +114,11 @@ impl EnhancedResolver {
         if clients.is_empty() {
             return Err(Error::DNSError("no DNS clients available for query".into()).into());
         }
+        // The common single-server case needs no FuturesUnordered allocation.
+        if let [client] = clients.as_slice() {
+            return tokio::time::timeout(Duration::from_secs(10), client.exchange(message))
+                .await.map_err(|_| Error::DNSError("DNS query timeout".into()))?;
+        }
         let mut queries: futures::stream::FuturesUnordered<_> = clients
             .iter()
             .map(|c| async move { (c, c.exchange(message).await) })

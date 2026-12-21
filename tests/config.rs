@@ -57,7 +57,7 @@ fn lan_controller_is_opt_in_and_sets_the_origin() {
         "secret": "local-test-credentials"
     });
     let parsed = translate(&cfg, None, true);
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", windows)) {
         let plan = parsed.unwrap();
         assert_eq!(plan.runtime["external-controller"], ctl);
         assert_eq!(
@@ -73,7 +73,22 @@ fn lan_controller_is_opt_in_and_sets_the_origin() {
     } else {
         assert!(parsed.is_err());
     }
-    for a in ["0.0.0.0:9999", "[::]:9999", "1.1.1.1:9999"] {
+    if cfg!(any(target_os = "linux", windows)) {
+        cfg["experimental"]["clash_api"]["external_controller"] = json!("[::]:9999");
+        cfg["experimental"]["clash_api"]["external_ui"] = json!("../ui");
+        let plan = translate(&cfg, None, true).unwrap();
+        assert_eq!(plan.runtime["external-ui"], "../ui");
+        let yaml = serde_yaml::to_string(&plan.runtime).unwrap();
+        let ctl = clash_lib::Config::Str(yaml)
+            .try_parse()
+            .unwrap()
+            .general
+            .controller;
+        assert_eq!(ctl.cors_allow_origins, Some(Vec::new()));
+        assert!(translate(&cfg, Some(42), true).is_err());
+        cfg["experimental"]["clash_api"]["external_ui"] = json!("yacd");
+    }
+    for a in ["0.0.0.0:9999", "1.1.1.1:9999"] {
         cfg["experimental"]["clash_api"]["external_controller"] = json!(a);
         assert!(translate(&cfg, None, true).is_err());
     }

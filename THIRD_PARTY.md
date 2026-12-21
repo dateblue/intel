@@ -9,7 +9,7 @@ SB-Rust R2 is a new Rust integration and a partial reimplementation of the user-
 | Server transport | [WutherCore core-reality](https://github.com/MiChongs/WutherCore/tree/cb8789df7d6610ee6c1f31caefc72b66af3b01a5/crates/core-reality), MIT | Server portion only. Client exports and dependencies removed. AWS-LC imports adjusted. Only clients offering h2 are accepted for SB-XHTTP. The server explicitly selects h2 via ALPN. Retains WutherCore and Shoes licensing, see vendor/core-reality/NOTICE.md and LICENSE-SHOES. |
 | SRS | [WutherCore core-ruleset](https://github.com/MiChongs/WutherCore/tree/cb8789df7d6610ee6c1f31caefc72b66af3b01a5/crates/core-ruleset), MIT | Parser and matching IR only, new standalone manifest and error module. Data loading and refresh are provided by the separate networking library. |
 | TUIC v5 | [Wind](https://github.com/rust-proxy/wind), wind-tuic 0.2.1, MPL-2.0 | Locked Cargo dependency. Quinn backend. The server assembly is adapted from the clash-rs Wind integration. The UoT v2 endpoint is local to this project. |
-| Yacd | [haishanh/yacd v0.3.8](https://github.com/haishanh/yacd/releases/tag/v0.3.8), MIT | Public release static files. Original archive SHA-256 d5d7ecde91a708a79386116753e32a59f32c8cb8eec80ded56c3ab94e511ba50. License in yacd/LICENSE. |
+| Yacd | [haishanh/yacd v0.3.8](https://github.com/haishanh/yacd/releases/tag/v0.3.8), MIT | Public release static files. Original archive SHA-256 d5d7ecde91a708a79386116753e32a59f32c8cb8eec80ded56c3ab94e511ba50. License in yacd/LICENSE. R2.2 also embeds an allowlisted gzip copy of the dashboard and its license in the Rust binary. |
 
 ## Pinned build dependencies
 

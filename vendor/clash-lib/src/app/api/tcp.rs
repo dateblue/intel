@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{Router, ServiceExt, middleware};
 use tower::{Layer, util::MapRequestLayer};
@@ -17,7 +20,26 @@ pub async fn serve_tcp(
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
 ) -> Result<(), crate::Error> {
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    // Windows requires IPV6_V6ONLY to be cleared *before* bind. An explicit
+    // wildcard never changes the default loopback configuration.
+    let listener = match bind_addr.parse::<SocketAddr>() {
+        Ok(SocketAddr::V6(addr)) if addr.ip().is_unspecified() => {
+            match tokio::net::TcpSocket::new_v6() {
+                Ok(socket) => {
+                    socket2::SockRef::from(&socket).set_only_v6(false)?;
+                    socket.bind(addr.into())?;
+                    socket.listen(128)?
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(97 | 10047)) => {
+                    tracing::warn!("IPv6 disabled, serving the local API over IPv4");
+                    tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()))
+                        .await?
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        _ => tokio::net::TcpListener::bind(&bind_addr).await?,
+    };
     let local_addr = listener.local_addr()?;
     let is_loopback = local_addr.ip().is_loopback();
     info!("API server is listening on TCP address {}", local_addr);
@@ -39,20 +61,25 @@ pub async fn serve_tcp(
             "API server is listening on a non-loopback address without CORS \
              origins configured. This is insecure!"
         );
-        error!(
-            "Please set CORS origins in the configuration to secure the API server."
-        );
+        error!("Please set CORS origins in the configuration to secure the API server.");
         return Err(crate::Error::Operation(
             "API server is listening on a non-loopback address without CORS \
              origins configured. This is insecure!"
                 .to_string(),
         ));
     }
-    let guard =
-        RequestGuard::new(origin_policy, is_loopback, !auth_secret.is_empty());
+    let guard = RequestGuard::new(origin_policy, is_loopback, !auth_secret.is_empty());
     let app = router
         .route_layer(AuthMiddlewareLayer::new(auth_secret))
         .layer(middleware::from_fn_with_state(guard, guard_request));
+    let app = if local_addr.ip().is_unspecified() {
+        app.layer(middleware::from_fn_with_state(
+            local_addr.port(),
+            local_request,
+        ))
+    } else {
+        app
+    };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(app);
     axum::serve(
         listener,
@@ -63,4 +90,41 @@ pub async fn serve_tcp(
         error!("TCP API server error: {}", x);
         crate::Error::Operation(format!("API server error: {x}"))
     })
+}
+
+// The address comes from the TCP peer. Never trust a proxy-supplied forwarded
+// address. Guard the public /ui/ files and WebSocket upgrade routes as well.
+fn private_endpoint(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local(),
+    }
+}
+
+async fn local_request(
+    axum::extract::State(port): axum::extract::State<u16>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let host = request
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| request.uri().authority().map(|a| a.as_str()));
+    let allowed = host.is_some_and(|s| {
+        let Ok(a) = s.parse::<http::uri::Authority>() else {
+            return false;
+        };
+        let name = a.host().trim_start_matches('[').trim_end_matches(']');
+        !s.contains('@')
+            && a.port_u16().unwrap_or(80) == port
+            && (name.eq_ignore_ascii_case("localhost")
+                || name.parse::<IpAddr>().is_ok_and(private_endpoint))
+    });
+    if !private_endpoint(peer.ip()) || !allowed {
+        return http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
 }

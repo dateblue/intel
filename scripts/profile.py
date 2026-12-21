@@ -11,4 +11,23 @@ assert not list(root.glob('**/*.go'))
 assert (root/'yacd/index.html').exists()
 assert 'net.sbx.rust' in (root/'android/AndroidManifest.xml').read_text(encoding="utf-8")
 assert 'sb-direct' in (root/'src/config.rs').read_text(encoding="utf-8")
-print('R2.1 source audit passed')
+from xml.etree import ElementTree as ET
+a='{http://schemas.android.com/apk/res/android}'
+m=ET.parse(root/'android/AndroidManifest.xml').getroot()
+app=m.find('application')
+assert app.get(a+'icon')=='@mipmap/ic_launcher' and app.get(a+'label')=='@string/app_name'
+assert ET.parse(root/'android/res/values/values.xml').find("string[@name='app_name']").text=='sb-rust'
+assert m.find("queries/intent/category").get(a+"name")=="android.intent.category.LAUNCHER"
+for tag, name in [('activity', '.FilterActivity'), ('receiver', '.Vpn$StopReceiver'), ('service', '.Vpn')]:
+    assert any(c.get(a+'name') == name and c.get(a+'exported') == 'false'
+               for c in app.findall(tag)), name
+assert app.find('service').get(a+'permission') == 'android.permission.BIND_VPN_SERVICE'
+assert app.get(a+'allowBackup') == 'false'
+launcher = next(c for c in app.findall('activity') if c.get(a+'name') == '.Main')
+assert launcher.get(a+'exported') == 'true'
+assert launcher.find('intent-filter/category').get(a+'name') == 'android.intent.category.LAUNCHER'
+assert launcher.get(a+'label') == app.get(a+'label') and launcher.get(a+'icon') == app.get(a+'icon')
+assert not any(x.get(a+'name')=='android.permission.QUERY_ALL_PACKAGES' for x in m.findall('uses-permission'))
+for x in (root/'android/res').rglob('*.xml'): ET.parse(x)
+assert '5.2.0-preview.2.2' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
+print('R2.2 source audit passed')

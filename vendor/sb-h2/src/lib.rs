@@ -1,6 +1,6 @@
 //! SB-XHTTP R5.2 direct profile. One request per physical connection.
 //! A write only copies the bytes for which h2 has already issued credit.
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 use http::{HeaderMap, Request, Response, Version};
 use std::{
@@ -8,13 +8,13 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::{Instant, Sleep, sleep, timeout},
 };
 pub const MIB: usize = 1 << 20;
@@ -82,11 +82,7 @@ impl Hint {
             }
         }
         Lease {
-            owner: if fixed == 0 {
-                self.clone()
-            } else {
-                Hint::default()
-            },
+            owner: self.clone(),
             n,
             at: Instant::now(),
             sample: None,
@@ -128,19 +124,56 @@ impl Drop for Lease {
         }
     }
 }
-struct Driver(tokio::task::JoinHandle<()>);
+// A received DATA frame is already proof of progress. Do not spend a PING
+// on a busy download. Upload-only streams still get an independent probe.
+struct Progress {
+    start: Instant,
+    last: AtomicUsize,
+    expired: AtomicBool,
+}
+impl Progress {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last: AtomicUsize::new(0),
+            expired: AtomicBool::new(false),
+        }
+    }
+    fn received(&self) {
+        let tick = self.start.elapsed().as_millis() as usize;
+        if tick != self.last.load(Ordering::Relaxed) {
+            self.last.store(tick, Ordering::Relaxed);
+        }
+    }
+    fn remaining(&self, interval: Duration) -> Duration {
+        let last = self.last.load(Ordering::Relaxed);
+        let idle = (self.start.elapsed().as_millis() as usize).wrapping_sub(last);
+        interval.saturating_sub(Duration::from_millis(idle as u64))
+    }
+    fn check(&self) -> io::Result<()> {
+        if self.expired.load(Ordering::Acquire) {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "SB-XHTTP ping deadline",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+struct Driver {
+    task: tokio::task::JoinHandle<()>,
+    progress: Arc<Progress>,
+}
 impl Drop for Driver {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 pub struct Stream {
     rx: RecvStream,
-    tx: SendStream<Bytes>,
+    send: Sender,
     pending: Bytes,
-    done: bool,
-    stall: Duration,
-    wait: Option<Pin<Box<Sleep>>>,
     lease: Option<Lease>,
     driver: Option<Driver>,
 }
@@ -148,16 +181,130 @@ impl Stream {
     pub fn new(rx: RecvStream, tx: SendStream<Bytes>, fast: bool) -> Self {
         Self {
             rx,
-            tx,
+            send: Sender {
+                tx,
+                done: false,
+                stall: Duration::from_secs(if fast { 60 } else { 75 }),
+                wait: None,
+            },
             pending: Bytes::new(),
-            done: false,
-            stall: Duration::from_secs(if fast { 60 } else { 75 }),
-            wait: None,
             lease: None,
             driver: None,
         }
     }
 }
+struct Sender {
+    tx: SendStream<Bytes>,
+    done: bool,
+    stall: Duration,
+    wait: Option<Pin<Box<Sleep>>>,
+}
+impl Sender {
+    // Both the client byte stream and the server relay honor h2 backpressure.
+    // A timeout measures a continuous wait for credit, not a quiet connection.
+    fn poll_credit(&mut self, cx: &mut Context<'_>, want: usize) -> Poll<io::Result<usize>> {
+        if self.done {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.tx.reserve_capacity(want);
+        let available = self.tx.capacity();
+        if available > 0 {
+            self.wait = None;
+            return Poll::Ready(Ok(available.min(want)));
+        }
+        match self.tx.poll_capacity(cx) {
+            Poll::Ready(Some(Ok(n))) if n > 0 => {
+                self.wait = None;
+                return Poll::Ready(Ok(n.min(want)));
+            }
+            Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
+            Poll::Ready(Some(Ok(_))) => cx.waker().wake_by_ref(),
+            Poll::Pending => {}
+        }
+        let timer = self.wait.get_or_insert_with(|| Box::pin(sleep(self.stall)));
+        ready!(timer.as_mut().poll(cx));
+        self.tx.send_reset(h2::Reason::CANCEL);
+        self.done = true;
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+// One TCP connection per stream. Incoming h2 DATA already owns a Bytes buffer.
+// Write that buffer to the destination before returning credit, including the
+// tail left by the VLESS header parser. Never consume an unbounded body.
+async fn upload<W: AsyncWrite + Unpin>(
+    rx: &mut RecvStream,
+    pending: &mut Bytes,
+    dst: &mut W,
+) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        if pending.is_empty() {
+            match rx.data().await {
+                Some(Ok(b)) if b.is_empty() => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Some(Ok(b)) => *pending = b,
+                Some(Err(e)) => return Err(io::Error::other(e)),
+                None => {
+                    dst.shutdown().await?;
+                    return Ok(total);
+                }
+            }
+        }
+        let n = pending.len();
+        dst.write_all(pending).await?;
+        rx.flow_control()
+            .release_capacity(n)
+            .map_err(io::Error::other)?;
+        total += n as u64;
+        *pending = Bytes::new();
+    }
+}
+impl Stream {
+    /// Server TCP path only. Keep both half-closes independent. Moving
+    /// reference-counted slices into h2 avoids copying the whole TCP read again.
+    pub async fn relay_tcp<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        self,
+        mut r: R,
+        mut w: W,
+    ) -> io::Result<(u64, u64)> {
+        if self.driver.is_some() || self.send.done {
+            return Err(invalid("expected a live server stream"));
+        }
+        let mut rx = self.rx;
+        let mut pending = self.pending;
+        let mut send = self.send;
+        let download = async {
+            let mut total = 0u64;
+            let mut slab = BytesMut::with_capacity(32768);
+            loop {
+                if slab.capacity() == 0 {
+                    slab.reserve(32768);
+                }
+                let n = r.read_buf(&mut slab).await?;
+                if n == 0 {
+                    send.tx
+                        .send_data(Bytes::new(), true)
+                        .map_err(io::Error::other)?;
+                    return Ok::<u64, io::Error>(total);
+                }
+                while !slab.is_empty() {
+                    let want = slab.len().min(FRAME as usize);
+                    let take = std::future::poll_fn(|cx| send.poll_credit(cx, want)).await?;
+                    send.tx
+                        .send_data(slab.split_to(take).freeze(), false)
+                        .map_err(io::Error::other)?;
+                    total += take as u64;
+                }
+            }
+        };
+        tokio::try_join!(upload(&mut rx, &mut pending, &mut w), download)
+    }
+}
+
 impl AsyncRead for Stream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -168,10 +315,26 @@ impl AsyncRead for Stream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let mut empty = 0;
         while s.pending.is_empty() {
+            if let Some(d) = &s.driver {
+                d.progress.check()?;
+            }
+            if empty >= 16 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            empty += 1;
             match ready!(s.rx.poll_data(cx)) {
                 None => return Poll::Ready(Ok(())),
-                Some(data) => s.pending = data.map_err(io::Error::other)?,
+                Some(data) => {
+                    s.pending = data.map_err(io::Error::other)?;
+                    if !s.pending.is_empty()
+                        && let Some(d) = &s.driver
+                    {
+                        d.progress.received();
+                    }
+                }
             }
         }
         let n = s.pending.len().min(buf.remaining());
@@ -188,7 +351,11 @@ impl AsyncRead for Stream {
 }
 impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
+        let stream = self.get_mut();
+        if let Some(d) = &stream.driver {
+            d.progress.check()?;
+        }
+        let s = &mut stream.send;
         if s.done {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -196,24 +363,7 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
         let want = b.len().min(FRAME as usize);
-        s.tx.reserve_capacity(want);
-        if s.tx.capacity() == 0 {
-            match s.tx.poll_capacity(cx) {
-                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
-                Poll::Ready(Some(Ok(0))) => cx.waker().wake_by_ref(),
-                _ => {}
-            }
-        }
-        let n = want.min(s.tx.capacity());
-        if n == 0 {
-            let timer = s.wait.get_or_insert_with(|| Box::pin(sleep(s.stall)));
-            ready!(timer.as_mut().poll(cx));
-            s.tx.send_reset(h2::Reason::CANCEL);
-            s.done = true;
-            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-        }
-        s.wait = None;
+        let n = ready!(s.poll_credit(cx, want))?;
         s.tx.send_data(Bytes::copy_from_slice(&b[..n]), false)
             .map_err(io::Error::other)?;
         Poll::Ready(Ok(n))
@@ -222,11 +372,12 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.done {
-            self.tx
+        if !self.send.done {
+            self.send
+                .tx
                 .send_data(Bytes::new(), true)
                 .map_err(io::Error::other)?;
-            self.done = true;
+            self.send.done = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -238,6 +389,22 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     window: usize,
     fast: bool,
     hint: &Hint,
+) -> io::Result<Stream> {
+    let timers = (
+        Duration::from_secs(if fast { 20 } else { 40 }),
+        Duration::from_secs(if fast { 8 } else { 15 }),
+    );
+    dial_with_timers(io, host, path, window, fast, hint, timers).await
+}
+
+async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: S,
+    host: &str,
+    path: &str,
+    window: usize,
+    fast: bool,
+    hint: &Hint,
+    (interval, deadline): (Duration, Duration),
 ) -> io::Result<Stream> {
     if !valid_path(path) || (window != 0 && !(MIB..=16 * MIB).contains(&window)) {
         return Err(invalid("invalid SB-XHTTP profile"));
@@ -266,24 +433,29 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .await
         .map_err(io::Error::other)?;
     let mut ping = conn.ping_pong().ok_or_else(|| invalid("no ping handle"))?;
-    let driver = Driver(tokio::spawn(async move {
+    let progress = Arc::new(Progress::new());
+    let monitor = progress.clone();
+    let task = tokio::spawn(async move {
         let keepalive = async move {
             loop {
-                sleep(Duration::from_secs(if fast { 20 } else { 40 })).await;
-                if !matches!(
-                    timeout(
-                        Duration::from_secs(if fast { 8 } else { 15 }),
-                        ping.ping(h2::Ping::opaque())
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ) {
-                    break;
+                let remaining = monitor.remaining(interval);
+                if !remaining.is_zero() {
+                    sleep(remaining).await;
+                    continue;
+                }
+                match timeout(deadline, ping.ping(h2::Ping::opaque())).await {
+                    Ok(Ok(_)) => monitor.received(),
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        monitor.expired.store(true, Ordering::Release);
+                        break;
+                    }
                 }
             }
         };
         tokio::select! {_=conn=>{},_=keepalive=>{}}
-    }));
+    });
+    let driver = Driver { task, progress };
     let (reply, tx) = sender.send_request(req, false).map_err(io::Error::other)?;
     let r = reply.await.map_err(io::Error::other)?;
     if r.status() != 200 || !binary(r.headers()) {
@@ -298,6 +470,17 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ping_tracks_inbound_activity_and_timeout() {
+        let mut p = Progress::new();
+        p.start = Instant::now() - Duration::from_secs(50);
+        let normal = Duration::from_secs(40);
+        assert_eq!(p.remaining(normal), Duration::ZERO);
+        p.received();
+        assert!(p.remaining(normal) > Duration::from_secs(35));
+        p.expired.store(true, Ordering::Release);
+        assert_eq!(p.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
     #[test]
     fn bounded_hints() {
         let h = Hint::default();
@@ -320,5 +503,124 @@ mod tests {
         r.headers_mut()
             .append("content-type", BINARY.parse().unwrap());
         assert!(!binary(r.headers()));
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    // Small buffers plus data larger than the client's window force partial
+    // writes, WINDOW_UPDATE, a coalesced header+payload and independent EOFs.
+    #[tokio::test]
+    async fn relay_preserves_tail_and_half_close() {
+        let (a, b) = duplex(8192);
+        let (remote, mut destination) = duplex(1731);
+        let server = async move {
+            let mut cfg = h2::server::Builder::new();
+            cfg.initial_window_size(8192);
+            let mut conn = cfg.handshake::<_, Bytes>(a).await.unwrap();
+            let (req, mut reply) = conn.accept().await.unwrap().unwrap();
+            let tx = reply.send_response(response(), false).unwrap();
+            let relay = async {
+                let mut stream = Stream::new(req.into_body(), tx, true);
+                let mut head = [0; 3];
+                stream.read_exact(&mut head).await.unwrap();
+                assert_eq!(&head, b"hdr");
+                let (r, w) = tokio::io::split(remote);
+                stream.relay_tcp(r, w).await.unwrap()
+            };
+            let counts = tokio::select! {
+                c=relay=>c,
+                _=conn.accept()=>panic!("connection closed early")
+            };
+            conn.graceful_shutdown();
+            let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
+            counts
+        };
+        let payload = (0..MIB + 53219)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let dest = async {
+            let mut input = vec![];
+            destination.read_to_end(&mut input).await.unwrap();
+            assert_eq!(input, payload);
+            destination.write_all(&payload).await.unwrap();
+            destination.shutdown().await.unwrap();
+        };
+        let client = async {
+            let mut s = dial(b, "test.invalid", "/unit", MIB, true, &Hint::default())
+                .await
+                .unwrap();
+            let mut data = b"hdr".to_vec();
+            data.extend_from_slice(&payload);
+            s.write_all(&data).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut out = vec![];
+            s.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, payload);
+        };
+        let (counts, (), ()) = timeout(Duration::from_secs(15), async {
+            tokio::join!(server, dest, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(counts, (payload.len() as u64, payload.len() as u64));
+    }
+
+    #[tokio::test]
+    async fn missing_ping_ack_wakes_pending_read() {
+        // After the response headers, hold the live transport without polling
+        // h2. This models a silent link, not a TCP FIN or a rejected request.
+        let (a, b) = duplex(16384);
+        let server = async {
+            let mut conn = h2::server::handshake(a).await.unwrap();
+            let (req, mut reply) = conn.accept().await.unwrap().unwrap();
+            let tx = reply.send_response(response(), false).unwrap();
+            let ready = std::future::poll_fn(|cx| {
+                assert!(conn.poll_accept(cx).is_pending());
+                Poll::Ready(())
+            });
+            ready.await;
+            (conn, req, tx)
+        };
+        let hint = Hint::default();
+        let timers = (Duration::from_millis(750), Duration::from_millis(300));
+        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers);
+        timeout(Duration::from_secs(12), async {
+            let (held, stream) = tokio::join!(server, client);
+            let mut stream = stream.unwrap();
+            let err = stream.read_u8().await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                stream.write_all(b"x").await.unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            drop(held);
+        })
+        .await
+        .expect("the ping deadline must wake the waiting caller");
+    }
+
+    #[tokio::test]
+    async fn cancelled_dial_releases_window_and_driver() {
+        let h = Hint::default();
+        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now()));
+        let (a, mut b) = duplex(16384);
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                dial(a, "test.invalid", "/unit", 0, false, &h)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(h.1.load(Ordering::Acquire), 0);
+        let mut bytes = vec![];
+        timeout(Duration::from_secs(3), b.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

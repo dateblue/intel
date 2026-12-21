@@ -1,52 +1,41 @@
-# SB-Rust R2.1 验证记录
+# sb-rust R2.2 验证记录
 
-## R2.1 本地验证
-
-- Linux x86_64 GNU 调试构建的 40 项 Rust 测试通过，0 项失败。6 份独立示例和配套的旁路由 JSON 通过 check。
-- 独立双进程回环测试通过。额外用客户端和服务器配置的本地副本验证了 IPv4、IPv6 回环地址下的 SB-XHTTP、HY2 和 TUIC TCP 与 UDP 收发。用本地证书、测试 DNS 和规则集替代外部服务。通过 SOCKS 入口检查收发和代理链，未接入生产主机或使用实际 TUN。
-- 本地已检查 Yacd 页面、API 鉴权、分组以及 DNS 分流。打包时校验清单并在临时 Git 仓库模拟暂存。未在 Windows PowerShell 下执行推送。
-- 本机没有 /dev/net/tun。真实 DNS 转发和规则清理需在提供 TUN 的远程测试环境和实际旁路由上验证。步骤见 [LAN DNS 说明](LAN_DNS.md)。
-
-## R2 基线记录
-
-2026 年 12 月 20 日。基线为 sb-R5.2-fixed.zip。验证机为隔离 Linux x86_64 GNU 环境，Rust 1.100.1，未连接生产节点，未改动原有部署。
-
-## 可复现检查
-
-以下命令在源码根目录运行。构建依赖由 Cargo.lock 指定，首次获取需要网络，回环测试使用 Python 3.11 以上和 OpenSSL，自动创建临时证书与凭据。
-
-~~~bash
-python3 scripts/profile.py
-cargo build --locked --bin sb-rust
-cargo test --locked -p sb-h2 -p sb-srs -p sb-rust --lib --tests
-./target/debug/sb-rust check -c examples/client.json
-./target/debug/sb-rust check -c examples/tun.json
-python3 scripts/loopback.py ./target/debug/sb-rust
-python3 -B scripts/dns_local.py ./target/debug/sb-rust
-python3 -B scripts/dns_rules.py ./target/debug/sb-rust
-python3 -B scripts/dns_detour.py ./target/debug/sb-rust
-./target/debug/sb-rust check -c examples/r52-tun.json
-./target/debug/sb-rust check -c examples/r52-android.json
-~~~
+2026 年 12 月 21 日。以 R2.1 完整源码为基线。测试使用隔离的 Linux x86_64 GNU 环境、Rust 1.100.1 和锁定依赖的测试配置。没有连接生产节点，没有上传私有 JSON，也没有触发远程构建。
 
 ## 验证结果
 
-| 项目 | Linux 隔离环境中的记录 |
+| 范围 | 已做的检查 |
 |---|---|
-| Rust | 5.2.0-preview.2 的 x86_64 GNU 调试构建通过。sb-h2、sb-srs 和 sb-rust 共 31 项测试通过，0 项失败 |
-| DNS 分流 | 两个回环上游、预定义 hosts、本地 SRS、广告 NXDOMAIN、双栈 FakeIP、evaluate 与 respond、过期应答与后台刷新通过 |
-| 网络切换 | 同一个运行中的解析器依次接收 IPv4、双栈、IPv4、IPv6、IPv4、双栈六轮模拟状态。验证公网直连 AAAA 的抑制和恢复，并检查内网、其他上游和 FakeIP 不受影响 |
-| TUN 数据路径 | 在用户态网络栈入口注入原始 IPv4 和 IPv6 UDP 包，检查两组虚拟 DNS 的正常应答和广告 NXDOMAIN，并与 TCP DNS 流的应答逐字节比较 |
-| 路由 | 组合条件的放行和拒绝、HTTP Host 与 TLS SNI 嗅探及首包回放、显式 resolve、启用 FakeIP 时对真实地址的反向映射通过 |
-| 代理与控制器 | SB-XHTTP direct、HY2、TUIC v5 的 UoT 和原生 UDP 四组双进程回环通过。包含 Yacd 静态资源、控制器鉴权、切换分组、TCP 和 UDP 回显、关闭服务端的反向验证 |
-| DNS 出站 | UDP DNS 经 NETFLIX 选择组和 HY2 成功。关停代理后，未观察到这条查询转为直连。另一个直连上游仍可用。DoQ 仅检查本地指定地址收到 QUIC Initial |
-| 模板 | client、tun、android、r52-tun 和 r52-android 的 JSON 在 Linux 命令行通过 check。两个增强模板还通过模拟 Android 文件描述符的配置翻译测试 |
-| Android | Java 代码通过 Android API 35 存根编译，JNI 桥接模块通过独立工程类型检查。未链接 Android 原生库或打包签名 |
+| Rust | 48 项测试通过，涵盖配置、SRS 解析、策略、网络切换、H2、管理接口、Android 的 JNI 状态机与用户态网络栈。6 份示例通过命令行 check。 |
+| APK 界面与资源 | Android API 35 的 AAPT2 资源编译和链接通过。应用和桌面入口均显示 sb-rust，均有图标引用。完成 Java 源码检查和最低 API 26 的 D8 转换。 |
+| 应用分流 | 9 项 JVM 场景通过，验证全部、仅选中、绕过选中、空名单、自身排除与不可用包处理。 |
+| 停止和重连 | JVM 覆盖提前断开、重复操作、旧会话、启动失败与 64 轮并发取消。Linux 进程内连续两次启动内核，验证同端口重用、页面响应以及重连后的新日志。通过本地模拟慢速规则服务器验证初始化期间可以取消。 |
+| Yacd | 测试缺失和不完整的外部目录、44 个内置文件和 gzip 解码、重定向、API 鉴权、父目录面板、双栈监听、Host 和 Origin 校验以及阻止读取配置文件。 |
+| 单流和代理 | 测试上传结束后继续下载、首包尾部、PING 应答超时和取消建连时的资源释放。SB-XHTTP、HY2、TUIC v5 的 UoT 和原生 UDP 路径均使用隔离的本地双进程验证。 |
+| DNS | 测试 hosts、直连、FakeIP 双栈、IPv4 单栈、规则集拦截、evaluate、respond、反向映射、后台刷新和指定出口。16 个并发请求取得各自的响应 ID，同名 A 和 AAAA 各向本地上游发出一次查询。 |
+| 源码包 | 文件摘要、ZIP 内容、工作流 YAML、Bash 语法和源码范围已检查。使用 PowerShell 7 和临时 Git 仓库模拟在 R2.1 上覆盖、暂存、提交并推至本机临时仓库。额外的私有测试文件未进入提交。 |
 
-并行测试时曾出现 HY2 转发 DNS 首次查询超过脚本原先的 1 秒等待时间。将这条测试的等待上限改成 6 秒后，单独复测通过。运行时协议超时未作调整。没有测量公网首包延迟。
+## 在隔离环境复现
 
-## 验证边界
+以下是开发者复查用命令。日常用户可直接推送分支使用 GitHub Actions。回环测试需要 Python 3.11 或以上和 OpenSSL。
 
-环境没有 /dev/net/tun。普通套接字无法通过 Linux TUN 设备校验，最终测试直接使用项目的用户态协议栈，跳过系统驱动、路由安装和系统 DNS 设置。TCP 测试使用内存流，未覆盖内核 TCP 连接建立。尚未在 Windows、Android、ARM 或 musl 环境实测，也未验证物理断网切换、公网 DoQ 证书与解析、真实远程 SRS、旧 Go 节点互通、持续吞吐及功耗。未执行远程工作流。
+~~~bash
+python3 -B scripts/profile.py
+cargo test --locked -p sb-h2 -p sb-srs -p sb-rust --lib --tests
+cargo build --locked --bin sb-rust
+for example in client tun android r52-tun r52-android linux-lan-dns-test; do
+    ./target/debug/sb-rust check -c "examples/$example.json" || exit 1
+done
+for test in dashboard_lifecycle dns_concurrent loopback dns_local dns_rules dns_detour; do
+    python3 -B "scripts/$test.py" ./target/debug/sb-rust || exit 1
+done
+~~~
 
-源码包附带 SOURCE-SHA256.txt。按清单重新解压核对文件内容，并检查文件名、Git 暂存范围、工作流 YAML 和 Bash 语法。本机运行时有上游库未使用字段等编译警告。示例路径 /r1-test 沿用首版测试配置，部署前客户端和服务端一起改为自用路径。
+Android 远程任务执行 scripts/android.sh 和 scripts/sign.sh。工作流检查 JNI 导出、资源、启动入口、应用规则和会话测试，签名后核验签名证书。签名密钥仅在远程签名步骤中使用。
+
+## 仍需实机确认
+
+- 本地没有真实 Android VPN 授权、系统通知、厂商桌面和 UID 路由环境。未执行 NDK 发行构建、正式签名和真机安装。按 [手机验收](ANDROID.md#手机验收) 先测连接中取消、通知栏断开、断开并退出以及再次连接，再用两个应用验证分流。
+- 未在 Windows 11、ARM、musl 或真实 Linux TUN 上运行新版。本机没有 /dev/net/tun。网络命名空间测试有权限时由 GitHub Actions 执行，仍需按 [旁路由说明](LAN_DNS.md) 确认实际 DNS 转发及规则清理。Windows 检查见 [策略说明](POLICY.md)。
+- 测试覆盖本地 TCP、UDP、受控 DNS 与合成流量。未实测公网吞吐、续航、长时间占用、实际运营商单栈切换和旧 Go 节点互通。QUIC Initial 的检查仅覆盖出站选择。
+- 检查时保留了网络库未使用字段或函数的提示，以及 Android 兼容旧系统调用的弃用提示。未通过关闭警告跳过质量检查。

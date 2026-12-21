@@ -774,32 +774,23 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
         let api = &e["clash_api"];
         only(api, "external_controller external_ui secret")?;
         let a = string(api, "external_controller")?.parse::<SocketAddr>()?;
-        let origin = controller::lan_origin(
-            a,
-            string(api, "secret")?,
-            cfg!(target_os = "linux") && fd.is_none(),
-        )
-        .map_err(anyhow::Error::msg)?;
-        if let Some(origin) = origin {
-            // Required by the TCP listener for non-loopback controllers.
-            // Restrict the UI to this exact origin, including the chosen port.
+        let desktop = cfg!(any(target_os = "linux", windows)) && fd.is_none();
+        let origins = controller::lan_origin(a, string(api, "secret")?, desktop)
+            .map_err(anyhow::Error::msg)?;
+        if let Some(origins) = origins {
             rt["external-controller-cors"] = json!({
-                "allow-origins": [origin],
+                "allow-origins": origins,
                 "allow-private-network": false
             });
         }
         rt["external-controller"] = json!(a.to_string());
         rt["secret"] = api["secret"].clone();
-        if let Some(dir) = api["external_ui"].as_str() {
-            ensure!(
-                !dir.is_empty()
-                    && !dir.starts_with('.')
-                    && dir
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-                "use a dedicated UI subdirectory"
-            );
-            rt["external-ui"] = json!(dir);
+        if !api["external_ui"].is_null() {
+            let dir = string(api, "external_ui")?;
+            rt["external-ui"] =
+                json!(controller::ui_dir(dir, desktop).map_err(anyhow::Error::msg)?);
+        } else if fd.is_some() {
+            rt["external-ui"] = json!("yacd");
         }
     }
     Ok(Plan {

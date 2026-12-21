@@ -26,6 +26,11 @@ mod proxy;
 mod runner;
 mod session;
 
+/// Published after rule loading and TUN activation, never at VPN fd creation.
+#[cfg(target_os = "android")]
+pub static ANDROID_ACTIVATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub use app::logging::{EventCollector, LogEvent, setup_logging};
 pub use components::RuntimeComponents;
 pub use app::dns::sb as sb_dns;
@@ -369,8 +374,16 @@ pub async fn start(
     let controller_cfg = config.general.controller.clone();
 
     let cache_name = overrides.profile_cache_name();
-    let components =
-        create_components(cwd.clone(), cache_name, config, None).await?;
+    // Initial provider downloads can take up to 45 seconds. Nothing has
+    // installed the TUN or controller at this point, so cancellation is safe.
+    let components = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return Ok(()),
+        result = create_components(cwd.clone(), cache_name, config, None) => result?,
+    };
+    if shutdown_token.is_cancelled() {
+        return Ok(());
+    }
 
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let process = app::process::ProcessControl::new(
@@ -404,6 +417,8 @@ pub async fn start(
     {
         let components = shared_components.read().unwrap().clone();
         start_controller_and_activate(&api_runner, &components).await?;
+        #[cfg(target_os = "android")]
+        ANDROID_ACTIVATED.store(!shutdown_token.is_cancelled(), std::sync::atomic::Ordering::Release);
     }
 
     let cwd_clone = cwd.clone();
@@ -570,6 +585,8 @@ pub async fn start(
         () = process.restart_requested() => true,
     };
 
+    #[cfg(target_os = "android")]
+    ANDROID_ACTIVATED.store(false, std::sync::atomic::Ordering::Release);
     info!("shutting down");
     stop_token.cancel();
     // Owns all that is left to stop: a reload under way stops what it built
