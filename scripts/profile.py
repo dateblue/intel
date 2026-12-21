@@ -9,6 +9,14 @@ for p in ('go.mod','go.sum','go.work'):
     assert not (root/p).exists()
 assert not list(root.glob('**/*.go'))
 assert (root/'yacd/index.html').exists()
+# On loopback a second registration once requested /ui//sw.js, whose
+# expected 404 caused the page to unregister, reload and register forever.
+dashboard=root/'yacd'
+assert b"register('./sw.js'" in (dashboard/'registerSW.js').read_bytes()
+for script in (dashboard/'assets').glob('*.js'):
+    js=script.read_bytes()
+    assert b'.//sw.js' not in js, script.name
+    assert b'navigator.serviceWorker.register(' not in js, script.name
 assert 'net.sbx.rust' in (root/'android/AndroidManifest.xml').read_text(encoding="utf-8")
 assert 'sb-direct' in (root/'src/config.rs').read_text(encoding="utf-8")
 from xml.etree import ElementTree as ET
