@@ -34,6 +34,8 @@ pub static ANDROID_ACTIVATED: std::sync::atomic::AtomicBool =
 pub use app::logging::{EventCollector, LogEvent, setup_logging};
 pub use components::RuntimeComponents;
 pub use app::dns::sb as sb_dns;
+pub use proxy::converters::hy2_ports::PortGenerator as Hy2Ports;
+pub use proxy::vless::sb_vision;
 use components::create_components;
 pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,

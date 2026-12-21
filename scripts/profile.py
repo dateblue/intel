@@ -37,7 +37,7 @@ assert launcher.find('intent-filter/category').get(a+'name') == 'android.intent.
 assert launcher.get(a+'label') == app.get(a+'label') and launcher.get(a+'icon') == app.get(a+'icon')
 assert not any(x.get(a+'name')=='android.permission.QUERY_ALL_PACKAGES' for x in m.findall('uses-permission'))
 for x in (root/'android/res').rglob('*.xml'): ET.parse(x)
-assert '5.2.0-preview.2.3' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
+assert '5.2.0-preview.2.4' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
 templates=root/'docs'/'cdn'
 client=json.loads((templates/'client-outbound.template.json').read_text(encoding='utf8'))
 origin=json.loads((templates/'kr-inbound.template.json').read_text(encoding='utf8'))
@@ -50,5 +50,19 @@ assert client['tls']['enabled'] and not client['tls'].get('insecure')
 assert origin['tls']['enabled'] and origin['tls']['alpn']==['h2']
 assert (root/'vendor/sb-cdn/src/enc.rs').is_file()
 assert (root/'android/src/net/sbx/rust/LinkFamily.java').is_file()
-assert 'sb-rust R2.3' in (root/'Push-R2.ps1').read_text(encoding='utf8')
-print('R2.3 source audit passed')
+assert 'sb-rust R2.4' in (root/'Push-R2.ps1').read_text(encoding='utf8')
+hop=json.loads((root/'examples/hy2-hop.json').read_text(encoding='utf8'))['outbounds'][1]
+assert hop['type']=='hysteria2' and 'server_port' not in hop
+assert hop['server_ports']==['30000:40000'] and hop['hop_interval']=='45s'
+assert hop['obfs']['type']=='gecko' and hop['obfs']['password'].startswith('REPLACE_')
+assert '5.2.0-preview.2.4' in (root/'scripts/android.sh').read_text(encoding='utf8')
+ci=(root/'.github/workflows/rust-r2.yml').read_text(encoding='utf8')
+assert ci.count('sb-rust-R24-lock')==4 and 'sb-rust-R23-lock' not in ci
+for script in ('hy2_hop.py','linux_hy2_nft.py'):
+    assert (root/'scripts'/script).is_file() and script in ci
+for file,side in [('client','outbounds'),('server','inbounds')]:
+    n=json.loads((root/'examples'/f'vision-{file}.json').read_text(encoding='utf8'))[side][0]
+    account=n if file=='client' else n['users'][0]
+    assert n['transport']['vision_inner_tls'] is True and account['flow']=='xtls-rprx-vision' and n['tls']['reality']['enabled']
+assert 'scripts/loopback.py' in ci and 'sb-vision' in (root/'scripts'/'loopback.py').read_text(encoding='utf8')
+print('R2.4 source audit passed')

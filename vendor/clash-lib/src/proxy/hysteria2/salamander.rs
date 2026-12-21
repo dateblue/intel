@@ -14,7 +14,7 @@ use quinn::{
 };
 type Blake2b256 = Blake2b<U32>;
 
-struct SalamanderObfs {
+pub(super) struct SalamanderObfs {
     key: Vec<u8>,
 }
 
@@ -38,7 +38,7 @@ impl SalamanderObfs {
         });
     }
 
-    fn encrypt(&self, data: &[u8]) -> Vec<u8> {
+    pub(super) fn encrypt(&self, data: &[u8]) -> Vec<u8> {
         let salt: [u8; 8] = rand::random::<[u8; 8]>();
 
         let mut res = Vec::with_capacity(8 + data.len());
@@ -49,7 +49,7 @@ impl SalamanderObfs {
         res
     }
 
-    fn decrypt(&self, data: &mut [u8]) {
+    pub(super) fn decrypt(&self, data: &mut [u8]) {
         assert!(data.len() > 8, "data len must > 8");
 
         let (salt, data) = data.split_at_mut(8);

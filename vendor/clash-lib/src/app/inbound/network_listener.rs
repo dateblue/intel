@@ -255,6 +255,7 @@ fn build_handler(
         InboundOpts::Hysteria2 {
             common_opts,
             password,
+            gecko,
             certificate,
             private_key,
             users,
@@ -264,6 +265,7 @@ fn build_handler(
             match Hysteria2Inbound::new(Hysteria2InboundOptions {
                 addr: (common_opts.listen.0, common_opts.port).into(),
                 password: password.clone(),
+                gecko: gecko.clone(),
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
                 allow_lan,

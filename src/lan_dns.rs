@@ -18,7 +18,7 @@ use std::{
 
 const LEASE_SECONDS: u64 = 120;
 const RENEW_SECONDS: u64 = 45;
-const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
+pub(crate) const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
 
 #[derive(Clone, Debug)]
 struct Scope {
@@ -316,7 +316,7 @@ impl Redirect {
 
 // Only absolute system paths are accepted, and the validated batch travels on
 // stdin. Do not let a hung nft hold TUN startup or shutdown indefinitely.
-fn execute(nft: &str, input: &str) -> io::Result<()> {
+pub(crate) fn execute(nft: &str, input: &str) -> io::Result<()> {
     let mut child = Command::new(nft)
         .args(["-f", "-"])
         .env_clear()

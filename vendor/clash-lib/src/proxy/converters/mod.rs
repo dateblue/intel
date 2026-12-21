@@ -1,5 +1,6 @@
 pub mod anytls;
 pub mod hysteria2;
+pub mod hy2_ports;
 #[cfg(feature = "naive")]
 pub mod naive;
 #[cfg(feature = "shadowquic")]

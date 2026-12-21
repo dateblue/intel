@@ -109,6 +109,8 @@ pub enum InboundOpts {
         #[serde(flatten)]
         common_opts: CommonInboundOpts,
         password: String,
+        #[serde(default)]
+        gecko: Option<super::proxy::GeckoOptions>,
         /// File path or inline PEM certificate chain. When absent, an
         /// ephemeral self-signed certificate is generated at startup.
         #[serde(default)]
@@ -227,6 +229,7 @@ impl PartialEq for InboundOpts {
                 InboundOpts::Hysteria2 {
                     common_opts: a,
                     password: pa,
+                    gecko: ga,
                     certificate: ca,
                     private_key: pka,
                     ..
@@ -234,11 +237,12 @@ impl PartialEq for InboundOpts {
                 InboundOpts::Hysteria2 {
                     common_opts: b,
                     password: pb,
+                    gecko: gb,
                     certificate: cb,
                     private_key: pkb,
                     ..
                 },
-            ) => a == b && pa == pb && ca == cb && pka == pkb,
+            ) => a == b && pa == pb && ca == cb && pka == pkb && ga == gb,
             _ => false,
         }
     }
@@ -314,12 +318,14 @@ impl std::hash::Hash for InboundOpts {
             InboundOpts::Hysteria2 {
                 common_opts,
                 password,
+                gecko,
                 certificate,
                 private_key,
                 ..
             } => {
                 common_opts.hash(state);
                 password.hash(state);
+                gecko.hash(state);
                 certificate.hash(state);
                 private_key.hash(state);
                 // `users` intentionally excluded — handled via watch channel

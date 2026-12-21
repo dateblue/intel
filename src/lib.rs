@@ -1,9 +1,11 @@
-//! SB-Rust R2.3. The Android VpnService and the CLI use the same JSON loader.
+//! SB-Rust R2.4. The Android VpnService and the CLI use the same JSON loader.
 #[cfg(any(target_os = "android", test))]
 mod android;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod lan_dns;
+#[cfg(target_os = "linux")]
+mod hy2_redirect;
 #[cfg(target_os = "linux")]
 pub mod server;
 use anyhow::{Context, Result, ensure};
@@ -116,6 +118,8 @@ pub fn launch(
     if check {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    let hy2_redirects = plan.hy2_redirects;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("sb-rust")
@@ -128,6 +132,11 @@ pub fn launch(
             &cwd,
             None,
         );
+        // Lifetime covers every active listener. check mode never invokes nft.
+        #[cfg(target_os = "linux")]
+        let _redirects = hy2_redirects.into_iter()
+            .map(hy2_redirect::Redirect::install)
+            .collect::<Result<Vec<_>>>()?;
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         #[cfg(target_os = "linux")]
         for srv in servers {

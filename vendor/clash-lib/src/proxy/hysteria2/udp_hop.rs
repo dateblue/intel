@@ -24,13 +24,14 @@ struct HopState {
     hopping: bool,
     cur_port: u16,
     recv_waker: Option<std::task::Waker>,
+    send_waker: Option<std::task::Waker>,
 }
 
 #[derive(Debug)]
 struct UdpHopPoller {
     hop: Arc<UdpHop>,
-    conn: Arc<dyn AsyncUdpSocket>,
-    inner: Pin<Box<dyn UdpPoller>>,
+    // Do not keep the first UDP file descriptor alive for the entire session.
+    pending: Option<(Arc<dyn AsyncUdpSocket>, Pin<Box<dyn UdpPoller>>)>,
 }
 
 impl UdpPoller for UdpHopPoller {
@@ -39,12 +40,19 @@ impl UdpPoller for UdpHopPoller {
         cx: &mut Context,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let (conn, _) = this.hop.check_hop();
-        if !Arc::ptr_eq(&conn, &this.conn) {
-            this.inner = conn.clone().create_io_poller();
-            this.conn = conn;
+        let conn = {
+            let mut state = this.hop.state.lock().unwrap();
+            state.send_waker = Some(cx.waker().clone());
+            state.cur_conn.clone()
+        };
+        if this.pending.as_ref().is_none_or(|(old, _)| !Arc::ptr_eq(old, &conn)) {
+            this.pending = Some((conn.clone(), conn.create_io_poller()));
         }
-        this.inner.as_mut().poll_writable(cx)
+        let result = this.pending.as_mut().unwrap().1.as_mut().poll_writable(cx);
+        if result.is_ready() {
+            this.pending = None;
+        }
+        result
     }
 }
 
@@ -58,6 +66,8 @@ pub struct UdpHop {
     server_addr: SocketAddr,
     port_range: PortGenerator,
     interval: Duration,
+    maximum: Duration,
+    clock: std::sync::OnceLock<tokio::task::AbortHandle>,
     iface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
 }
@@ -65,6 +75,7 @@ pub struct UdpHop {
 impl UdpHop {
     pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 
+    #[cfg(test)]
     pub fn new(
         server_addr: SocketAddr,
         port_range: PortGenerator,
@@ -72,8 +83,24 @@ impl UdpHop {
         iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> io::Result<Self> {
+        Self::new_ranged(server_addr, port_range, interval, None, iface, so_mark)
+    }
+
+    pub fn new_ranged(
+        server_addr: SocketAddr,
+        port_range: PortGenerator,
+        interval: Option<Duration>,
+        maximum: Option<Duration>,
+        iface: Option<OutboundInterface>,
+        so_mark: Option<SocketMark>,
+    ) -> io::Result<Self> {
         let interval = interval.unwrap_or(Self::DEFAULT_INTERVAL);
-        let next_hop_at = first_hop_at(interval)?;
+        let maximum = maximum.unwrap_or(interval);
+        if interval.is_zero() || maximum < interval || maximum.as_millis() > u64::MAX as u128 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HY2 hop interval"));
+        }
+        first_hop_at(maximum)?;
+        let next_hop_at = first_hop_at(jitter(interval, maximum))?;
         let bind_addr = if server_addr.is_ipv6() {
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
         } else {
@@ -97,6 +124,7 @@ impl UdpHop {
             hopping: false,
             cur_port,
             recv_waker: None,
+            send_waker: None,
         };
 
         Ok(Self {
@@ -104,6 +132,8 @@ impl UdpHop {
             server_addr,
             port_range,
             interval,
+            maximum,
+            clock: Default::default(),
             iface,
             so_mark,
         })
@@ -126,6 +156,7 @@ impl UdpHop {
             hopping: false,
             cur_port,
             recv_waker: None,
+            send_waker: None,
         };
 
         Self {
@@ -133,9 +164,43 @@ impl UdpHop {
             server_addr,
             port_range,
             interval: interval.unwrap_or(Self::DEFAULT_INTERVAL),
+            maximum: interval.unwrap_or(Self::DEFAULT_INTERVAL),
+            clock: Default::default(),
             iface: None,
             so_mark: None,
         }
+    }
+
+    // A quiet stream may outlive a hop interval. Drive the clock even without
+    // writes, holding only a Weak while asleep. Dropping a losing family or a
+    // cancelled handshake immediately cancels its timer.
+    pub fn start_clock(self: &Arc<Self>) {
+        self.clock.get_or_init(|| {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    let deadline = {
+                        let Some(hop) = weak.upgrade() else { return };
+                        let mut state = hop.state.lock().unwrap();
+                        let now = Instant::now();
+                        if state.prev_conn.is_some() && now >= state.prev_retire_at {
+                            state.prev_conn = None;
+                        }
+                        if state.hopping {
+                            now + Duration::from_millis(10)
+                        } else if state.prev_conn.is_some() {
+                            state.next_hop_at.min(state.prev_retire_at)
+                        } else {
+                            state.next_hop_at
+                        }
+                    };
+                    tokio::time::sleep_until(deadline.into()).await;
+                    let Some(hop) = weak.upgrade() else { return };
+                    hop.check_hop();
+                    drop(hop);
+                }
+            }).abort_handle()
+        });
     }
 
     pub fn current_conn(&self) -> Arc<dyn AsyncUdpSocket> {
@@ -158,7 +223,11 @@ impl UdpHop {
             Some(bind_addr),
             self.iface.as_ref(),
             self.so_mark,
-            Some(SocketAddr::new(self.server_addr.ip(), port)),
+            Some({
+                let mut addr = self.server_addr;
+                addr.set_port(port);
+                addr
+            }),
         )?;
         TokioRuntime.wrap_udp_socket(std_socket)
     }
@@ -172,16 +241,7 @@ impl UdpHop {
                 return (state.cur_conn.clone(), state.cur_port);
             }
             state.hopping = true;
-            let mut new_port = self.port_range.get();
-            if self.port_range.all_ports().len() > 1 {
-                for _ in 0..5 {
-                    if new_port != state.cur_port {
-                        break;
-                    }
-                    new_port = self.port_range.get();
-                }
-            }
-            new_port
+            self.port_range.other(state.cur_port)
         };
 
         let hop_guard = HopGuard(&self.state);
@@ -206,10 +266,15 @@ impl UdpHop {
                 state.cur_conn = new_conn;
                 state.cur_port = new_port;
                 // new() checked the interval fits; never panic here.
-                state.next_hop_at = now.checked_add(self.interval).unwrap_or(now);
-                if let Some(waker) = state.recv_waker.take() {
-                    waker.wake();
-                }
+                let delay = jitter(self.interval, self.maximum);
+                state.next_hop_at = now.checked_add(delay).unwrap_or(now);
+                let result = (state.cur_conn.clone(), state.cur_port);
+                let wake = state.recv_waker.take();
+                let writer = state.send_waker.take();
+                drop(state);
+                if let Some(waker) = wake { waker.wake(); }
+                if let Some(waker) = writer { waker.wake(); }
+                return result;
             }
             Err(e) => {
                 tracing::error!(
@@ -223,6 +288,19 @@ impl UdpHop {
         }
         (state.cur_conn.clone(), state.cur_port)
     }
+}
+
+impl Drop for UdpHop {
+    fn drop(&mut self) {
+        if let Some(task) = self.clock.get() {
+            task.abort();
+        }
+    }
+}
+
+fn jitter(min: Duration, max: Duration) -> Duration {
+    if min == max { return min; }
+    Duration::from_millis(rand::random_range(min.as_millis() as u64..=max.as_millis() as u64))
 }
 
 /// The first hop deadline, or InvalidInput for an interval too large to add
@@ -258,12 +336,7 @@ impl Debug for UdpHop {
 
 impl AsyncUdpSocket for UdpHop {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        let conn = self.current_conn();
-        Box::pin(UdpHopPoller {
-            hop: self,
-            inner: conn.clone().create_io_poller(),
-            conn,
-        })
+        Box::pin(UdpHopPoller { hop: self, pending: None })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
@@ -306,7 +379,9 @@ impl AsyncUdpSocket for UdpHop {
                 Poll::Ready(Err(e)) => {
                     tracing::trace!("hysteria2 prev socket poll_recv err: {}", e);
                     let mut state = self.state.lock().unwrap();
-                    state.prev_conn = None;
+                    if state.prev_conn.as_ref().is_some_and(|old| Arc::ptr_eq(old, prev)) {
+                        state.prev_conn = None;
+                    }
                 }
                 Poll::Ready(Ok(_)) | Poll::Pending => {}
             }

@@ -20,6 +20,19 @@ use tokio::{
 pub const MIB: usize = 1 << 20;
 pub const FRAME: u32 = 65536;
 pub const HEADERS: u32 = 32768;
+pub const VISION_HEADER: &str = "x-sbxhttp-vision";
+pub const VISION_MODE: &str = "inner-tls13-v1";
+pub const VISION_CERT: &str = "x-sbxhttp-vision-cert";
+
+pub fn matches_vision(headers: &HeaderMap, enabled: bool) -> bool {
+    let mut values = headers.get_all(VISION_HEADER).iter();
+    let mode = values.next();
+    values.next().is_none() && if enabled {
+        mode.is_some_and(|v| v.as_bytes() == VISION_MODE.as_bytes())
+    } else {
+        mode.is_none()
+    }
+}
 pub const DIAL: Duration = Duration::from_secs(15);
 const BINARY: &str = "application/octet-stream";
 
@@ -394,7 +407,22 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         Duration::from_secs(if fast { 20 } else { 40 }),
         Duration::from_secs(if fast { 8 } else { 15 }),
     );
-    dial_with_timers(io, host, path, window, fast, hint, timers).await
+    dial_with_timers(io, host, path, window, fast, hint, timers, false).await.map(|x| x.0)
+}
+
+/// Only called after the client's REALITY authentication and h2 ALPN check.
+/// Never infer or silently downgrade the mode from an HTTP error.
+pub async fn dial_vision<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: S, host: &str, path: &str, window: usize, fast: bool, hint: &Hint,
+) -> io::Result<(Stream, http::HeaderValue)> {
+    let timers = (
+        Duration::from_secs(if fast { 20 } else { 40 }),
+        Duration::from_secs(if fast { 8 } else { 15 }),
+    );
+    let (s, certificate) = dial_with_timers(
+        io, host, path, window, fast, hint, timers, true,
+    ).await?;
+    Ok((s, certificate.ok_or_else(|| invalid("missing Vision inner certificate"))?))
 }
 
 async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -405,7 +433,8 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     fast: bool,
     hint: &Hint,
     (interval, deadline): (Duration, Duration),
-) -> io::Result<Stream> {
+    vision: bool,
+) -> io::Result<(Stream, Option<http::HeaderValue>)> {
     if !valid_path(path) || (window != 0 && !(MIB..=16 * MIB).contains(&window)) {
         return Err(invalid("invalid SB-XHTTP profile"));
     }
@@ -418,8 +447,9 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .build()
             .map_err(io::Error::other)?,
     )
-    .version(Version::HTTP_2)
-    .header("content-type", BINARY)
+    .version(Version::HTTP_2);
+    let req = if vision { req.header(VISION_HEADER, VISION_MODE) } else { req };
+    let req = req.header("content-type", BINARY)
     .header("cache-control", "no-store")
     .body(())
     .map_err(io::Error::other)?;
@@ -458,6 +488,14 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let driver = Driver { task, progress };
     let (reply, tx) = sender.send_request(req, false).map_err(io::Error::other)?;
     let r = reply.await.map_err(io::Error::other)?;
+    if r.status() == 426 || !matches_vision(r.headers(), vision) {
+        return Err(invalid("SB-XHTTP Vision mode mismatch"));
+    }
+    let mut certs = r.headers().get_all(VISION_CERT).iter();
+    let cert = certs.next().cloned();
+    if certs.next().is_some() || cert.is_some() != vision {
+        return Err(invalid("invalid SB-XHTTP Vision certificate header"));
+    }
     if r.status() != 200 || !binary(r.headers()) {
         return Err(invalid("invalid SB-XHTTP response"));
     }
@@ -465,7 +503,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut s = Stream::new(r.into_body(), tx, fast);
     s.lease = Some(lease);
     s.driver = Some(driver);
-    Ok(s)
+    Ok((s, cert))
 }
 #[cfg(test)]
 mod tests {
@@ -587,10 +625,10 @@ mod relay_tests {
         };
         let hint = Hint::default();
         let timers = (Duration::from_millis(750), Duration::from_millis(300));
-        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers);
+        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers, false);
         timeout(Duration::from_secs(12), async {
             let (held, stream) = tokio::join!(server, client);
-            let mut stream = stream.unwrap();
+            let (mut stream, _) = stream.unwrap();
             let err = stream.read_u8().await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert_eq!(

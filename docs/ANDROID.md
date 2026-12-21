@@ -1,4 +1,4 @@
-# sb-rust · Android R2.3
+# sb-rust · Android R2.4
 
 ## 安装与升级
 

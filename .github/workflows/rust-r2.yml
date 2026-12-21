@@ -1,4 +1,4 @@
-name: sb-rust R2.3
+name: sb-rust R2.4
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.3 dependencies once
+    name: Lock R2.4 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -31,7 +31,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R23-lock
+          name: sb-rust-R24-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -71,7 +71,7 @@ jobs:
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R23-lock
+          name: sb-rust-R24-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -88,6 +88,8 @@ jobs:
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
           "$exe" check -c examples/client.json
+          "$exe" check -c examples/hy2-hop.json
+          "$exe" check -c examples/vision-client.json
           "$exe" check -c examples/tun.json
           "$exe" check -c examples/r52-tun.json
           "$exe" check -c examples/r52-android.json
@@ -106,27 +108,33 @@ jobs:
         if: matrix.name == 'linux-amd64-musl'
         run: |
           python3 -B scripts/loopback.py ./dist/sb-rust
+          python3 -B scripts/hy2_hop.py ./dist/sb-rust
           python3 -B scripts/dns_local.py ./dist/sb-rust
           python3 -B scripts/dns_rules.py ./dist/sb-rust
           python3 -B scripts/dns_detour.py ./dist/sb-rust
           python3 -B scripts/dns_concurrent.py ./dist/sb-rust
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: sb-rust-${{ matrix.name }}
-          path: dist/
-          if-no-files-found: error
-      - name: ImmortalWrt LAN DNS integration in isolated network namespaces
+      - name: Linux HY2 redirect and ImmortalWrt LAN DNS in isolated network namespaces
         if: matrix.name == 'linux-amd64-musl'
         timeout-minutes: 5
         run: |
           set -euo pipefail
           sudo apt-get install -y iproute2 nftables
+          if sudo unshare --net true; then
+            sudo unshare --net python3 -B scripts/linux_hy2_nft.py ./dist/sb-rust
+          else
+            echo "::warning::No network namespace support. HY2 redirect test skipped."
+          fi
           ./dist/sb-rust check -c examples/linux-lan-dns-test.json
           if [[ -c /dev/net/tun ]] && sudo unshare --net true; then
             sudo unshare --net python3 -B scripts/linux_lan_dns.py ./dist/sb-rust
           else
             echo "::warning::No TUN or network namespace support. LAN DNS live test skipped."
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sb-rust-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
   tests:
     needs: resolve
     runs-on: ubuntu-24.04
@@ -138,7 +146,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R23-lock
+          name: sb-rust-R24-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -158,7 +166,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R23-lock
+          name: sb-rust-R24-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

@@ -24,6 +24,7 @@ use tracing::debug;
 mod cdn;
 mod stream;
 mod vision;
+pub mod sb_vision;
 
 pub struct HandlerOptions {
     pub name: String,
@@ -94,8 +95,13 @@ impl Handler {
             let Some(TransportLayer::Reality(tls))=self.opts.tls.as_ref() else{
                 return Err(io::Error::other("SB-XHTTP requires REALITY"))
             };
-            if use_vision {return Err(io::Error::other("Vision is not supported inside SB-XHTTP R1"))}
             let tls=tls.sb_h2(s).await?;
+            if self.opts.flow.as_deref() == Some(sb_vision::FLOW) {
+                let (h2, cert) = sb_h2::dial_vision(
+                    tls, &x.host, x.path.as_str(), x.window, x.fast, &x.hint,
+                ).await?;
+                return sb_vision::client(h2, cert, &self.opts.uuid, &sess.destination, is_udp).await;
+            }
             let io=sb_h2::dial(tls,&x.host,x.path.as_str(),x.window,x.fast,&x.hint).await?;
             return Ok(Box::new(SendHeader::new(VlessStream::new(Box::new(io),&self.opts.uuid,&sess.destination,is_udp,None)?)));
         }
@@ -241,6 +247,12 @@ impl PlainProxyAPIResponse for Handler {
         let mut m = HashMap::new();
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
+        if self.opts.flow.as_deref() == Some(sb_vision::FLOW) {
+            m.insert("flow".to_owned(), Box::new(sb_vision::FLOW.to_owned()) as _);
+            if matches!(&self.opts.transport, Some(TransportLayer::Xhttp(x)) if x.mode == "sb-direct") {
+                m.insert("vision_inner_tls".to_owned(), Box::new(true) as _);
+            }
+        }
         if self.opts.tls.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
         }

@@ -726,8 +726,11 @@ pub struct OutboundHysteria2 {
     /// port hopping interval in seconds (defaults to 30s)
     #[serde(alias = "hop_interval")]
     pub hop_interval: Option<u64>,
+    #[serde(alias = "hop_interval_max")]
+    pub hop_interval_max: Option<u64>,
     pub password: String,
     pub obfs: Option<Hysteria2Obfs>,
+    pub gecko: Option<GeckoOptions>,
     pub obfs_password: Option<String>,
     pub alpn: Option<Vec<String>>,
     /// set brutal congestion control, need compare with tx which is received by
@@ -757,6 +760,22 @@ pub struct OutboundHysteria2 {
 #[serde(rename_all = "lowercase")]
 pub enum Hysteria2Obfs {
     Salamander,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, Hash, Eq, PartialEq)]
+pub struct GeckoOptions {
+    pub password: String,
+    pub min_packet_size: u16,
+    pub max_packet_size: u16,
+}
+
+impl std::fmt::Debug for GeckoOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeckoOptions")
+            .field("min_packet_size", &self.min_packet_size)
+            .field("max_packet_size", &self.max_packet_size)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]

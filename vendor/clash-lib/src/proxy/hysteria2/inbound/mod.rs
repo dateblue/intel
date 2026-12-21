@@ -12,6 +12,7 @@
 //!    proxying.
 
 use crate::common::socket_mark::SocketMark;
+use crate::config::internal::proxy::GeckoOptions;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -117,6 +118,7 @@ pub fn build_user_map(
 pub struct InboundOptions {
     pub addr: SocketAddr,
     pub password: String,
+    pub gecko: Option<GeckoOptions>,
     pub certificate: Option<String>,
     pub private_key: Option<String>,
     pub allow_lan: AllowLan,
@@ -132,6 +134,7 @@ pub struct Hysteria2Inbound {
     fw_mark: Option<SocketMark>,
     server_config: ServerConfig,
     password: String,
+    gecko: Option<GeckoOptions>,
     users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
 }
 
@@ -154,6 +157,7 @@ impl Hysteria2Inbound {
             fw_mark: opts.fw_mark,
             server_config,
             password: opts.password,
+            gecko: opts.gecko,
             users_rx: opts.users_rx,
         })
     }
@@ -170,7 +174,20 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let endpoint = Endpoint::server(self.server_config.clone(), self.addr)?;
+        let endpoint = if let Some(cfg) = &self.gecko {
+            use quinn::{Runtime, TokioRuntime};
+            let udp = std::net::UdpSocket::bind(self.addr)?;
+            udp.set_nonblocking(true)?;
+            let raw = TokioRuntime.wrap_udp_socket(udp)?;
+            let socket = super::gecko::GeckoSocket::new(raw, None, cfg)?;
+            let mut ep = quinn::EndpointConfig::default();
+            ep.max_udp_payload_size(2048).map_err(std::io::Error::other)?;
+            Endpoint::new_with_abstract_socket(
+                ep, Some(self.server_config.clone()), Arc::new(socket), Arc::new(TokioRuntime),
+            )?
+        } else {
+            Endpoint::server(self.server_config.clone(), self.addr)?
+        };
         let local_addr = endpoint.local_addr()?;
         let sources = SourceFilter::new(self.allow_lan.clone());
 

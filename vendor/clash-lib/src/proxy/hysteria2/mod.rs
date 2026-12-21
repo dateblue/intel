@@ -5,6 +5,8 @@
 mod codec;
 mod congestion;
 mod datagram;
+mod gecko;
+mod gecko_fragments;
 mod salamander;
 mod udp_hop;
 

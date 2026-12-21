@@ -3,93 +3,7 @@ use crate::{
     proxy::hysteria2::{self, Handler, HystOption, SalamanderObfs},
     session::SocksAddr,
 };
-use std::{
-    num::{NonZeroU16, ParseIntError},
-    ops::RangeInclusive,
-};
-
-#[derive(Clone)]
-pub struct PortGenerator {
-    // must have a default port
-    pub default: u16,
-    ports: Vec<u16>,
-    range: Vec<RangeInclusive<u16>>,
-}
-
-impl PortGenerator {
-    pub fn new(port: u16) -> Self {
-        PortGenerator {
-            default: port,
-            ports: vec![],
-            range: vec![],
-        }
-    }
-
-    pub fn add_single(&mut self, port: u16) {
-        self.ports.push(port);
-    }
-
-    fn add_range(&mut self, start: u16, end: u16) {
-        self.range.push(start..=end);
-    }
-
-    pub fn get(&self) -> u16 {
-        let len =
-            1 + self.ports.len() + self.range.iter().map(|r| r.len()).sum::<usize>();
-        let idx = rand::random_range(0..len);
-        match idx {
-            0 => self.default,
-            idx if idx <= self.ports.len() => self.ports[idx - 1],
-            idx => {
-                let mut x = self.range.iter().cloned().flatten();
-                x.nth(idx - 1 - self.ports.len()).unwrap()
-            }
-        }
-    }
-
-    pub fn all_ports(&self) -> Vec<u16> {
-        let mut list =
-            Vec::with_capacity(1 + self.ports.len() + self.range.len() * 10);
-        list.push(self.default);
-        let mut other = Vec::new();
-        other.extend_from_slice(&self.ports);
-        for r in &self.range {
-            for p in r.clone() {
-                other.push(p);
-            }
-        }
-        other.sort_unstable();
-        other.dedup();
-        other.retain(|&p| p != self.default);
-        list.extend(other);
-        list
-    }
-
-    pub fn parse_ports_str(self, ports: &str) -> Result<Self, ParseIntError> {
-        if ports.is_empty() {
-            return Ok(self);
-        }
-        ports
-            .split(',')
-            .map(|s| s.trim())
-            .try_fold(self, |mut acc, ports| {
-                let x: Result<_, ParseIntError> = ports
-                    .parse::<u16>()
-                    .map(|p| acc.add_single(p))
-                    .or_else(|e| {
-                        let mut iter = ports.split('-');
-                        let start = iter.next().ok_or(e.clone())?;
-                        let end = iter.next().ok_or(e)?;
-                        let start = start.parse::<NonZeroU16>()?;
-                        let end = end.parse::<NonZeroU16>()?;
-                        acc.add_range(start.get(), end.get());
-                        Ok(())
-                    })
-                    .map(|_| acc);
-                x
-            })
-    }
-}
+pub use super::hy2_ports::PortGenerator;
 
 impl TryFrom<OutboundHysteria2> for Handler {
     type Error = crate::Error;
@@ -97,21 +11,28 @@ impl TryFrom<OutboundHysteria2> for Handler {
     fn try_from(value: OutboundHysteria2) -> Result<Self, Self::Error> {
         let addr = SocksAddr::try_from((value.server, value.port))?;
 
-        let obfs = match (value.obfs, value.obfs_password.as_ref()) {
-            (Some(obfs), Some(passwd)) => match obfs {
-                Hysteria2Obfs::Salamander => {
-                    Some(hysteria2::Obfs::Salamander(SalamanderObfs {
-                        key: passwd.to_owned().into(),
-                    }))
-                }
-            },
-            (Some(_), None) => {
-                return Err(crate::Error::InvalidConfig(
-                    "hysteria2 found obfs enable, but obfs password is none"
-                        .to_owned(),
-                ));
+        let obfs = if let Some(config) = value.gecko {
+            if value.obfs.is_some() || value.obfs_password.is_some() {
+                return Err(crate::Error::InvalidConfig("conflicting HY2 obfs".into()));
             }
-            _ => None,
+            Some(hysteria2::Obfs::Gecko(config))
+        } else {
+            match (value.obfs, value.obfs_password.as_ref()) {
+                (Some(obfs), Some(passwd)) => match obfs {
+                    Hysteria2Obfs::Salamander => {
+                        Some(hysteria2::Obfs::Salamander(SalamanderObfs {
+                            key: passwd.to_owned().into(),
+                        }))
+                    }
+                },
+                (Some(_), None) => {
+                    return Err(crate::Error::InvalidConfig(
+                        "hysteria2 found obfs enable, but obfs password is none"
+                            .to_owned(),
+                    ));
+                }
+                _ => None,
+            }
         };
 
         let ports_gen = if let Some(ports) = value.ports {
@@ -142,6 +63,7 @@ impl TryFrom<OutboundHysteria2> for Handler {
             passwd: value.password,
             ports: ports_gen,
             hop_interval,
+            hop_interval_max: value.hop_interval_max.map(std::time::Duration::from_secs),
             obfs,
             up_down: (value.up.map(|x| x.0), value.down.map(|x| x.0)),
             ca_str: value.ca_str,

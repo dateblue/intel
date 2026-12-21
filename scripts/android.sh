@@ -16,7 +16,7 @@ export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$ndk/build/cmake/android.tool
 export ANDROID_ABI=arm64-v8a ANDROID_PLATFORM=android-26
 cargo build -p sb-rust --locked --release --lib --target aarch64-linux-android
 # Use fresh resource and DEX inputs. Yacd is already bundled in libsb_rust.so.
-out=$(mktemp -d "$PWD/target/apk-r23-XXXXXXXX")
+out=$(mktemp -d "$PWD/target/apk-r24-XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 mkdir -p "$out"/{lib/arm64-v8a,classes,dex,gen,test}
 cp target/aarch64-linux-android/release/libsb_rust.so "$out/lib/arm64-v8a/"
@@ -29,7 +29,7 @@ java -cp "$out/test" net.sbx.rust.AppPolicyTest
 java -cp "$out/test" net.sbx.rust.VpnSessionTest
 "$bt/aapt2" compile --dir android/res -o "$out/res.zip"
 "$bt/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml \
-  --version-code "$((523000+${GITHUB_RUN_NUMBER:-1}))" --version-name "5.2.0-preview.2.3" \
+  --version-code "$((524000+${GITHUB_RUN_NUMBER:-1}))" --version-name "5.2.0-preview.2.4" \
   --java "$out/gen" -o "$out/unsigned.apk" "$out/res.zip"
 "$bt/aapt2" dump badging "$out/unsigned.apk" > "$out/badging.txt"
 grep -q "^application-label:'sb-rust'" "$out/badging.txt"

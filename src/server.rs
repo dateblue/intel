@@ -1,6 +1,7 @@
 //! Linux inbounds. A single, direct-only egress profile, with OS DNS.
 use crate::config::{self, bind, only, port, string, uuid};
 use anyhow::{Context, Result, bail, ensure};
+use clash_lib::sb_vision;
 use core_reality::{RealityServer, RealityServerConfig, decode_private_key, decode_short_id};
 use serde_json::Value as J;
 use std::{
@@ -33,6 +34,7 @@ pub enum Server {
 }
 pub struct Direct {
     tls: RealityServer,
+    vision: Option<sb_vision::Acceptor>,
     users: HashSet<Uuid>,
     path: String,
     window: u32,
@@ -124,7 +126,7 @@ impl Server {
         let (path, w, fast) = config::direct(v)?;
         let mut ids = HashSet::new();
         for u in users {
-            only(u, "uuid name")?;
+            only(u, "uuid name flow")?;
             ensure!(ids.insert(uuid(u)?), "duplicate user")
         }
         let h = &r["handshake"];
@@ -167,6 +169,7 @@ impl Server {
             addr,
             Arc::new(Direct {
                 tls,
+                vision: config::vision_enabled(v)?.then(sb_vision::Acceptor::new).transpose()?,
                 users: ids,
                 path: path.to_owned(),
                 window: if w == 0 { 4 << 20 } else { w as u32 },
@@ -276,7 +279,7 @@ impl Direct {
         s.set_nodelay(true)?;
         let local = s.local_addr()?;
         let io = self.tls.accept(s, peer, local, stop).await?;
-        serve_h2(io, &self.path, self.window, self.fast, &self.users).await
+        serve_h2_profile(io, &self.path, self.window, self.fast, &self.users, self.vision.as_ref()).await
     }
 }
 pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
@@ -285,6 +288,13 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
     window: u32,
     fast: bool,
     users: &HashSet<Uuid>,
+) -> Result<()> {
+    serve_h2_profile(io, path, window, fast, users, None).await
+}
+
+async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T, path: &str, window: u32, fast: bool, users: &HashSet<Uuid>,
+    vision: Option<&sb_vision::Acceptor>,
 ) -> Result<()> {
     let (mut conn, req, mut reply) = timeout(sb_h2::DIAL, async {
         let mut conn = h2::server::Builder::new()
@@ -299,12 +309,14 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
         Ok::<_, anyhow::Error>((conn, req, reply))
     })
     .await??;
-    if req.method() != http::Method::POST
+    let mismatch = !sb_h2::matches_vision(req.headers(), vision.is_some())
+        || req.headers().contains_key(sb_h2::VISION_CERT);
+    if mismatch || req.method() != http::Method::POST
         || req.uri().path() != path
         || req.uri().query().is_some()
         || !sb_h2::binary(req.headers())
     {
-        reply.send_response(http::Response::builder().status(404).body(())?, true)?;
+        reply.send_response(http::Response::builder().status(if mismatch {426} else {404}).body(())?, true)?;
         conn.graceful_shutdown();
         let _ = timeout(
             Duration::from_secs(1),
@@ -313,9 +325,18 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
         .await;
         bail!("rejected H2 envelope")
     }
-    let tx = reply.send_response(sb_h2::response(), false)?;
+    let mut response = sb_h2::response();
+    if let Some(inner) = vision {
+        inner.decorate(response.headers_mut());
+    }
+    let tx = reply.send_response(response, false)?;
     let stream = sb_h2::Stream::new(req.into_body(), tx, fast);
-    let transfer = relay(stream, users);
+    let transfer = async move {
+        match vision {
+            Some(inner) => relay_vision(stream, users, inner).await,
+            None => relay(stream, users).await,
+        }
+    };
     tokio::pin!(transfer);
     let result = loop {
         tokio::select! {
@@ -339,13 +360,29 @@ async fn header<T: AsyncRead + Unpin>(
     io: &mut T,
     users: &HashSet<Uuid>,
 ) -> Result<(bool, String, u16)> {
-    let mut pre = [0; 19];
+    let (_, udp, host, port) = read_header(io, users, false).await?;
+    Ok((udp, host, port))
+}
+
+async fn read_header<T: AsyncRead + Unpin>(
+    io: &mut T, users: &HashSet<Uuid>, vision: bool,
+) -> Result<(Uuid, bool, String, u16)> {
+    let mut pre = [0; 18];
     io.read_exact(&mut pre).await?;
-    ensure!(
-        pre[0] == 0 && pre[17] == 0 && users.contains(&Uuid::from_slice(&pre[1..17])?),
-        "invalid VLESS header"
-    );
-    ensure!(matches!(pre[18], 1 | 2), "only TCP/UDP");
+    let id = Uuid::from_slice(&pre[1..17])?;
+    ensure!(pre[0] == 0 && users.contains(&id), "invalid VLESS header");
+    let size = pre[17] as usize;
+    let mut addon = [0; 255];
+    io.read_exact(&mut addon[..size]).await?;
+    let command = io.read_u8().await?;
+    ensure!(matches!(command, 1 | 2), "only TCP/UDP");
+    if vision && command == 1 {
+        let flow = sb_vision::FLOW.as_bytes();
+        ensure!(size == flow.len() + 2 && addon[0] == 10 && addon[1] as usize == flow.len()
+            && &addon[2..size] == flow, "invalid VLESS Vision flow");
+    } else {
+        ensure!(size == 0, "unexpected VLESS flow");
+    }
     let port = io.read_u16().await?;
     ensure!(port != 0, "bad port");
     let host = match io.read_u8().await? {
@@ -374,7 +411,26 @@ async fn header<T: AsyncRead + Unpin>(
         }
         _ => bail!("bad address family"),
     };
-    Ok((pre[18] == 2, host, port))
+    Ok((id, command == 2, host, port))
+}
+
+async fn relay_vision(
+    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor,
+) -> Result<()> {
+    let mut inner = acceptor.accept(stream).await?;
+    let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
+    if udp {
+        inner.write_all(&[0, 0]).await?;
+        inner.flush().await?;
+        return udp_relay(inner, &host, port).await;
+    }
+    let mut remote = timeout(sb_h2::DIAL, TcpStream::connect((host.as_str(), port))).await??;
+    remote.set_nodelay(true)?;
+    inner.write_all(&[0, 0]).await?;
+    inner.flush().await?;
+    let mut framed = inner.frame_server(*user.as_bytes());
+    tokio::io::copy_bidirectional_with_sizes(&mut framed, &mut remote, 32768, 32768).await?;
+    Ok(())
 }
 async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>) -> Result<()> {
     let (udp, host, port) = timeout(sb_h2::DIAL, header(&mut io, users)).await??;

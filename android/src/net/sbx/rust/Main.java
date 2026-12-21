@@ -54,7 +54,7 @@ public final class Main extends Activity {
         root.addView(scroll,Ui.MATCH,Ui.MATCH);
         LinearLayout body=ui.column();scroll.addView(body,Ui.MATCH,Ui.WRAP);
         LinearLayout bar=ui.title(body,"sb-rust");
-        TextView version=ui.label("R2.3",13,ui.accent,true);
+        TextView version=ui.label("R2.4",13,ui.accent,true);
         version.setBackground(ui.shape(ui.tint,16));ui.pad(version,12,5);bar.addView(version);
         LinearLayout content=ui.column();ui.pad(content,18,8);ui.item(body,content,0);
         LinearLayout hero=ui.column();ui.pad(hero,22,24);

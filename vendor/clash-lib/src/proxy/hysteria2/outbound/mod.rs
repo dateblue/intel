@@ -60,6 +60,7 @@ pub struct SalamanderObfs {
 #[derive(Clone)]
 pub enum Obfs {
     Salamander(SalamanderObfs),
+    Gecko(crate::config::internal::proxy::GeckoOptions),
 }
 
 #[derive(Clone)]
@@ -73,6 +74,7 @@ pub struct HystOption {
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,
     pub hop_interval: Option<std::time::Duration>,
+    pub hop_interval_max: Option<std::time::Duration>,
     #[allow(dead_code)]
     /// Bytes per second.
     pub up_down: (Option<u64>, Option<u64>),
@@ -169,7 +171,10 @@ impl Handler {
         let quic_config: Arc<QuicClientConfig> =
             Arc::new(tls_config.try_into().unwrap());
         let transport = Arc::new(transport);
-        let ep_config = quinn::EndpointConfig::default();
+        let mut ep_config = quinn::EndpointConfig::default();
+        if matches!(opts.obfs.as_ref(), Some(Obfs::Gecko(_))) {
+            ep_config.max_udp_payload_size(2048).map_err(std::io::Error::other)?;
+        }
 
         Ok(Self {
             opts,
@@ -202,11 +207,35 @@ impl Handler {
         }
     }
 
-    async fn connect_peer(
-        &self, sess:&Session, server_socket_addr:SocketAddr,
-    ) -> anyhow::Result<(Connection, H3ClientGuard)> {
-        // Here maybe we should use a AsyncUdpSocket which implement salamander
-        // obfs and port hopping
+    // Keep the fallback strictly inside QUIC establishment. No HY2 password,
+    // application stream, or datagram has been submitted when we retry.
+    async fn handshake(&self, sess: &Session, addr: SocketAddr) -> anyhow::Result<Connection> {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        let Some(ports) = &self.opts.ports else {
+            return self.open_quic(sess, addr).await;
+        };
+        let first = ports.peer(addr, None);
+        debug!(port = first.port(), "hysteria2 initial hop port");
+        if ports.count() == 1 {
+            return self.open_quic(sess, first).await;
+        }
+        // Both attempts fit within the existing 14s dual-stack dial budget.
+        // Certificate rejection and other explicit errors must propagate.
+        match timeout(Duration::from_secs(3), self.open_quic(sess, first)).await {
+            Ok(result) => return result,
+            Err(_) => debug!(port = first.port(), "hysteria2 initial QUIC handshake stalled"),
+        }
+        let next = ports.peer(addr, Some(first.port()));
+        debug!(port = next.port(), "hysteria2 retry on another port");
+        timeout(Duration::from_secs(4), self.open_quic(sess, next))
+            .await
+            .map_err(|_| anyhow!("HY2 QUIC handshake timed out on two ports"))?
+    }
+
+    async fn open_quic(
+        &self, sess: &Session, server_socket_addr: SocketAddr,
+    ) -> anyhow::Result<Connection> {
         let create_socket = || async {
             new_udp_socket(
                 None,
@@ -217,39 +246,29 @@ impl Handler {
             .await
         };
 
-        let socket: Arc<dyn quinn::AsyncUdpSocket> =
-            match (self.opts.ports.as_ref(), self.opts.obfs.as_ref()) {
-                (Some(port_gen), obfs) => {
-                    let udp_hop = Arc::new(super::udp_hop::UdpHop::new(
-                        server_socket_addr,
-                        port_gen.clone(),
-                        self.opts.hop_interval,
-                        sess.iface.clone(),
-                        sess.so_mark,
-                    )?);
-                    match obfs {
-                        Some(Obfs::Salamander(salamander_obfs)) => {
-                            Arc::new(super::salamander::Salamander::from_abstract(
-                                udp_hop,
-                                salamander_obfs.key.to_vec(),
-                            ))
-                        }
-                        None => udp_hop,
-                    }
-                }
-                (None, Some(Obfs::Salamander(salamander_obfs))) => {
-                    let socket = create_socket().await?;
-                    Arc::new(super::salamander::Salamander::new(
-                        socket.into_std()?,
-                        salamander_obfs.key.to_vec(),
-                    )?)
-                }
-                (None, None) => {
-                    use quinn::Runtime;
-                    let socket = create_socket().await?;
-                    TokioRuntime.wrap_udp_socket(socket.into_std()?)?
-                }
-            };
+        let hopping = if let Some(ports) = &self.opts.ports {
+            let hop = Arc::new(super::udp_hop::UdpHop::new_ranged(
+                server_socket_addr, ports.clone(), self.opts.hop_interval,
+                self.opts.hop_interval_max, sess.iface.clone(), sess.so_mark,
+            )?);
+            hop.start_clock();
+            Some(hop)
+        } else {
+            None
+        };
+        let raw: Arc<dyn quinn::AsyncUdpSocket> = if let Some(hop) = &hopping {
+            hop.clone()
+        } else {
+            use quinn::Runtime;
+            TokioRuntime.wrap_udp_socket(create_socket().await?.into_std()?)?
+        };
+        let socket: Arc<dyn quinn::AsyncUdpSocket> = match &self.opts.obfs {
+            None => raw,
+            Some(Obfs::Salamander(obfs)) =>
+                Arc::new(super::salamander::Salamander::from_abstract(raw, obfs.key.clone())),
+            Some(Obfs::Gecko(cfg)) =>
+                Arc::new(super::gecko::GeckoSocket::new(raw, hopping, cfg)?),
+        };
         // Sends and 1-RTT packet protection run on a dedicated thread, so the
         // connection driver only builds packets (see `quic_offload`).
         let deferral = Arc::new(Deferral::default());
@@ -269,7 +288,13 @@ impl Handler {
         ep.set_default_client_config(client_config);
 
         tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
-        let session = ep.connect(server_socket_addr, &self.opts.sni)?.await?;
+        Ok(ep.connect(server_socket_addr, &self.opts.sni)?.await?)
+    }
+
+    async fn connect_peer(
+        &self, sess: &Session, server_socket_addr: SocketAddr,
+    ) -> anyhow::Result<(Connection, H3ClientGuard)> {
+        let session = self.handshake(sess, server_socket_addr).await?;
         tracing::trace!("hysteria2 QUIC connection established");
         // Hysteria2 bandwidth negotiation, in bytes/sec like the protocol.
         let (up_bps, down_bps) = (
@@ -489,12 +514,16 @@ impl PlainProxyAPIResponse for Handler {
         if self.opts.skip_cert_verify {
             m.insert("skip-cert-verify".to_owned(), Box::new(true) as _);
         }
+        if let Some(ports) = &self.opts.ports {
+            m.insert("ports".to_owned(), Box::new(ports.canonical()) as _);
+        }
         if let Some(obfs) = self.opts.obfs.as_ref() {
             m.insert(
                 "obfs".to_owned(),
                 Box::new(
                     match obfs {
                         Obfs::Salamander(_) => "salamander",
+                        Obfs::Gecko(_) => "gecko",
                     }
                     .to_owned(),
                 ) as _,
@@ -875,6 +904,7 @@ mod tests {
             passwd: "passwd".to_owned(),
             ports: ports_gen,
             hop_interval: None,
+            hop_interval_max: None,
             obfs,
             up_down: (Some(12_500_000), Some(12_500_000)),
             ca_str: None,
@@ -947,6 +977,7 @@ mod resolve_tests {
             skip_cert_verify: true,
             alpn: vec![],
             hop_interval: None,
+            hop_interval_max: None,
             up_down: (None, None),
             fingerprint: None,
             ca: None,

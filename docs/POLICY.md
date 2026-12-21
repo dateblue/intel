@@ -1,4 +1,4 @@
-# R2.3 的 DNS、TUN 与路由
+# R2.4 的 DNS、TUN 与路由
 
 Linux 旁路由上要接管发往网关本地地址的 DNS，请按 [LAN DNS 说明](LAN_DNS.md) 启用 auto_redirect。
 

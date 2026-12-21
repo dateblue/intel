@@ -27,6 +27,22 @@ class Echo(socketserver.BaseRequestHandler):
         while data:=self.request.recv(65536):self.request.sendall(data)
 class UDP(socketserver.BaseRequestHandler):
     def handle(self):data,s=self.request;s.sendto(data,self.client_address)
+class EndEcho(socketserver.BaseRequestHandler):
+    # Do not send anything before EOF. This catches a broken half-close.
+    def handle(self):
+        import hashlib
+        checksum=hashlib.sha256()
+        self.request.settimeout(12)
+        while data:=self.request.recv(65536):
+            checksum.update(data)
+        self.request.sendall(checksum.digest())
+class SecureEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(15)
+        with self.server.ctx.wrap_socket(self.request,server_side=True) as s:
+            assert s.version()=='TLSv1.3'
+            while data:=s.recv(65536):
+                s.sendall(data)
 class Cover(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(5)
@@ -36,7 +52,7 @@ class Cover(socketserver.BaseRequestHandler):
 def serve(stack,handler):
     cls=socketserver.ThreadingUDPServer if handler is UDP else socketserver.ThreadingTCPServer
     s=stack.enter_context(cls((H,0),handler));s.daemon_threads=True
-    if handler is Cover:
+    if handler in (Cover, SecureEcho):
         s.ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);s.ctx.minimum_version=ssl.TLSVersion.TLSv1_3
         s.ctx.set_alpn_protocols(['h2']);s.ctx.load_cert_chain('leaf.pem','leaf.key')
     threading.Thread(target=s.serve_forever,args=(.05,),daemon=True).start();stack.callback(s.shutdown)
@@ -79,7 +95,7 @@ def run(exe,mode,skip_udp=False):
         echo=serve(st,Echo);udp=serve(st,UDP);cover=serve(st,Cover)
         server=json.loads((ROOT/'examples/server.json').read_text())
         client=json.loads((ROOT/'examples/client.json').read_text())
-        idx={'sb':0,'cdn':0,'cdn-auto':0,'hy2':1,'hy2-dual':1,'tuic':2,'tuic-dual':2,'tuic-native':2}[mode]
+        idx={'sb':0,'sb-vision':0,'cdn':0,'cdn-auto':0,'hy2':1,'hy2-gecko':1,'hy2-dual':1,'tuic':2,'tuic-dual':2,'tuic-native':2}[mode]
         srv=server['inbounds'][idx];node=client['outbounds'][idx]
         tunnel=port(idx!=0);ctl=port();local=port()
         srv.update(listen=H,listen_port=tunnel);node.update(server=H,server_port=tunnel,tag=mode)
@@ -101,6 +117,9 @@ def run(exe,mode,skip_udp=False):
             node['tls'].update(server_name='localhost',certificate_path='ca.pem')
             if mode=='cdn-auto':node['transport']['cdn_protocol']='auto'
         elif idx==0:
+            if mode=='sb-vision':
+                srv['transport']['vision_inner_tls']=node['transport']['vision_inner_tls']=True
+                srv['users'][0]['flow']=node['flow']='xtls-rprx-vision'
             result=sp.check_output([exe,'generate','reality-keypair'],text=True)
             kp=dict(x.split(': ',1) for x in result.strip().splitlines())
             srv['tls']['server_name']=node['tls']['server_name']='localhost'
@@ -110,6 +129,8 @@ def run(exe,mode,skip_udp=False):
             srv['users'][0]['password']=node['password']=secrets.token_hex(16)
             node['tls'].update(server_name='localhost',certificate_path='ca.pem')
             srv['tls'].update(certificate_path='leaf.pem',key_path='leaf.key')
+            if mode=='hy2-gecko':
+                srv['obfs']=node['obfs']=dict(type='gecko',password=secrets.token_hex(16))
             if mode=='tuic-native':node['udp_over_stream']=False
         server['inbounds']=[srv];client.pop('dns')
         if mode.endswith('-dual'):
@@ -124,7 +145,9 @@ def run(exe,mode,skip_udp=False):
         client['experimental']['clash_api'].update(external_controller=f'{H}:{ctl}',secret=token)
         import shutil
         shutil.copytree(ROOT/'yacd','yacd',dirs_exist_ok=True)
-        a=start(st,exe,server,'server.json');b=start(st,exe,client,'client.json')
+        from unittest.mock import patch
+        with patch.dict(os.environ,{'SB_TEST_TRACE':'1'} if mode=='sb-vision' else {}):
+            a=start(st,exe,server,'server.json');b=start(st,exe,client,'client.json')
         for _ in range(150):
             if a.poll()!=None or b.poll()!=None:raise RuntimeError('startup failed')
             try:
@@ -140,6 +163,30 @@ def run(exe,mode,skip_udp=False):
                 data=os.urandom(192*1024)
                 s.sendall(data);assert read_exact(s,len(data))==data
         transfer()
+        if mode=='sb-vision':
+            import hashlib
+            # This is an independent, verified TLS 1.3 connection INSIDE the
+            # tunnel. Require the sender on BOTH ends to report a transition.
+            secure=serve(st,SecureEcho)
+            ctx=ssl.create_default_context(cafile='ca.pem')
+            ctx.minimum_version=ctx.maximum_version=ssl.TLSVersion.TLSv1_3
+            with proxy(local) as s:
+                request(s,1,secure)
+                with ctx.wrap_socket(s,server_hostname='localhost') as inner:
+                    assert inner.version()=='TLSv1.3'
+                    for size in [1,17,2047,32768]+[65536]*88:
+                        data=os.urandom(size)
+                        inner.sendall(data)
+                        assert read_exact(inner,size)==data
+            for log in ('server.json.log','client.json.log'):
+                assert b'SB-XHTTP Vision DIRECT over h2' in pathlib.Path(log).read_bytes(),log
+            with proxy(local) as s:
+                request(s,1,serve(st,EndEcho))
+                data=os.urandom(2_200_000)
+                s.sendall(data)
+                s.shutdown(socket.SHUT_WR)
+                assert read_exact(s,32)==hashlib.sha256(data).digest()
+            print('PASS Vision inner TLS, bidirectional DIRECT and half-close', flush=True)
         if mode=='cdn':
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=3) as pool:
@@ -151,6 +198,33 @@ def run(exe,mode,skip_udp=False):
                     payload=os.urandom(n)
                     packet=b'\0\0\0\1'+socket.inet_aton(H)+struct.pack('!H',udp)+payload
                     sock.sendto(packet,(H,bound));assert sock.recvfrom(65536)[0][10:]==payload
+        if mode=='sb-vision':
+            import copy
+            wrong=copy.deepcopy(client)
+            wrong['outbounds'][0].pop('flow')
+            wrong['outbounds'][0]['transport'].pop('vision_inner_tls')
+            alternate=port()
+            wrong['inbounds'][0]['listen_port']=alternate
+            # Avoid sharing the active process's writable cache or dashboard.
+            wrong.pop('experimental',None)
+            wrong['outbounds']=[wrong['outbounds'][0],dict(type='direct',tag='local')]
+            wrong['route']={'final':'sb-vision'}
+            with ExitStack() as wrong_stack:
+                alt=start(wrong_stack,exe,wrong,'wrong-profile.json')
+                for _ in range(120):
+                    if alt.poll() is not None:raise RuntimeError('plain peer failed to start')
+                    try:
+                        with socket.create_connection((H,alternate),.2):pass
+                        break
+                    except OSError:time.sleep(.05)
+                else:raise RuntimeError('plain peer not listening')
+                with proxy(alternate) as s:
+                    try:
+                        request(s,1,echo)
+                        s.sendall(b'wrong')
+                        data=read_exact(s,5)
+                    except (OSError,RuntimeError,AssertionError):pass
+                    else:raise AssertionError('mismatched Vision peer was accepted')
         # Negative control: a misrouted DIRECT would still succeed here.
         a.kill();a.wait()
         try:transfer()
@@ -158,11 +232,11 @@ def run(exe,mode,skip_udp=False):
         else:raise AssertionError('traffic survived removal of the selected relay')
         print('PASS',mode,flush=True)
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','tuic','sb','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','hy2-gecko','tuic','sb','sb-vision','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
     exe=str(pathlib.Path(a.exe).resolve())
     with tempfile.TemporaryDirectory() as tmp,contextlib.chdir(tmp):
         certs()
-        for mode in ([a.mode] if a.mode else ['sb','hy2','tuic','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']):
+        for mode in ([a.mode] if a.mode else ['sb','sb-vision','hy2','hy2-gecko','tuic','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']):
             try:run(exe,mode,a.skip_udp)
             except Exception:
                 for f in pathlib.Path('.').glob('*.log'):

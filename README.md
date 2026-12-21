@@ -1,16 +1,21 @@
-# sb-rust R2.3 · 单流直连与 ENC CDN 备用线路
+# sb-rust R2.4 · SB-XHTTP Vision、HY2 端口跳跃与 Gecko
 
-版本号为 `5.2.0-preview.2.3`。本版以修正 Yacd 刷新的 R2.2 完整源码为基线，保留 SB-XHTTP direct、HY2 Brutal、TUIC v5 BBRv3、DNS、TUN、分流和面板。默认配置不启用 CDN。
+内部版本为 5.2.0-preview.2.4。基于 R2.3，原配置保持原模式。两端开启新功能前先读 [R2.4 配置与验收](docs/R2.4.md)。本包为待远程构建的源码。
 
-## 从 R2.2 升级
+- SB-XHTTP 单流直连可启用配套的 flow 和 vision_inner_tls。支持双向 Vision 帧与符合条件时的内层切换。外层始终保留 REALITY 和 HTTP/2。需要本版两端，ENC CDN 继续独立使用。
+- HY2 支持固定端口、端口跳跃、双端 Gecko 和无混淆模式。Linux 可选 listen_ports。已有外部映射时不要同时启用它。
+- 保留 HY2 Brutal、TUIC v5 BBRv3、TUN、DNS、分流、Yacd 和 Android 应用选择。未修改系统启动脚本或服务。
+- 此包不带任何用户配置。请只推送源码，将私有配置保留在仓库外。
+
+## 从 R2.3 升级
 
 保留上版程序、APK 和私有 JSON。通过下文 PowerShell 命令推送，等待 GitHub Actions 的构建与测试结果。Windows、ImmortalWrt、Android、KR 各自保留原有配置。手机先断开 VPN，用相同签名的新版覆盖安装。若一直使用外部旧 Yacd，请把本版的 `yacd` 目录内容同步到配置指向的专用目录。无需清空其他配置或缓存。
 
 1. 先用原域名节点复测。在 IPv4 单栈 Wi-Fi 上确认手机显示的底层网络，分别实测 HY2 和 TUIC，再切换到双栈 Wi-Fi 或移动数据重复验证。数字 IPv4 诊断节点只用作对照。
-2. 如需备用线路，客户端与 Linux 服务端均使用 R2.3，按 [ENC CDN 配置与验收](docs/CDN.md) 添加独立入口和节点。两端原有直连参数不动。
+2. 如需备用线路，客户端与 Linux 服务端均使用 R2.4，按 [ENC CDN 配置与验收](docs/CDN.md) 添加独立入口和节点。两端原有直连参数不动。
 3. 仍使用原 APK 应用 ID、图标、签名变量、应用分流和退出操作。见 [手机说明](docs/ANDROID.md)。Yacd 保留服务工作线程的单次注册策略。见 [面板与访问控制](docs/POLICY.md#yacd)。
 
-## 本次改动
+## 沿用的 R2.3 功能
 
 - Android 以底层网络的地址和默认路由共同判断可用地址族，单独显示识别结果。识别信息不足时保留尝试其他地址族的能力。
 - 使用 R2 DNS 的 HY2、TUIC 和 CDN H3 对节点域名独立解析 A 与 AAAA。在首选尝试等待 250 毫秒后允许另一族参与建连，先失败时直接开始另一次尝试。字面 IP 和显式单族策略不做双族竞争。网络事件使旧 QUIC 缓存失效，新建连接不再复用旧网络的缓存。
@@ -19,7 +24,7 @@
 
 ## Linux 旁路由
 
-启用方式见 [LAN DNS](docs/LAN_DNS.md)。未启用 auto_redirect 时不运行 nft。启用后可用 lan_dns_redirect 指定接口、私网地址和来源网段。此功能只处理送往本机 LAN IPv4 的 DNS 查询，保留普通网站连接原有的 TUN 路由。
+启用方式见 [LAN DNS](docs/LAN_DNS.md)。旁路由未启用 auto_redirect 时不为 LAN DNS 运行 nft。启用后可用 lan_dns_redirect 指定接口、私网地址和来源网段。此功能只处理送往本机 LAN IPv4 的 DNS 查询，保留普通网站连接原有的 TUN 路由。
 
 ## 先选配置
 
@@ -41,7 +46,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R23-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R24-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
@@ -65,11 +70,11 @@ APK 复用已有的 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROI
 ## 支持范围
 
 - 主通道为 VLESS 加 REALITY 的 SB-XHTTP direct。每次独立连接只用一个 HTTP/2 POST，不拼尾斜杠，无 XMUX、连接池轮换、多 IP 聚合或重放。校验 h2 协商和二进制响应。请求建连预算 15 秒，最大帧 64 KiB，报头 32 KiB，上传半关闭后可读响应。默认窗口 4 MiB，快速读满后新连接可升至 8 或 16 MiB，额外额度每出站 24 MiB，提示两分钟过期。可用 direct_receive_window 明确指定 1 至 16 MiB 的字节数。流控停滞检测只在等待发送额度时执行，默认 75 秒，fast 为 60 秒。心跳与超时并未完全复制 Go 的底层 socket 行为。
-- HY2 通过认证协商带宽，保留客户端上传和服务端下载的 Brutal。此预览版客户端 up_mbps 与 down_mbps 为 1 到 1000 的整数，分别独立启用。服务端采用认证客户端声明的下载速率，上限每连接 1000 Mbps，不使用时回退 BBR。服务端固定端口、密码用户，暂不接受混淆、跳端口或旧版服务端限速项。没有实现完整的 Go HY2 扩展。
+- HY2 通过认证协商带宽，保留客户端上传和服务端下载的 Brutal。此预览版客户端 up_mbps 与 down_mbps 为 1 到 1000 的整数，分别独立启用。服务端采用认证客户端声明的下载速率，上限每连接 1000 Mbps，不使用时回退 BBR。服务端集中监听一个 UDP 端口，跳跃需配映射，可选 Gecko，保留密码认证。没有实现完整的 Go HY2 扩展。
 - TUIC v5 使用 Wind Quinn，可以选 bbr3、bbr、cubic、new_reno。bbr3 的实现与 R5.2 的 Go 移植不同。udp_over_stream 对应 UoT v2 单目标连接，不能同时指定 udp_relay_mode。常规 TUIC 还可选 native 或 quic。示例关闭 0-RTT。
 - 前端只暴露上述三个节点协议，以及 direct、block、selector、urltest。Linux 的 SB-XHTTP、TUIC 入站只走系统解析与直接出口，不接入客户端分流和流量统计。HY2 入站使用共用网络库。桌面 SOCKS、HTTP 与 mixed 入口限制在回环地址。安卓通过应用 UID 排除自己的出口，避免套回 VPN。进程匹配需要平台提供相应元数据。
 - DNS、TUN、SRS、条件路由和 Yacd 保留在客户端。详见 [策略说明](docs/POLICY.md)。
 
 ## 兼容范围
 
-ENC 仅在独立的 SB-XHTTP CDN 模式中开放。直连继续使用 REALITY 和 VLESS。未提供内层 Vision、Go 配置的全部字段和跨版本互通保证。未在本次准备中执行本地编译、真机测量或公网 CDN 验证。程序代码来源和构建依赖见 [第三方说明](THIRD_PARTY.md) 和 [WutherCore 对照](docs/WutherCore.md)。
+ENC 仅在独立的 SB-XHTTP CDN 模式中开放。直连继续使用 REALITY 和 VLESS。本版提供私有 Vision 双端模式，未覆盖 Go 配置的全部字段，也未保证跨版本互通。未在本次准备中执行本地编译、真机测量或公网 CDN 验证。程序代码来源和构建依赖见 [第三方说明](THIRD_PARTY.md) 和 [WutherCore 对照](docs/WutherCore.md)。

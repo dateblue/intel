@@ -28,3 +28,7 @@ The external directory contains build sources for the original Git patches in cl
 - [bluecatengineering/dhcproto](https://github.com/bluecatengineering/dhcproto/tree/eece41c9a13b0e4912fb9a8f08401ab01b4123d4)
 
 The Rust service uses native crypto and compression dependencies including AWS-LC and zstd. The Android host uses Java for Android APIs. This is not a claim that all transitive dependencies are implemented entirely in Rust.
+
+## R2.4 transport references
+
+The port range, hop timing and Gecko packet layout follow the supplied R5.2 sing-quic reference in third_party/sing-quic/hysteria2 and the published Hysteria 2 protocol. The Rust code uses the existing clash-lib packet socket, Salamander, Quinn and BLAKE2 dependencies. The Vision profile follows the supplied R5.2 transport/sbxhttp and VLESS framing conventions, with an explicit certificate-bound response. It uses clash-lib record readers, rcgen, rustls and tokio-rustls. There is no Go runtime and no added third-party binary. WutherCore was reviewed for scope, see docs/WutherCore.md.

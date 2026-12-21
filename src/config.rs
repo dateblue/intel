@@ -8,6 +8,8 @@ use std::{
 use uuid::Uuid;
 #[path = "controller.rs"]
 mod controller;
+#[path = "hy2_config.rs"]
+pub(crate) mod hy2_config;
 #[path = "dns.rs"]
 mod dns;
 #[path = "rules.rs"]
@@ -17,6 +19,8 @@ pub struct Plan {
     pub tun_dns: Vec<IpAddr>,
     #[cfg(target_os = "linux")]
     pub lan_dns: Option<crate::lan_dns::Policy>,
+    #[cfg(target_os = "linux")]
+    pub(crate) hy2_redirects: Vec<crate::hy2_redirect::Redirect>,
     pub runtime: J,
     pub servers: Vec<J>,
     pub tun: bool,
@@ -92,9 +96,30 @@ pub fn cc(v: &J) -> Result<&'static str> {
         _ => bail!("bad TUIC congestion_control"),
     })
 }
+pub(crate) fn vision_enabled(v: &J) -> Result<bool> {
+    let enabled = flag(&v["transport"], "vision_inner_tls", false)?;
+    let check = |node: &J| -> Result<()> {
+        let flow = &node["flow"];
+        ensure!(if enabled {
+            flow.as_str() == Some(clash_lib::sb_vision::FLOW)
+        } else {
+            flow.is_null() || flow.as_str() == Some("")
+        }, "direct Vision requires flow xtls-rprx-vision and transport.vision_inner_tls together for every user");
+        Ok(())
+    };
+    if v["users"].is_null() {
+        check(v)?;
+    } else {
+        for user in items(&v["users"])? { check(user)?; }
+    }
+    Ok(enabled)
+}
+
 pub fn direct(v: &J) -> Result<(&str, usize, bool)> {
     let t = &v["transport"];
-    only(t, "type mode path recovery_profile direct_receive_window")?;
+    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable")?;
+    ensure!(!flag(t, "reliable", false)?, "SB-XHTTP replay is not available");
+    vision_enabled(v)?;
     ensure!(
         t["type"] == "sbxhttp" && (t["mode"].is_null() || t["mode"] == "direct"),
         "invalid SB-XHTTP transport; choose direct or configure a separate ENC CDN node"
@@ -123,7 +148,6 @@ fn proxy(v: &J) -> Result<J> {
     let kind = string(v, "type")?;
     let tag = string(v, "tag")?;
     let server = string(v, "server")?;
-    let p = port(v, "server_port")?;
     let t = &v["tls"];
     ensure!(t["enabled"] == true, "TLS required");
     let sni = t["server_name"].as_str().unwrap_or(server);
@@ -131,7 +155,12 @@ fn proxy(v: &J) -> Result<J> {
         !flag(t, "insecure", false)?,
         "insecure TLS is disabled in R2. Use a trusted certificate or certificate_path"
     );
-    let mut out = json!({"type":kind,"name":tag,"server":server,"port":p});
+    let mut out = json!({"type":kind,"name":tag,"server":server});
+    if kind == "hysteria2" {
+        hy2_config::set_peer(v, &mut out)?;
+    } else {
+        out["port"] = json!(port(v, "server_port")?);
+    }
     let allowed = "type tag server server_port tls domain_resolver ";
     match kind {
         "vless" if v["transport"]["mode"]=="cdn" => {
@@ -162,7 +191,8 @@ fn proxy(v: &J) -> Result<J> {
             out["sb-cdn"]=json!({"path":path,"protocol":protocol,"encryption":enc,"ca":ca});
         }
         "vless" => {
-            only(v, &(allowed.to_owned() + "uuid transport"))?;
+            only(v, &(allowed.to_owned() + "uuid transport flow"))?;
+            if vision_enabled(v)? { out["flow"] = json!(clash_lib::sb_vision::FLOW); }
             only(t, "enabled server_name reality utls alpn insecure")?;
             let (path, w, fast) = direct(v)?;
             let r = &t["reality"];
@@ -234,7 +264,7 @@ fn proxy(v: &J) -> Result<J> {
                     json!(1000 * seconds(v["heartbeat"].as_str().unwrap_or("10s"))?);
                 out["request-timeout"] = json!(15000);
             } else {
-                only(v, &(allowed.to_owned() + "password up_mbps down_mbps obfs"))?;
+                only(v, &(allowed.to_owned() + "password up_mbps down_mbps obfs server_ports hop_interval hop_interval_max"))?;
                 if !t["certificate_path"].is_null() {
                     out["ca"] = json!(string(t, "certificate_path")?)
                 }
@@ -245,7 +275,9 @@ fn proxy(v: &J) -> Result<J> {
                         out[to] = json!(n);
                     }
                 }
-                if !v["obfs"].is_null() {
+                if v["obfs"]["type"] == "gecko" {
+                    out["gecko"] = hy2_config::gecko(&v["obfs"])?;
+                } else if !v["obfs"].is_null() {
                     only(&v["obfs"], "type password")?;
                     ensure!(v["obfs"]["type"] == "salamander", "unsupported HY2 obfs");
                     out["obfs"] = json!("salamander");
@@ -642,6 +674,8 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
     let mut tun_dns = vec![];
     #[cfg(target_os = "linux")]
     let mut lan_dns = None;
+    #[cfg(target_os = "linux")]
+    let mut hy2_redirects = Vec::new();
     for (i, v) in items(&root["inbounds"])?.iter().enumerate() {
         let kind = string(v, "type")?;
         let name = v["tag"]
@@ -701,7 +735,21 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
                 let addr = bind(v)?;
                 let mut l = json!({"type":kind,"name":name,"port":addr.port(),"listen":addr.ip().to_string()});
                 if kind == "hysteria2" {
-                    only(v, "type tag listen listen_port tls users")?;
+                    only(v, "type tag listen listen_port listen_ports tls users obfs")?;
+                    if !v["obfs"].is_null() {
+                        l["gecko"] = hy2_config::gecko(&v["obfs"])?;
+                    }
+                    if !v["listen_ports"].is_null() {
+                        ensure!(cfg!(target_os = "linux") && fd.is_none(),
+                                "HY2 listen_ports is available only on Linux servers");
+                        #[cfg(target_os = "linux")]
+                        {
+                            let redirect = crate::hy2_redirect::Redirect::parse(
+                                v, items(&root["inbounds"])?, &hy2_redirects,
+                            )?;
+                            hy2_redirects.push(redirect);
+                        }
+                    }
                     let tls = &v["tls"];
                     only(tls, "enabled certificate_path key_path alpn")?;
                     ensure!(
@@ -751,6 +799,8 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
     if fd.is_some() {
         ensure!(has_tun, "Android requires TUN")
     }
+    #[cfg(target_os = "linux")]
+    ensure!(hy2_redirects.is_empty() || !has_tun, "HY2 listen_ports cannot be used with TUN");
     if !servers.is_empty() {
         ensure!(
             root["route"].is_null()
@@ -826,6 +876,8 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
         tun_dns,
         #[cfg(target_os = "linux")]
         lan_dns,
+        #[cfg(target_os = "linux")]
+        hy2_redirects,
         servers,
         tun: has_tun,
     })
