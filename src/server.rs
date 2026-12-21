@@ -27,6 +27,7 @@ use wind_tuic::quinn::{
 };
 
 pub enum Server {
+    Cdn(SocketAddr,Arc<sb_cdn::origin::Origin>,Arc<HashSet<Uuid>>),
     Direct(SocketAddr, Arc<Direct>),
     Tuic(SocketAddr, TlsProvider, HashMap<Uuid, String>, CC, bool),
 }
@@ -93,6 +94,24 @@ impl Server {
                 v["zero_rtt_handshake"] == true,
             ));
         }
+        if v["transport"]["mode"]=="cdn" {
+            only(v,"type tag listen listen_port users tls transport decryption")?;
+            only(t,"enabled alpn server_name min_version certificate_path key_path")?;
+            let tr=&v["transport"];
+            only(tr,"type mode path")?;
+            ensure!(tr["type"]=="sbxhttp" && (t["alpn"].is_null() || t["alpn"]==serde_json::json!(["h2"])),
+                "CDN origin requires HTTP/2");
+            ensure!(t["min_version"].is_null() || t["min_version"]=="1.2","unsupported TLS minimum");
+            let mut ids=HashSet::new();
+            for user in users {
+                only(user,"uuid name flow")?;
+                ensure!(user["flow"].is_null() || user["flow"]=="","CDN requires empty flow");
+                ensure!(ids.insert(uuid(user)?),"duplicate user");
+            }
+            let origin=sb_cdn::origin::Origin::new(string(t,"certificate_path")?,string(t,"key_path")?,
+                string(v,"decryption")?,string(tr,"path")?)?;
+            return Ok(Self::Cdn(addr,Arc::new(origin),Arc::new(ids)));
+        }
         only(v, "type tag listen listen_port users tls transport")?;
         only(t, "enabled server_name reality alpn")?;
         ensure!(
@@ -157,6 +176,22 @@ impl Server {
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         match self {
+            Self::Cdn(addr,origin,users) => origin.serve(addr,stop,move |mut stream| {
+                let users=users.clone();
+                async move {
+                    let (udp,host,port)=timeout(sb_h2::DIAL,header(&mut stream,&users)).await??;
+                    if udp {
+                        stream.write_all(&[0,0]).await?;
+                        udp_relay(stream,&host,port).await
+                    } else {
+                        let mut remote=timeout(sb_h2::DIAL,TcpStream::connect((host.as_str(),port))).await??;
+                        remote.set_nodelay(true)?;
+                        stream.write_all(&[0,0]).await?;
+                        tokio::io::copy_bidirectional(&mut stream,&mut remote).await?;
+                        Ok(())
+                    }
+                }
+            }).await,
             Self::Tuic(addr, tls, users, cc, zero_rtt) => {
                 let app = App::new()
                     .set_router(DirectRouter)

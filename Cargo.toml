@@ -1,14 +1,14 @@
 [package]
 name = "sb-rust"
-version = "5.2.0-preview.2.2"
+version = "5.2.0-preview.2.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 default-run = "sb-rust"
 
 [workspace]
 resolver = "3"
-exclude = ["external"]
-members = ["vendor/clash-lib", "vendor/clash-dns", "vendor/clash-netstack", "vendor/core-reality", "vendor/sb-srs","vendor/sb-h2"]
+exclude = ["external","target/r23-blake3"]
+members = ["vendor/sb-cdn","vendor/clash-lib", "vendor/clash-dns", "vendor/clash-netstack", "vendor/core-reality", "vendor/sb-srs","vendor/sb-h2"]
 default-members = ["."]
 
 [workspace.package]
@@ -26,6 +26,7 @@ name = "sb_rust"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+sb-cdn = {path="vendor/sb-cdn"}
 sb-h2 = {path="vendor/sb-h2"}
 clash-lib = { path="vendor/clash-lib", default-features=false, features=["tun","tuic"] }
 sb-srs = { path="vendor/sb-srs" }

@@ -1,4 +1,22 @@
-# sb-rust R2.2 验证记录
+# sb-rust R2.3 验证范围
+
+R2.3 以修复 Yacd 整页刷新的 R2.2 为底稿。本轮按远程编译方式准备源码。交付前检查源码范围、版本、模板、脚本、面板资源、工作流、Git 覆盖差异及压缩包清单。本轮未编译 Rust、Java 或 APK，未执行远程构建或实机测试。下列检查由推送后的 Actions 执行。
+
+| 任务 | 应核查的结果 |
+|---|---|
+| resolve | 解析新依赖，输出本次共用的 Cargo.lock。保留锁文件产物和提交号以便复现。 |
+| tests | 配置拒绝条件、地址族竞争、ENC 配对与错误密钥、记录校验、上传去重和乱序、下载保活和截断、原有 Rust 测试。 |
+| Linux amd64 | 双进程 SB-XHTTP 直连、HY2、TUIC、ENC CDN H2、H3 不可用时回退 H2，独立 TCP、UDP、并行连接和停止服务端后的反向检查。具备 TUN 与命名空间权限时运行 LAN DNS 测试。 |
+| Linux arm64 与 Windows | 构建、示例检查、面板和退出流程。 |
+| Android | 地址族判断与提示、应用选择、VPN 生命周期的 JVM 检查、JNI 导出、APK 打包和签名验签。 |
+
+双族回环场景下的系统可能只有 IPv4 出口，仍需合成的握手等待测试及实机切网共同核实。H3 成功连接、第三方 CDN 的回源行为、长连接、实际吞吐和与 Go 互通均需另行验证。客户端和 Linux 服务端的配置步骤见 [CDN 说明](CDN.md)。
+
+新依赖在 GitHub Actions 的 resolve 任务中统一生成锁。仓库随包锁文件是解析起点。其余任务下载同一锁文件并执行 `python scripts/prepare_r23.py --locked`，再用 Cargo 的 `--locked` 选项构建。准备脚本只适合一次性构建工作树，会在该工作树的目标目录建立 BLAKE3 副本，并为 Cargo.toml 临时添加路径覆盖。不能跳过准备步骤直接用旧锁构建 R2.3。若要用独立新副本在没有锁文件产物时复现，可先运行 `python3 scripts/prepare_r23.py`，之后执行 `cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust --lib --tests`。
+
+---
+
+## 以下是 R2.2 历史验证记录
 
 2026 年 12 月 21 日。以 R2.1 完整源码为基线。测试使用隔离的 Linux x86_64 GNU 环境、Rust 1.100.1 和锁定依赖的测试配置。没有连接生产节点，没有上传私有 JSON，也没有触发远程构建。
 
@@ -15,7 +33,7 @@
 | DNS | 测试 hosts、直连、FakeIP 双栈、IPv4 单栈、规则集拦截、evaluate、respond、反向映射、后台刷新和指定出口。16 个并发请求取得各自的响应 ID，同名 A 和 AAAA 各向本地上游发出一次查询。 |
 | 源码包 | 文件摘要、ZIP 内容、工作流 YAML、Bash 语法和源码范围已检查。使用 PowerShell 7 和临时 Git 仓库模拟在 R2.1 上覆盖、暂存、提交并推至本机临时仓库。额外的私有测试文件未进入提交。 |
 
-## 在隔离环境复现
+## R2.2 在隔离环境复现
 
 以下是开发者复查用命令。日常用户可直接推送分支使用 GitHub Actions。回环测试需要 Python 3.11 或以上和 OpenSSL。
 

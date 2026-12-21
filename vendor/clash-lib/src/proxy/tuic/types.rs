@@ -36,6 +36,19 @@ impl ServerAddr {
         self.sni.as_deref().unwrap_or(&self.domain)
     }
 
+    pub async fn same_family(&self, resolver:&ThreadSafeDNSResolver, peer:SocketAddr) -> Result<SocketAddr> {
+        if self.ip.is_some() || self.domain.trim_matches(&['[',']'][..]).parse::<IpAddr>().is_ok() {
+            return Ok(peer)
+        }
+        let node=proxy_server_resolver(resolver);
+        let ip=if peer.is_ipv4() {
+            node.resolve_v4(&self.domain,false).await?.map(IpAddr::V4)
+        } else {
+            node.resolve_v6(&self.domain,false).await?.map(IpAddr::V6)
+        }.ok_or_else(||anyhow!("TUIC peer family no longer available"))?;
+        Ok(SocketAddr::new(ip,self.port))
+    }
+
     pub async fn resolve(
         &self,
         resolver: &ThreadSafeDNSResolver,

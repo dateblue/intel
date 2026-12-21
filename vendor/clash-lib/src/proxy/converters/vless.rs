@@ -22,6 +22,21 @@ impl TryFrom<&OutboundVless> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundVless) -> Result<Self, Self::Error> {
+        if s.network.as_deref()==Some("sb-enc-cdn") || s.sb_cdn.is_some() {
+            let err=||crate::Error::InvalidConfig("invalid ENC CDN options".into());
+            let cfg=s.sb_cdn.as_ref().ok_or_else(err)?;
+            if s.network.as_deref()!=Some("sb-enc-cdn") || s.tls!=Some(true)
+                || s.skip_cert_verify==Some(true) || s.reality_opts.is_some() || s.flow.is_some()
+                || !matches!(cfg.protocol.as_str(),"h2"|"h3"|"auto") {return Err(err())}
+            let client=sb_cdn::Client::new(s.server_name.as_deref().ok_or_else(err)?,
+                &cfg.path,&cfg.encryption,cfg.ca.as_deref()).map_err(|_|err())?;
+            return Ok(Handler::new(HandlerOptions{
+                name:s.common_opts.name.clone(),
+                common_opts:HandlerCommonOptions{connector:s.common_opts.connect_via.clone()},
+                server:s.common_opts.server.clone(),port:s.common_opts.port,uuid:s.uuid.clone(),
+                udp:s.udp.unwrap_or(true),transport:None,tls:None,flow:None,
+            }).with_cdn(client,cfg.protocol.clone()))
+        }
         let skip_cert_verify = s.skip_cert_verify.unwrap_or_default();
         if skip_cert_verify {
             warn!(

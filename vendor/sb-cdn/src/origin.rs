@@ -1,0 +1,253 @@
+//! Linux origin. GET and POST can arrive over independent edge connections.
+use super::*;
+use anyhow::bail;
+use std::{collections::{BTreeMap,HashMap},fs::File,io::BufReader,
+    net::SocketAddr,sync::{Arc,Mutex,MutexGuard}};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt,DuplexStream,duplex},
+    net::{TcpListener,TcpStream},sync::{Notify,Semaphore},task::JoinSet,time::timeout};
+use tokio_util::sync::CancellationToken;
+use h2::{RecvStream,server::SendResponse};
+use http::{Request,Response};
+
+const SESSIONS:usize=128;
+const WINDOW:u64=32;
+const REQUEST:Duration=Duration::from_secs(20);
+const PULSE:Duration=Duration::from_secs(20);
+fn lock<T>(v:&Mutex<T>)->MutexGuard<'_,T>{v.lock().unwrap_or_else(|e|e.into_inner())}
+#[derive(Default)]
+struct Queue {
+    closed:bool,
+    next:u64,
+    pending:BTreeMap<u64,Bytes>,
+    memory:usize,
+}
+impl Queue {
+    fn push(&mut self,seq:u64,bytes:Bytes)->u16 {
+        if self.closed {return 409}
+        if bytes.is_empty() || bytes.len()>PACKET {return 413}
+        if seq<self.next {return 204}
+        if seq-self.next>=WINDOW {return 409}
+        if let Some(prev)=self.pending.get(&seq) {
+            return if *prev==bytes {204} else {400}
+        }
+        // Reserve one slot for the missing head even when the queue is full.
+        if seq!=self.next && self.memory+bytes.len()>8*PACKET {return 429}
+        self.memory+=bytes.len();
+        self.pending.insert(seq,bytes);
+        204
+    }
+    fn pop(&mut self)->Option<Bytes> {
+        let data=self.pending.remove(&self.next)?;
+        self.memory-=data.len();
+        self.next=self.next.checked_add(1)?;
+        Some(data)
+    }
+}
+struct Session {
+    queue:Mutex<Queue>,
+    wake:Notify,
+    readers:Semaphore,
+}
+impl Session {
+    async fn assemble(&self,mut wire:tokio::io::WriteHalf<DuplexStream>)->Result<()>{
+        loop {
+            let next={lock(&self.queue).pop()};
+            match next {
+                Some(bytes)=>timeout(STALL,wire.write_all(&bytes)).await??,
+                None=>self.wake.notified().await,
+            }
+        }
+    }
+}
+type Table=Mutex<HashMap<String,Arc<Session>>>;
+struct Registration<'a> { id:String, table:&'a Table, session:Arc<Session> }
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        lock(&self.session.queue).closed=true;
+        lock(self.table).remove(&self.id);
+    }
+}
+pub struct Origin {
+    tls:tokio_rustls::TlsAcceptor,
+    key:ServerKey,
+    base:String,
+    table:Table,
+    readers:Semaphore,
+    streams:Semaphore,
+}
+fn headers(code:u16)->http::response::Builder {
+    Response::builder().status(code).header("cache-control","no-store, no-transform")
+        .header("x-content-type-options","nosniff")
+}
+fn answer(mut response:SendResponse<Bytes>,code:u16)->Result<()>{
+    let mut reply=headers(code);
+    if code==204 {reply=reply.header(HEADER,VERSION)}
+    response.send_response(reply.body(())?,true)?;
+    Ok(())
+}
+fn valid_id(id:&str)->bool{
+    id.len()==32 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+async fn body(mut stream:RecvStream)->Result<Bytes>{
+    let mut out=bytes::BytesMut::new();
+    while let Some(chunk)=stream.data().await {
+        let chunk=chunk?;
+        ensure!(chunk.len()+out.len()<=PACKET,"oversized POST");
+        out.extend_from_slice(&chunk);
+        stream.flow_control().release_capacity(chunk.len())?;
+    }
+    ensure!(!out.is_empty(),"empty POST");
+    Ok(out.freeze())
+}
+
+impl Origin {
+    pub fn new(cert:&str,key:&str,spec:&str,path:&str)->Result<Self>{
+        ensure!(valid_path(path),"invalid CDN path");
+        let certs=rustls_pemfile::certs(&mut BufReader::new(File::open(cert)?)).collect::<std::io::Result<Vec<_>>>()?;
+        let sk=rustls_pemfile::private_key(&mut BufReader::new(File::open(key)?))?.context("missing TLS key")?;
+        let mut config=rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(certs,sk)?;
+        config.alpn_protocols=vec![b"h2".to_vec()];
+        Ok(Self{tls:tokio_rustls::TlsAcceptor::from(Arc::new(config)),key:ServerKey::parse(spec)?,
+            base:format!("{path}/"),table:Mutex::default(),readers:Semaphore::new(96),streams:Semaphore::new(512)})
+    }
+    pub async fn serve<F,Fut>(self:Arc<Self>,addr:SocketAddr,stop:CancellationToken,relay:F)->Result<()>
+    where F: Fn(DuplexStream)->Fut+Send+Sync+Clone+'static, Fut:Future<Output=Result<()>>+Send+'static {
+        let listener=TcpListener::bind(addr).await?;
+        let slots=Arc::new(Semaphore::new(256));
+        let mut workers=JoinSet::new();
+        loop{
+            tokio::select!{
+                _=stop.cancelled()=>return Ok(()),
+                Some(_)=workers.join_next()=>{},
+                next=listener.accept()=>{
+                    let (s,_)=next?;
+                    let Ok(permit)=slots.clone().try_acquire_owned() else {continue};
+                    let origin=self.clone();
+                    let relay=relay.clone();
+                    workers.spawn(async move{
+                        let _permit=permit;
+                        let _=origin.accept(s,relay).await;
+                    });
+                }
+            }
+        }
+    }
+    async fn accept<F,Fut>(self:Arc<Self>,tcp:TcpStream,relay:F)->Result<()>
+    where F:Fn(DuplexStream)->Fut+Clone+Send+Sync+'static,Fut:Future<Output=Result<()>>+Send+'static {
+        tcp.set_nodelay(true)?;
+        let tls=timeout(REQUEST,self.tls.accept(tcp)).await??;
+        ensure!(tls.get_ref().1.alpn_protocol()==Some(&b"h2"[..]),"h2 required");
+        let mut conn=timeout(REQUEST,h2::server::Builder::new().max_concurrent_streams(64)
+            .initial_window_size(512*1024).initial_connection_window_size(4*1024*1024)
+            .max_header_list_size(HEADERS).handshake(tls)).await??;
+        let mut workers=JoinSet::new();
+        loop {
+            tokio::select!{
+                Some(_)=workers.join_next()=>{},
+                _=tokio::time::sleep(STALL), if workers.is_empty()=>return Ok(()),
+                req=conn.accept()=>{
+                    let Some(pair)=req else{return Ok(())};
+                    let (req,res)=pair?;
+                    if workers.len()>=64 {answer(res,429)?;continue}
+                    let origin=self.clone();
+                    let relay=relay.clone();
+                    workers.spawn(async move{
+                        let Ok(_permit)=origin.streams.try_acquire() else{return answer(res,429)};
+                        origin.request(req,res,relay).await
+                    });
+                }
+            }
+        }
+    }
+    async fn request<F,Fut>(&self,req:Request<RecvStream>,mut res:SendResponse<Bytes>,relay:F)->Result<()>
+    where F:Fn(DuplexStream)->Fut+Send+Sync,Fut:Future<Output=Result<()>>+Send {
+        if !field(req.headers(),HEADER,VERSION) || req.uri().query().is_some() ||
+            req.headers().contains_key("content-encoding") {return answer(res,404)}
+        let Some(route)=req.uri().path().strip_prefix(&self.base) else{return answer(res,404)};
+        let mut parts=route.split('/');
+        let (Some(action),Some(id))=(parts.next(),parts.next()) else{return answer(res,404)};
+        if !valid_id(id) {return answer(res,404)}
+        if req.method()==http::Method::POST && action=="up" && binary(req.headers()) {
+            let Some(num)=parts.next() else{return answer(res,404)};
+            let Ok(seq)=num.parse::<u64>() else{return answer(res,400)};
+            if num!=seq.to_string() || seq==u64::MAX || parts.next().is_some(){return answer(res,400)}
+            let session={lock(&self.table).get(id).cloned()};
+            let Some(session)=session else{return answer(res,409)};
+            let Ok(_slot)=self.readers.try_acquire() else{return answer(res,429)};
+            let Ok(_one)=session.readers.try_acquire() else{return answer(res,429)};
+            let data=match timeout(REQUEST,body(req.into_body())).await{
+                Ok(Ok(buf))=>buf,Ok(Err(_))=>return answer(res,400),Err(_)=>return answer(res,503),
+            };
+            let status=lock(&session.queue).push(seq,data);
+            if status==204 {session.wake.notify_one()}
+            return answer(res,status);
+        }
+        if req.method()!=http::Method::GET || action!="down" || parts.next().is_some() {
+            return answer(res,404);
+        }
+        let registration={
+            let mut sessions=lock(&self.table);
+            if sessions.contains_key(id){return answer(res,409)}
+            if sessions.len()>=SESSIONS{return answer(res,429)}
+            let session=Arc::new(Session{queue:Mutex::default(),wake:Notify::new(),readers:Semaphore::new(16)});
+            sessions.insert(id.to_string(),session.clone());
+            Registration{id:id.to_string(),table:&self.table,session}
+        };
+        let reply=headers(200).header("content-type",BINARY).header(HEADER,VERSION).body(())?;
+        let mut tx=res.send_response(reply,false)?;
+        timeout(REQUEST,send(&mut tx,Bytes::from_static(PREAMBLE),false)).await??;
+        let (mut wire,other)=duplex(BUFFER);
+        let (mut down,up)=tokio::io::split(other);
+        let dispatch=async {
+            let keys=timeout(Duration::from_secs(30),self.key.handshake(&mut wire)).await??;
+            let (plain,inner)=duplex(BUFFER);
+            tokio::try_join!(keys.pump(wire,inner),relay(plain))?;
+            Ok::<_,anyhow::Error>(())
+        };
+        let response=async {
+            let mut buf=vec![0;FRAME+4];
+            loop{
+                let n=tokio::select!{
+                    reset=poll_fn(|cx|tx.poll_reset(cx))=>bail!("downstream reset: {:?}",reset),
+                    r=down.read(&mut buf[4..])=>{
+                        let n=r?;
+                        if n==0 {tx.send_data(Bytes::new(),true)?; break}
+                        n
+                    },
+                    _=tokio::time::sleep(PULSE)=>0,
+                };
+                buf[..4].copy_from_slice(&(n as u32).to_be_bytes());
+                timeout(STALL,send(&mut tx,Bytes::copy_from_slice(&buf[..4+n]),false)).await??;
+            }
+            Ok::<_,anyhow::Error>(())
+        };
+        tokio::select!{
+            r=dispatch=>r,
+            r=registration.session.assemble(up)=>r,
+            r=response=>r,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn out_of_order_and_ack_loss(){
+        let mut q=Queue::default();
+        let a=Bytes::from_static(b"A");
+        let b=Bytes::from_static(b"B");
+        assert_eq!(q.push(1,b.clone()),204);
+        assert_eq!(q.push(1,b.clone()),204);
+        assert_eq!(q.push(1,a.clone()),400);
+        assert_eq!(q.push(32,a.clone()),409);
+        assert_eq!(q.push(0,a.clone()),204);
+        assert_eq!(q.pop().unwrap(),a);
+        assert_eq!(q.push(0,a),204);
+        assert_eq!(q.pop().unwrap(),b);
+        assert!(q.pop().is_none());
+        q.closed=true;
+        assert_eq!(q.push(1,b),409);
+    }
+}

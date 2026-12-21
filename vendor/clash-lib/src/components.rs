@@ -355,6 +355,7 @@ pub(crate) async fn create_components(
                 };
                 let mask = *signal.borrow_and_update();
                 resolver.update_link(mask);
+                crate::proxy::utils::quic_dial::link_changed();
                 resolver.clear_cache().await;
                 resolver.reset_connections().await;
             }

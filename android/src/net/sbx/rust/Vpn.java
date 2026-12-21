@@ -84,6 +84,11 @@ public final class Vpn extends VpnService {
     private static native int runCore(int fd,byte[] config,byte[] cwd,boolean v6);
     private static native void stopCore();
     private static native void networkChanged(int mask);
+    static volatile int uplink;
+    private static void publishLink(int mask) {
+        networkChanged(mask);
+        uplink=mask;
+    }
     private volatile long owned;
     private volatile boolean done;
     private final Handler main=new Handler(android.os.Looper.getMainLooper());
@@ -96,25 +101,31 @@ public final class Vpn extends VpnService {
             if(r.getDestination().getAddress() instanceof Inet6Address)mask|=2;
             else mask|=1;
         }
-        return mask;
+        int sources=0;
+        for(LinkAddress a:links.getLinkAddresses())
+            sources |= LinkFamily.source(a.getAddress(), a.getFlags());
+        return LinkFamily.mask(mask,sources);
     }
     // The app UID is outside this VPN, so its default network is the uplink.
     private final ConnectivityManager.NetworkCallback upstream=new ConnectivityManager.NetworkCallback(){
         private Network selected;
         private String signature="";
         @Override public void onAvailable(Network n){
-            if(!closing()){selected=n;signature="";networkChanged(0);}
+            if(!closing()){
+                if(selected!=null && !n.equals(selected)) publishLink(0);
+                selected=n;signature="";
+            }
         }
         @Override public void onLinkPropertiesChanged(Network n,LinkProperties lp){
             if(closing()||!n.equals(selected))return;
-            String key=lp.getInterfaceName()+"/"+lp.getLinkAddresses()+"/"+families(lp);
+            String key=n+"/"+lp.getInterfaceName()+"/"+lp.getLinkAddresses()+"/"+lp.getRoutes()+"/"+families(lp);
             if(!key.equals(signature)){
                 signature=key;
-                networkChanged(families(lp));
+                publishLink(families(lp));
             }
         }
         @Override public void onLost(Network n){
-            if(!closing()&&n.equals(selected)){selected=null;networkChanged(0);}
+            if(!closing()&&n.equals(selected)){selected=null;publishLink(0);}
         }
     };
     private static JSONArray list(JSONObject t,String field)throws JSONException{
@@ -188,7 +199,7 @@ public final class Vpn extends VpnService {
         if(owned!=id || sessions.id()!=id)return;
         main.removeCallbacks(awaitReady);
         error=sessions.stopping()?"":failure;
-        done=true;connectedSince=0;activeController=null;applied="";
+        done=true;connectedSince=0;activeController=null;applied="";uplink=0;
         stopForeground(STOP_FOREGROUND_REMOVE);
         owned=0;
         sessions.finish(id);
@@ -219,7 +230,7 @@ public final class Vpn extends VpnService {
             activeController=controller(root);
             if(closing())return;
             Network n=cm.getActiveNetwork();
-            networkChanged(n==null?0:families(cm.getLinkProperties(n)));
+            publishLink(n==null?0:families(cm.getLinkProperties(n)));
             cm.registerDefaultNetworkCallback(upstream);
             watching=true;
             boolean v6=!"ipv4_only".equals(root.getJSONObject("dns").optString("strategy"));

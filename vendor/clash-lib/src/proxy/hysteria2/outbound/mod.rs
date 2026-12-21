@@ -5,7 +5,7 @@ use super::{
     datagram::UdpSession,
 };
 use crate::{
-    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+    app::dns::ThreadSafeDNSResolver,
     common::{
         io::{Guarded, join_prefixed},
         tls::{DefaultTlsVerifier, build_tls_client_config},
@@ -192,20 +192,19 @@ impl Handler {
             "hysteria2 new_authed_connection_inner: starting connection to {:?}",
             self.opts.addr
         );
-        // Everytime we enstablish a new session, we should lookup the server
-        // address. maybe it changed since it use ddns
-        let server_socket_addr = match self.opts.addr.clone() {
-            SocksAddr::Ip(ip) => ip,
+        match self.opts.addr.clone() {
+            SocksAddr::Ip(ip) => self.connect_peer(sess,ip).await,
             SocksAddr::Domain(d, port) => {
-                // Not enhanced: the server must never resolve to a fake IP.
-                let ip = proxy_server_resolver(&resolver)
-                    .resolve(d.as_str(), false)
-                    .await?
-                    .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
-                SocketAddr::new(ip, port)
+                crate::proxy::utils::quic_dial::dial(&resolver, &d, port, |addr| {
+                    self.connect_peer(sess,addr)
+                }).await
             }
-        };
+        }
+    }
 
+    async fn connect_peer(
+        &self, sess:&Session, server_socket_addr:SocketAddr,
+    ) -> anyhow::Result<(Connection, H3ClientGuard)> {
         // Here maybe we should use a AsyncUdpSocket which implement salamander
         // obfs and port hopping
         let create_socket = || async {

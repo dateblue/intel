@@ -17,6 +17,12 @@ fn cli() -> Result<()> {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
+    if a == ["generate", "enc-keypair"] {
+        let (sk,pk)=sb_cdn::generate()?;
+        println!("decryption: {sk}\nencryption: {pk}");
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
     if a == ["generate", "reality-keypair"] {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
         let (k, p) = core_reality::generate_x25519_keypair()?;

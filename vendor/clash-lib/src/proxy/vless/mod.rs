@@ -21,6 +21,7 @@ use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, io, sync::Arc};
 use tracing::debug;
 
+mod cdn;
 mod stream;
 mod vision;
 
@@ -38,6 +39,7 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    cdn: Option<Box<cdn::Route>>,
     connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
@@ -54,6 +56,9 @@ impl_default_connector!(Handler);
 impl crate::proxy::ProxyStream for sb_h2::Stream {}
 impl Handler {
     async fn open(&self,sess:&Session,resolver:ThreadSafeDNSResolver,connector:&dyn RemoteConnector,udp:bool)->io::Result<ConnectedStream>{
+        if let Some(route)=self.cdn.as_deref() {
+            return self.open_cdn(route,sess,resolver,connector,udp).await;
+        }
         let connect=async{
             let Connected{io:stream,chain,..}=connector.connect_stream(resolver,self.opts.server.as_str(),self.opts.port,sess.iface.as_ref(),sess.so_mark).await?;
             let s=self.inner_proxy_stream(stream,sess,udp).await?;
@@ -64,6 +69,7 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
+            cdn: None,
             connector: Default::default(),
         }
     }

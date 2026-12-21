@@ -1,6 +1,6 @@
 # Source, licenses and changes
 
-SB-Rust R2 is a new Rust integration and a partial reimplementation of the user-supplied SB-XHTTP R5.2 direct profile. Original SB-Rust glue and transport are provided under GPL-3.0-or-later. The separate components below retain their respective licenses. Keep source and notices with any distributed build. No user keys, node addresses or original client profiles are provided.
+SB-Rust R2 is a new Rust integration and a partial reimplementation of the user-supplied SB-XHTTP R5.2 direct and selected CDN profiles. Original SB-Rust glue and transport are provided under GPL-3.0-or-later. The separate components below retain their respective licenses. Keep source and notices with any distributed build. No user keys, node addresses or original client profiles are provided.
 
 | Component | Upstream and revision | Local scope |
 |---|---|---|
@@ -11,9 +11,15 @@ SB-Rust R2 is a new Rust integration and a partial reimplementation of the user-
 | TUIC v5 | [Wind](https://github.com/rust-proxy/wind), wind-tuic 0.2.1, MPL-2.0 | Locked Cargo dependency. Quinn backend. The server assembly is adapted from the clash-rs Wind integration. The UoT v2 endpoint is local to this project. |
 | Yacd | [haishanh/yacd v0.3.8](https://github.com/haishanh/yacd/releases/tag/v0.3.8), MIT | Public release static files. Original archive SHA-256 d5d7ecde91a708a79386116753e32a59f32c8cb8eec80ded56c3ab94e511ba50. License in yacd/LICENSE. R2.2 also embeds an allowlisted gzip copy of the dashboard and its license in the Rust binary. |
 
+## R2.3 transport dependencies
+
+The optional `vendor/sb-cdn` transport uses the RustCrypto [ML-KEM](https://docs.rs/ml-kem/0.3.2/ml_kem/) library, [x25519-dalek](https://docs.rs/x25519-dalek/2.0.1/x25519_dalek/), AWS-LC, RustCrypto AES and CTR, [BLAKE3](https://docs.rs/blake3/1.8.5/blake3/), rustls, h2, h3 and Quinn. Keep the upstream licenses and corresponding sources with redistributed builds. The R5.2 reference is used for the native one-round-trip profile and split HTTP framing. Public interoperability has not been asserted.
+
+The resolve job creates the shared registry lock for this build. Preserve the lock artifact with the commit. The per-runner preparation script copies the Cargo-verified BLAKE3 1.8.5 source under target, adds a byte-slice entry to the context API for binary Go strings, and uses a temporary Cargo path override. The registry source remains unchanged. This interface adaptation is specific to SB-Rust. Its source is in `scripts/prepare_r23.py`.
+
 ## Pinned build dependencies
 
-The external directory contains build sources for the original Git patches in clash-rs Cargo.lock, with development-only material and unused workspace members trimmed. Cargo uses local paths. It does not follow development branches. The remaining registry sources and checksums are in Cargo.lock.
+The external directory contains build sources for the original Git patches in clash-rs Cargo.lock, with development-only material and unused workspace members trimmed. Cargo uses local paths. It does not follow development branches. Registry sources and checksums are captured in the resolved Cargo.lock.
 
 - [oxi-proxy/rustls](https://github.com/oxi-proxy/rustls/tree/194ced9447541db91eccf7d87eb50825f1648196)
 - [oxi-proxy/tokio-rustls](https://github.com/oxi-proxy/tokio-rustls/tree/b26e3e2b7a0161d505fd12d6e545b16463f1a45f)

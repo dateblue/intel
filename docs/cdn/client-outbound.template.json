@@ -1,0 +1,18 @@
+{
+  "type": "vless",
+  "tag": "KR-CDN",
+  "server": "cdn.example.org",
+  "server_port": 8443,
+  "uuid": "REPLACE_CDN_UUID",
+  "encryption": "REPLACE_ENC_PUBLIC",
+  "tls": {
+    "enabled": true,
+    "server_name": "cdn.example.org"
+  },
+  "transport": {
+    "type": "sbxhttp",
+    "mode": "cdn",
+    "path": "/sbx-cdn",
+    "cdn_protocol": "h2"
+  }
+}

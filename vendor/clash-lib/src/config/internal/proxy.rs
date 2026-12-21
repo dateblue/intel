@@ -494,7 +494,17 @@ pub struct OutboundVmess {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
+pub struct SbCdnOpt {
+    pub path: String,
+    pub protocol: String,
+    pub encryption: String,
+    pub ca: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
 pub struct OutboundVless {
+    pub sb_cdn: Option<SbCdnOpt>,
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     pub uuid: String,

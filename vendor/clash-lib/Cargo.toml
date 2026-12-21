@@ -11,6 +11,7 @@ tun = ["dep:tun-rs", "dep:netlink-packet-core", "dep:netlink-packet-route", "dep
 zero_copy = []
 bench = []
 [dependencies]
+sb-cdn = {path="../sb-cdn"}
 sb-h2 = {path="../sb-h2"}
 sb-srs = {path="../sb-srs"}
 # Async

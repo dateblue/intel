@@ -1,5 +1,5 @@
 """Ephemeral local-only regression test, no Internet and no production credentials."""
-import argparse, contextlib, http.client, json, os, pathlib, secrets, socket, socketserver
+import argparse, sys, contextlib, http.client, json, os, pathlib, secrets, socket, socketserver
 import ssl, struct, subprocess as sp, tempfile, threading, time, uuid
 from contextlib import ExitStack
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -79,12 +79,28 @@ def run(exe,mode,skip_udp=False):
         echo=serve(st,Echo);udp=serve(st,UDP);cover=serve(st,Cover)
         server=json.loads((ROOT/'examples/server.json').read_text())
         client=json.loads((ROOT/'examples/client.json').read_text())
-        idx={'sb':0,'hy2':1,'tuic':2,'tuic-native':2}[mode]
+        idx={'sb':0,'cdn':0,'cdn-auto':0,'hy2':1,'hy2-dual':1,'tuic':2,'tuic-dual':2,'tuic-native':2}[mode]
         srv=server['inbounds'][idx];node=client['outbounds'][idx]
         tunnel=port(idx!=0);ctl=port();local=port()
         srv.update(listen=H,listen_port=tunnel);node.update(server=H,server_port=tunnel,tag=mode)
         if idx!=1:srv['users'][0]['uuid']=node['uuid']=str(uuid.uuid4())
-        if idx==0:
+        if mode in ('cdn','cdn-auto'):
+            # Exercise the same generator that ships in the Linux release.
+            out=pathlib.Path("pair-"+mode)
+            sp.run([sys.executable,str(ROOT/'docs/cdn/new_pair.py'),'--exe',exe,
+                    '--domain','edge.r23.test','--port',str(tunnel),
+                    '--cert','leaf.pem','--key','leaf.key','--out',str(out)],check=True,timeout=50)
+            node=json.loads((out/'client-outbound.json').read_text())
+            srv=json.loads((out/'kr-inbound.json').read_text())
+            assert 'decryption' not in node and 'encryption' not in srv
+            assert node['uuid']==srv['users'][0]['uuid']
+            assert node['transport']['path']==srv['transport']['path']
+            assert all((p.stat().st_mode & 0o077)==0 for p in out.iterdir())
+            node.update(server=H,tag=mode)
+            srv['listen']=H
+            node['tls'].update(server_name='localhost',certificate_path='ca.pem')
+            if mode=='cdn-auto':node['transport']['cdn_protocol']='auto'
+        elif idx==0:
             result=sp.check_output([exe,'generate','reality-keypair'],text=True)
             kp=dict(x.split(': ',1) for x in result.strip().splitlines())
             srv['tls']['server_name']=node['tls']['server_name']='localhost'
@@ -96,6 +112,11 @@ def run(exe,mode,skip_udp=False):
             srv['tls'].update(certificate_path='leaf.pem',key_path='leaf.key')
             if mode=='tuic-native':node['udp_over_stream']=False
         server['inbounds']=[srv];client.pop('dns')
+        if mode.endswith('-dual'):
+            node['server']='r23.test'
+            client['dns']={'strategy':'prefer_ipv6','final':'dns_direct',
+                 'servers':[{'type':'hosts','tag':'hosts','predefined':{'r23.test':['::1',H]}},
+                            {'type':'udp','tag':'dns_direct','server':H,'server_port':9}]}
         client['inbounds']=[dict(type='socks',listen=H,listen_port=local)]
         client['outbounds']=[node,dict(type='selector',tag='PROXY',outbounds=['local',mode]),dict(type='direct',tag='local')]
         client['route']={'final':'PROXY'}
@@ -119,6 +140,10 @@ def run(exe,mode,skip_udp=False):
                 data=os.urandom(192*1024)
                 s.sendall(data);assert read_exact(s,len(data))==data
         transfer()
+        if mode=='cdn':
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for r in [pool.submit(transfer) for _ in range(3)]:r.result(timeout=20)
         if not skip_udp:
             with proxy(local) as s,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
                 _,bound=request(s,3,0);sock.settimeout(8)
@@ -133,11 +158,11 @@ def run(exe,mode,skip_udp=False):
         else:raise AssertionError('traffic survived removal of the selected relay')
         print('PASS',mode,flush=True)
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','tuic','sb','tuic-native']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','tuic','sb','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
     exe=str(pathlib.Path(a.exe).resolve())
     with tempfile.TemporaryDirectory() as tmp,contextlib.chdir(tmp):
         certs()
-        for mode in ([a.mode] if a.mode else ['sb','hy2','tuic','tuic-native']):
+        for mode in ([a.mode] if a.mode else ['sb','hy2','tuic','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']):
             try:run(exe,mode,a.skip_udp)
             except Exception:
                 for f in pathlib.Path('.').glob('*.log'):

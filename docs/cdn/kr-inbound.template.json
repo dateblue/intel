@@ -1,0 +1,23 @@
+{
+  "type": "vless",
+  "tag": "cdn-in",
+  "listen": "::",
+  "listen_port": 8443,
+  "users": [
+    {
+      "uuid": "REPLACE_CDN_UUID"
+    }
+  ],
+  "decryption": "REPLACE_ENC_PRIVATE",
+  "tls": {
+    "enabled": true,
+    "alpn": ["h2"],
+    "certificate_path": "/opt/sb-rust/cdn.crt",
+    "key_path": "/opt/sb-rust/cdn.key"
+  },
+  "transport": {
+    "type": "sbxhttp",
+    "mode": "cdn",
+    "path": "/sbx-cdn"
+  }
+}

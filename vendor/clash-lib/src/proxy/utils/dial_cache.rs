@@ -25,8 +25,8 @@ fn binding_key(iface: Option<&OutboundInterface>) -> BindingKey {
 /// One connection per outbound interface. Callers that need the same one share
 /// a dial, and its failure. No lock is held while dialing.
 pub struct DialCache<T, E = String> {
-    conns: Mutex<PerBinding<T>>,
-    dials: SingleFlight<BindingKey, Result<T, E>>,
+    conns: Mutex<PerBinding<(u64,T)>>,
+    dials: SingleFlight<(u64, BindingKey), Result<T, E>>,
 }
 
 impl<T, E> Default for DialCache<T, E> {
@@ -39,13 +39,15 @@ impl<T, E> Default for DialCache<T, E> {
 }
 
 impl<T: Clone, E: Clone> DialCache<T, E> {
-    fn lock(&self) -> MutexGuard<'_, PerBinding<T>> {
+    fn lock(&self) -> MutexGuard<'_, PerBinding<(u64,T)>> {
         self.conns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The last connection through `iface`, which may be dead by now.
     pub fn get(&self, iface: Option<&OutboundInterface>) -> Option<T> {
-        self.lock().get(iface).cloned()
+        self.lock().get(iface)
+            .filter(|(epoch,_)| *epoch == super::quic_dial::epoch())
+            .map(|(_,value)| value.clone())
     }
 
     /// Returns the live connection through `iface`, or else joins the dial in
@@ -62,20 +64,29 @@ impl<T: Clone, E: Clone> DialCache<T, E> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
+        let stamp = super::quic_dial::epoch();
         let live = || self.get(iface).filter(|c| is_alive(c));
         if let Some(c) = live() {
             return Ok(c);
         }
         self.dials
-            .work(binding_key(iface), || async {
+            .work((stamp, binding_key(iface)), || async {
                 // A dial that finished just before this one started may have
                 // cached a connection already.
                 if let Some(c) = live() {
                     return Ok(c);
                 }
                 let value = dial().await?;
-                let retired = self.lock().insert(iface.cloned(), value.clone());
-                retired.into_iter().for_each(&retire);
+                let retired = {
+                    let mut cache = self.lock();
+                    if stamp == super::quic_dial::epoch() {
+                        cache.insert(iface.cloned(), (stamp,value.clone()))
+                    } else {
+                        // An old in-flight operation must not overwrite the new cache.
+                        Vec::new()
+                    }
+                };
+                for (_, old) in retired { retire(old); }
                 Ok(value)
             })
             .await

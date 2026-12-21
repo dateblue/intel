@@ -91,8 +91,14 @@ pub struct Handler {
 #[derive(Clone)]
 struct Connected {
     outbound: Arc<TuicOutbound>,
-    /// A child of the handler's: cancelled when the outbound is retired.
-    ctx: Arc<AppContext>,
+    lease: Arc<WorkerLease>,
+}
+
+// Always stop a discarded candidate, including a completed handshake that
+// loses its network generation before it can enter the connection cache.
+struct WorkerLease(Arc<AppContext>);
+impl Drop for WorkerLease {
+    fn drop(&mut self) { self.0.token.cancel(); }
 }
 
 impl std::fmt::Debug for Handler {
@@ -205,6 +211,7 @@ impl Handler {
         opts: HandlerOptions,
         ctx: Arc<AppContext>,
         resolver: ThreadSafeDNSResolver,
+        peer_addr: std::net::SocketAddr,
         sess: &Session,
     ) -> Result<Arc<TuicOutbound>> {
         anyhow::ensure!(
@@ -238,7 +245,7 @@ impl Handler {
             opts.ip.as_ref().and_then(|ip| ip.parse().ok()),
             opts.sni.clone(),
         );
-        let peer_addr = server.resolve(&resolver).await?;
+
 
         // Re-resolve the server before each Wind reconnect so DNS rotation and
         // failover are followed instead of pinning the address resolved above.
@@ -250,7 +257,7 @@ impl Handler {
                 let server = server.clone();
                 let resolver = resolver.clone();
                 Box::pin(async move {
-                    server.resolve(&resolver).await.map_err(|e| e.to_string())
+                    server.same_family(&resolver, peer_addr).await.map_err(|e| e.to_string())
                 })
             })
         };
@@ -344,23 +351,23 @@ impl Handler {
         self.outbound
             .get_or_dial(
                 sess.iface.as_ref(),
-                // Wind reconnects by itself.
-                |_| true,
-                |retired| retired.ctx.token.cancel(),
+                |entry| !entry.lease.0.token.is_cancelled(),
+                |retired| retired.lease.0.token.cancel(),
                 || async {
-                    let ctx = Arc::new(AppContext {
-                        tasks: Default::default(),
-                        token: self.ctx.token.child_token(),
-                    });
-                    let outbound = Self::init_outbound(
-                        self.opts.clone(),
-                        ctx.clone(),
-                        resolver.clone(),
-                        sess,
-                    )
-                    .await
-                    .map_err(|e| format!("{e:#}"))?;
-                    Ok(Connected { outbound, ctx })
+                    let host=self.opts.ip.as_deref().unwrap_or(&self.opts.server);
+                    crate::proxy::utils::quic_dial::dial(resolver,host,self.opts.port,|peer| async move {
+                        let ctx = Arc::new(AppContext {
+                            tasks: Default::default(),
+                            token: self.ctx.token.child_token(),
+                        });
+                        // Cancels Wind workers on rejection, timeout and when the
+                        // competing family wins. No application bytes were sent.
+                        let lease=Arc::new(WorkerLease(ctx.clone()));
+                        let outbound=Self::init_outbound(
+                            self.opts.clone(),ctx.clone(),resolver.clone(),peer,sess,
+                        ).await?;
+                        Ok(Connected { outbound,lease })
+                    }).await.map_err(|e|format!("{e:#}"))
                 },
             )
             .await
@@ -401,8 +408,8 @@ impl Handler {
             let io=FramedDatagram::new(connection.io,LengthPacketCodec::new(sess.destination.clone(),EmptyPacket::Deliver),"tuic-uot");
             return Ok(proxy::Connected::new(Box::new(io),self.name()));
         }
-        let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
-        let quic_udp = datagram::new_datagram(outbound, ctx, sess);
+        let Connected { outbound, lease } = self.get_outbound(sess, &resolver).await?;
+        let quic_udp = datagram::new_datagram(outbound, lease.0.clone(), sess);
         Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }
 }

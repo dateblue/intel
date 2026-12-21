@@ -7,7 +7,7 @@ for p in tomllib.loads((root/'Cargo.lock').read_text(encoding="utf-8"))['package
     assert not any(s in p['name'].lower() for s in ('naive','cronet')),p['name']
 for p in ('go.mod','go.sum','go.work'):
     assert not (root/p).exists()
-assert not list(root.glob('**/*.go'))
+assert not [p for p in root.glob('**/*.go') if p.relative_to(root).parts[0]!='target']
 assert (root/'yacd/index.html').exists()
 # On loopback a second registration once requested /ui//sw.js, whose
 # expected 404 caused the page to unregister, reload and register forever.
@@ -37,5 +37,18 @@ assert launcher.find('intent-filter/category').get(a+'name') == 'android.intent.
 assert launcher.get(a+'label') == app.get(a+'label') and launcher.get(a+'icon') == app.get(a+'icon')
 assert not any(x.get(a+'name')=='android.permission.QUERY_ALL_PACKAGES' for x in m.findall('uses-permission'))
 for x in (root/'android/res').rglob('*.xml'): ET.parse(x)
-assert '5.2.0-preview.2.2' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
-print('R2.2 source audit passed')
+assert '5.2.0-preview.2.3' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
+templates=root/'docs'/'cdn'
+client=json.loads((templates/'client-outbound.template.json').read_text(encoding='utf8'))
+origin=json.loads((templates/'kr-inbound.template.json').read_text(encoding='utf8'))
+assert client['transport']['mode']==origin['transport']['mode']=='cdn'
+assert client['transport']['path']==origin['transport']['path']
+assert client['transport']['cdn_protocol']=='h2' and 'cdn_protocol' not in origin['transport']
+assert client['uuid']==origin['users'][0]['uuid']
+assert 'decryption' not in client and 'encryption' not in origin
+assert client['tls']['enabled'] and not client['tls'].get('insecure')
+assert origin['tls']['enabled'] and origin['tls']['alpn']==['h2']
+assert (root/'vendor/sb-cdn/src/enc.rs').is_file()
+assert (root/'android/src/net/sbx/rust/LinkFamily.java').is_file()
+assert 'sb-rust R2.3' in (root/'Push-R2.ps1').read_text(encoding='utf8')
+print('R2.3 source audit passed')

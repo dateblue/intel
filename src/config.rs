@@ -97,7 +97,7 @@ pub fn direct(v: &J) -> Result<(&str, usize, bool)> {
     only(t, "type mode path recovery_profile direct_receive_window")?;
     ensure!(
         t["type"] == "sbxhttp" && (t["mode"].is_null() || t["mode"] == "direct"),
-        "R2 only supports SB-XHTTP direct"
+        "invalid SB-XHTTP transport; choose direct or configure a separate ENC CDN node"
     );
     let p = t["path"].as_str().unwrap_or("/sbxhttp");
     ensure!(sb_h2::valid_path(p), "invalid SB-XHTTP path");
@@ -134,6 +134,33 @@ fn proxy(v: &J) -> Result<J> {
     let mut out = json!({"type":kind,"name":tag,"server":server,"port":p});
     let allowed = "type tag server server_port tls domain_resolver ";
     match kind {
+        "vless" if v["transport"]["mode"]=="cdn" => {
+            only(v,&(allowed.to_owned()+"uuid transport encryption flow"))?;
+            only(t,"enabled server_name alpn insecure certificate_path")?;
+            let tr=&v["transport"];
+            only(tr,"type mode path cdn_protocol")?;
+            ensure!(tr["type"]=="sbxhttp" && (v["flow"].is_null() || v["flow"]==""),
+                "ENC CDN requires SB-XHTTP, empty flow and standard TLS");
+            let path=string(tr,"path")?;
+            let protocol=if tr["cdn_protocol"].is_null() {"h2"} else {string(tr,"cdn_protocol")?};
+            ensure!(matches!(protocol,"h2"|"h3"|"auto"),"invalid cdn_protocol");
+            let alpn=&t["alpn"];
+            let expected=match protocol {
+                "h3"=>json!(["h3"]),
+                "auto"=>json!(["h3","h2"]),
+                _=>json!(["h2"]),
+            };
+            ensure!(alpn.is_null() || alpn==&expected,"CDN ALPN conflicts with cdn_protocol");
+            let enc=string(v,"encryption")?;
+            let ca=if t["certificate_path"].is_null(){None}else{Some(string(t,"certificate_path")?)};
+            sb_cdn::Client::new(string(t,"server_name")?,path,enc,ca)?;
+            out["network"]=json!("sb-enc-cdn");
+            out["tls"]=json!(true);
+            out["servername"]=json!(sni);
+            out["uuid"]=json!(uuid(v)?.to_string());
+            out["udp"]=json!(true);
+            out["sb-cdn"]=json!({"path":path,"protocol":protocol,"encryption":enc,"ca":ca});
+        }
         "vless" => {
             only(v, &(allowed.to_owned() + "uuid transport"))?;
             only(t, "enabled server_name reality utls alpn insecure")?;

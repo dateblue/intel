@@ -1,21 +1,21 @@
-# sb-rust R2.2 · 单流直连与应用分流
+# sb-rust R2.3 · 单流直连与 ENC CDN 备用线路
 
-版本号为 `5.2.0-preview.2.2`。基于 R2.1 完整源码，主用 SB-XHTTP 直连，保留 HY2、TUIC v5、DNS、TUN、规则集和 Yacd。继续使用 R2.1 各自平台的配置文件与启动路径。建议升级客户端与 Linux 服务器以覆盖两侧的改动。保留当前程序、配置和安装包，便于回退。
+版本号为 `5.2.0-preview.2.3`。本版以修正 Yacd 刷新的 R2.2 完整源码为基线，保留 SB-XHTTP direct、HY2 Brutal、TUIC v5 BBRv3、DNS、TUN、分流和面板。默认配置不启用 CDN。
 
-## 从 R2.1 升级
+## 从 R2.2 升级
 
-先下载并保留上一版程序和 APK，备份私有配置。完成远程构建后，分别替换对应平台的程序。手机先断开旧 VPN，使用相同签名覆盖安装。Android、Windows、旁路由和服务器分别沿用自己已验证的 R2.1 JSON。应用名单不写入 JSON。首次使用者可按下方模板配置。
+保留上版程序、APK 和私有 JSON。通过下文 PowerShell 命令推送，等待 GitHub Actions 的构建与测试结果。Windows、ImmortalWrt、Android、KR 各自保留原有配置。手机先断开 VPN，用相同签名的新版覆盖安装。若一直使用外部旧 Yacd，请把本版的 `yacd` 目录内容同步到配置指向的专用目录。无需清空其他配置或缓存。
+
+1. 先用原域名节点复测。在 IPv4 单栈 Wi-Fi 上确认手机显示的底层网络，分别实测 HY2 和 TUIC，再切换到双栈 Wi-Fi 或移动数据重复验证。数字 IPv4 诊断节点只用作对照。
+2. 如需备用线路，客户端与 Linux 服务端均使用 R2.3，按 [ENC CDN 配置与验收](docs/CDN.md) 添加独立入口和节点。两端原有直连参数不动。
+3. 仍使用原 APK 应用 ID、图标、签名变量、应用分流和退出操作。见 [手机说明](docs/ANDROID.md)。Yacd 保留服务工作线程的单次注册策略。见 [面板与访问控制](docs/POLICY.md#yacd)。
 
 ## 本次改动
 
-- **手机**。桌面名称统一为 `sb-rust`，增加自适应和单色图标、亮暗界面、启动状态、配置预检、通知栏断开、按应用选择 VPN 范围。新选项保存在本机，默认接管范围沿用 R2.1。见 [Android 使用说明](docs/ANDROID.md)。
-- **断开与重连**。手机支持启动中取消、断开 VPN 和断开并退出。通知栏和系统撤销走同一停止流程。等待旧会话释放虚拟网卡后才能再连接。中途取消规则下载可尽早退出。重连后复用同一日志通道，为新面板连接提供本次运行的日志。
-- **Yacd**。面板已内置。Windows 和 Linux 配置了外部目录时优先尝试加载，找不到首页或首页直接引用的本地 assets 文件时改用内置资源。支持显式填写 `[::]:9999` 和 `../ui`，详见 [面板与访问控制](docs/POLICY.md#yacd)。
-- **单流传输**。服务端直接转发 HTTP/2 DATA 切片，TCP 回传按发送窗口提交缓冲区，保留首包剩余数据和独立半关闭。客户端读到有效 DATA 时推迟下一次 PING。正常模式空闲检测间隔 40 秒、应答期限 15 秒，fast 为 20 秒和 8 秒。连续等待流控额度的超时仍为 75 秒和 60 秒。中断后由上层发起新连接，不会自动重放请求。
-- **DNS**。单上游省去并发竞速。对同一网络、同一上游的常规可缓存 A 或 AAAA 查询，合并并发中的相同请求，分别恢复每个查询的 ID 与问题。隔离网络切换前后的结果，避免后台刷新覆盖更新的缓存。
-- **构建**。沿用 `sb-rust` 分支、原发布目标和签名变量。增加启动图标、应用名、JNI 导出和名单行为检查。推送脚本禁用 Git 分页，便于 Windows PowerShell 5.1 使用。
-
-参考代码和差异见 [WutherCore 对照](docs/WutherCore.md)。已执行的测试和未验证范围见 [验证记录](docs/VALIDATION.md)。
+- Android 以底层网络的地址和默认路由共同判断可用地址族，单独显示识别结果。识别信息不足时保留尝试其他地址族的能力。
+- 使用 R2 DNS 的 HY2、TUIC 和 CDN H3 对节点域名独立解析 A 与 AAAA。在首选尝试等待 250 毫秒后允许另一族参与建连，先失败时直接开始另一次尝试。字面 IP 和显式单族策略不做双族竞争。网络事件使旧 QUIC 缓存失效，新建连接不再复用旧网络的缓存。
+- 可选的 SB-XHTTP CDN 使用单独的 ENC 密钥和标准 HTTPS。默认 H2，支持主动选 H3 或在 ENC 开始前从 H3 回退到 H2。上传有限重试，源站提交前排序、去重。下载有保活和超时，尚不支持断点恢复。
+- 新增配置生成工具、配置拒绝测试、链路竞争测试、ENC 错误密钥及分包测试，扩展双进程回环检查。测试安排见 [验证记录](docs/VALIDATION.md)。旧版结果只适用于对应旧版。
 
 ## Linux 旁路由
 
@@ -41,6 +41,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R23-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
@@ -69,8 +70,6 @@ APK 复用已有的 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROI
 - 前端只暴露上述三个节点协议，以及 direct、block、selector、urltest。Linux 的 SB-XHTTP、TUIC 入站只走系统解析与直接出口，不接入客户端分流和流量统计。HY2 入站使用共用网络库。桌面 SOCKS、HTTP 与 mixed 入口限制在回环地址。安卓通过应用 UID 排除自己的出口，避免套回 VPN。进程匹配需要平台提供相应元数据。
 - DNS、TUN、SRS、条件路由和 Yacd 保留在客户端。详见 [策略说明](docs/POLICY.md)。
 
-## 与现用 R5.2 的差距
+## 兼容范围
 
-暂未移植 SB-XHTTP CDN、VLESS Encryption、内层 Vision、可靠重传模式及 sing-box 的全部规则动作和配置字段。直连使用 REALITY 和 VLESS，旧 ENC 配置会报错。客户端和服务端建议成对隔离测试。未验证与 Go 旧版本互通，未测公网速度、长时资源用量或实际省电效果。
-
-R2 使用 Rust 网络库和自编的直连适配，未引入 WutherCore 整套运行时。代码入口在 src，直连 H2 在 vendor/sb-h2，REALITY 服务端与 SRS 分别在 vendor/core-reality 和 vendor/sb-srs。保留的网络库内部含未在 R2 JSON 开放的通用模块。上游 clash-lib 使用了不稳定 Rust 接口，当前通过 .cargo/config.toml 的 RUSTC_BOOTSTRAP 构建，升级 Rust 前需重新验证。来源、许可和改动范围见 THIRD_PARTY.md。
+ENC 仅在独立的 SB-XHTTP CDN 模式中开放。直连继续使用 REALITY 和 VLESS。未提供内层 Vision、Go 配置的全部字段和跨版本互通保证。未在本次准备中执行本地编译、真机测量或公网 CDN 验证。程序代码来源和构建依赖见 [第三方说明](THIRD_PARTY.md) 和 [WutherCore 对照](docs/WutherCore.md)。

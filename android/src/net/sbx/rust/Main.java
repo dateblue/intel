@@ -25,7 +25,7 @@ public final class Main extends Activity {
     private boolean awaiting, exitAfterStop;
     private TextView exit;
     private Chronometer duration;
-    private int last=-1;
+    private int last=-1, lastLink=-1;
     private boolean lastImport;
     private File file(){return new File(getFilesDir(),"config.json");}
     private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
@@ -54,7 +54,7 @@ public final class Main extends Activity {
         root.addView(scroll,Ui.MATCH,Ui.MATCH);
         LinearLayout body=ui.column();scroll.addView(body,Ui.MATCH,Ui.WRAP);
         LinearLayout bar=ui.title(body,"sb-rust");
-        TextView version=ui.label("R2.2",13,ui.accent,true);
+        TextView version=ui.label("R2.3",13,ui.accent,true);
         version.setBackground(ui.shape(ui.tint,16));ui.pad(version,12,5);bar.addView(version);
         LinearLayout content=ui.column();ui.pad(content,18,8);ui.item(body,content,0);
         LinearLayout hero=ui.column();ui.pad(hero,22,24);
@@ -136,7 +136,9 @@ public final class Main extends Activity {
             finishAndRemoveTask();
             return;
         }
-        if(last==phase && lastImport==loading)return;
+        int link=Vpn.uplink;
+        if(last==phase && lastImport==loading && lastLink==link)return;
+        lastLink=link;
         if(lastImport && !loading)readSummary();
         last=phase;lastImport=loading;
         boolean busy=Vpn.busy();
@@ -145,7 +147,7 @@ public final class Main extends Activity {
         switch(phase){
         case Vpn.STARTING:title="正在连接";desc="正在加载配置、规则集和虚拟网卡";break;
         case Vpn.STOPPING:title="正在断开";desc="正在释放连接和虚拟网卡";break;
-        case Vpn.ACTIVE:title="VPN 已连接";desc=Vpn.applied+"  ·  按规则分流";break;
+        case Vpn.ACTIVE:title="VPN 已连接";desc=Vpn.applied+"  ·  底层网络 "+LinkFamily.label(link);break;
         case Vpn.FAILED:title="连接未建立";desc="检查下方提示后重试";break;
         default:title="未连接";desc=file().isFile()?"配置已就绪，点按启动 VPN":"首次使用请先导入 Android JSON";
         }

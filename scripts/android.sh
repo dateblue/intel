@@ -16,19 +16,20 @@ export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$ndk/build/cmake/android.tool
 export ANDROID_ABI=arm64-v8a ANDROID_PLATFORM=android-26
 cargo build -p sb-rust --locked --release --lib --target aarch64-linux-android
 # Use fresh resource and DEX inputs. Yacd is already bundled in libsb_rust.so.
-out=$(mktemp -d "$PWD/target/apk-r22-XXXXXXXX")
+out=$(mktemp -d "$PWD/target/apk-r23-XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 mkdir -p "$out"/{lib/arm64-v8a,classes,dex,gen,test}
 cp target/aarch64-linux-android/release/libsb_rust.so "$out/lib/arm64-v8a/"
 "$llvm/llvm-readelf" -Ws "$out/lib/arm64-v8a/libsb_rust.so" > "$out/symbols"
 for method in prepareCore runCore stopCore networkChanged coreReady checkCore; do grep -q "Java_net_sbx_rust_Vpn_$method" "$out/symbols"; done
 src=android/src/net/sbx/rust
-javac --release 11 -encoding UTF-8 -d "$out/test" "$src/AppPolicy.java" "$src/VpnSession.java" android/test/net/sbx/rust/*.java
+javac --release 11 -encoding UTF-8 -d "$out/test" "$src/LinkFamily.java" "$src/AppPolicy.java" "$src/VpnSession.java" android/test/net/sbx/rust/*.java
+java -cp "$out/test" net.sbx.rust.LinkFamilyTest
 java -cp "$out/test" net.sbx.rust.AppPolicyTest
 java -cp "$out/test" net.sbx.rust.VpnSessionTest
 "$bt/aapt2" compile --dir android/res -o "$out/res.zip"
 "$bt/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml \
-  --version-code "$((522000+${GITHUB_RUN_NUMBER:-1}))" --version-name "5.2.0-preview.2.2" \
+  --version-code "$((523000+${GITHUB_RUN_NUMBER:-1}))" --version-name "5.2.0-preview.2.3" \
   --java "$out/gen" -o "$out/unsigned.apk" "$out/res.zip"
 "$bt/aapt2" dump badging "$out/unsigned.apk" > "$out/badging.txt"
 grep -q "^application-label:'sb-rust'" "$out/badging.txt"

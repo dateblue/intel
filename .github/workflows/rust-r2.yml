@@ -1,4 +1,4 @@
-name: sb-rust R2.2
+name: sb-rust R2.3
 on:
   workflow_dispatch:
   push:
@@ -16,7 +16,26 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
+  resolve:
+    name: Lock R2.3 dependencies once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: |
+          cargo metadata --format-version 1 > /dev/null
+          cargo metadata --locked --offline --format-version 1 > /dev/null
+          sha256sum Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sb-rust-R23-lock
+          path: Cargo.lock
+          if-no-files-found: error
   desktop:
+    needs: resolve
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 115
@@ -50,6 +69,12 @@ jobs:
             choco install nasm --yes --no-progress
             "C:\Program Files\NASM" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sb-rust-R23-lock
+          path: .
+      - name: Prepare locked Rust sources
+        run: python scripts/prepare_r23.py --locked
       - run: python scripts/profile.py
       - name: Build CLI
         run: cargo build --release --locked --bin sb-rust --target ${{ matrix.target }}
@@ -80,7 +105,7 @@ jobs:
       - name: Isolated two-process protocol tests
         if: matrix.name == 'linux-amd64-musl'
         run: |
-          python3 scripts/loopback.py ./dist/sb-rust
+          python3 -B scripts/loopback.py ./dist/sb-rust
           python3 -B scripts/dns_local.py ./dist/sb-rust
           python3 -B scripts/dns_rules.py ./dist/sb-rust
           python3 -B scripts/dns_detour.py ./dist/sb-rust
@@ -103,6 +128,7 @@ jobs:
             echo "::warning::No TUN or network namespace support. LAN DNS live test skipped."
           fi
   tests:
+    needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -110,8 +136,15 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: cargo test --locked -p sb-h2 -p sb-srs -p sb-rust --lib --tests
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sb-rust-R23-lock
+          path: .
+      - name: Prepare locked Rust sources
+        run: python scripts/prepare_r23.py --locked
+      - run: cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust --lib --tests
   android:
+    needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     steps:
@@ -123,6 +156,12 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sb-rust-R23-lock
+          path: .
+      - name: Prepare locked Rust sources
+        run: python scripts/prepare_r23.py --locked
       - run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
           bash scripts/android.sh

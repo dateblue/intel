@@ -1,4 +1,4 @@
-# SB-Rust R2.2 · ImmortalWrt
+# SB-Rust R2.3 · ImmortalWrt
 
 升级时沿用已验证的 R2.1 旁路由 JSON、文件名和 procd 服务参数，不需要重复挂载临时 DNS 转发脚本。重启服务后用全新域名测试，避免把旧连接或缓存命中误认为规则有效。
 
