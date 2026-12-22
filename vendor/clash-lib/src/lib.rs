@@ -21,6 +21,8 @@ use tracing::{error, info, warn};
 mod app;
 mod common;
 mod components;
+#[cfg(target_os = "android")]
+pub mod dashboard;
 mod config;
 mod proxy;
 mod runner;

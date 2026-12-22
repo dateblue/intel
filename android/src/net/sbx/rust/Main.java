@@ -25,7 +25,9 @@ public final class Main extends Activity {
     private boolean awaiting, exitAfterStop;
     private TextView exit;
     private Chronometer duration;
-    private int last=-1, lastLink=-1;
+    private int last=-1;
+    private LinearLayout linkBox;
+    private TextView linkValue,policyValue,nodeValue,peerValue;
     private String renderedNetwork="";
     private boolean reconnect;
     private String displayVersion(){
@@ -50,6 +52,17 @@ public final class Main extends Activity {
         row.addView(ui.label("›",24,ui.sub,false));
         ui.item(box,row,10);
         return sub;
+    }
+    private TextView statusRow(String label,int ink) {
+        LinearLayout row=ui.row();
+        TextView title=ui.label(label,13,0xffb7cede,false);
+        row.addView(title);ui.gap(row,10);
+        TextView value=ui.label("",14,ink,true);
+        value.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+        value.setMaxLines(2);
+        value.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(value,ui.stretch());ui.item(linkBox,row,5);
+        return value;
     }
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);ui=new Ui(this);
@@ -79,8 +92,17 @@ public final class Main extends Activity {
         state.setGravity(Gravity.CENTER);ui.item(hero,state,10);
         detail=ui.label("",14,0xffbbcee2,false);
         detail.setGravity(Gravity.CENTER);ui.item(hero,detail,4);
+        linkBox=ui.column();
+        linkBox.setVisibility(View.GONE);
+        linkBox.setBackground(ui.shape(0x161ee8c7,14));
+        linkBox.setPadding(ui.dp(13),ui.dp(5),ui.dp(13),ui.dp(11));
+        ui.item(hero,linkBox,11);
+        linkValue=statusRow("底层网络",Ui.WHITE);
+        policyValue=statusRow("DNS 策略",Ui.WHITE);
+        nodeValue=statusRow("当前节点",Ui.WHITE);
+        peerValue=statusRow("实际连接",Ui.GREEN);
         power=ui.button("",Ui.GREEN,Ui.NAVY,this::toggle);
-        power.setTextSize(17);power.setCompoundDrawablePadding(ui.dp(8));power.setMinimumHeight(ui.dp(54));ui.item(hero,power,23);
+        power.setTextSize(17);power.setCompoundDrawablePadding(ui.dp(8));power.setMinimumHeight(ui.dp(54));ui.item(hero,power,15);
         ui.item(content,hero,0);
         notice=ui.label("",14,ui.error,false);ui.item(content,notice,12);
         ui.item(content,ui.label("连接设置",15,ui.sub,true),16);
@@ -147,18 +169,25 @@ public final class Main extends Activity {
             reconnect=false;profileChanged=false;
             if(phase!=Vpn.FAILED){toggle();return;}
         }
-        int link=Vpn.uplink;
-        String network="";
-        if(phase==Vpn.ACTIVE){
-            String peer=Vpn.lastPeer();
-            String transport=Vpn.networkType;
-            network=(transport.isEmpty()?"底层网络":transport)+" · "+LinkFamily.label(link)
-                +"\n"+Vpn.applied+" · "+Vpn.dnsPolicy
-                +"\n最近建连  "+(peer==null || peer.isEmpty()?"等待节点连接":peer);
+        String network="",link="",node="",group="",connection="";
+        if(phase==Vpn.ACTIVE) {
+            LinkFamily.View view=Vpn.network;
+            int seen=0,live=0,recent=0;
+            String snapshot=Vpn.panelStatus();
+            if(snapshot!=null)try {
+                JSONObject panel=new JSONObject(snapshot);
+                group=panel.optString("group","");
+                if(!panel.isNull("node"))node=panel.optString("node","");
+                seen=panel.optInt("seen",0);
+                live=panel.optInt("active",0);
+                recent=panel.optInt("last",0);
+            } catch(JSONException ignored){}
+            link=view.describe(seen);
+            connection=LinkFamily.connection(node,live,recent);
+            network=link+"\n"+snapshot+"\n"+Vpn.applied+"\n"+Vpn.dnsPolicy;
         }
-        if(last==phase && lastImport==loading && lastLink==link && network.equals(renderedNetwork))return;
+        if(last==phase && lastImport==loading && network.equals(renderedNetwork))return;
         renderedNetwork=network;
-        lastLink=link;
         if(lastImport && !loading)readSummary();
         last=phase;lastImport=loading;
         boolean busy=Vpn.busy();
@@ -167,13 +196,21 @@ public final class Main extends Activity {
         switch(phase){
         case Vpn.STARTING:title="正在连接";desc="正在加载配置、规则集和虚拟网卡";break;
         case Vpn.STOPPING:title="正在断开";desc="正在释放连接和虚拟网卡";break;
-        case Vpn.ACTIVE:title="VPN 已连接";desc=network;break;
+        case Vpn.ACTIVE:title="VPN 已连接";desc=Vpn.applied
+                +(group.isEmpty() || group.equals(node)?"":"  ·  "+group);break;
         case Vpn.FAILED:title="连接未建立";desc="检查下方提示后重试";break;
         default:title="未连接";desc=file().isFile()?"配置已就绪，点按启动 VPN":"首次使用请先导入 Android JSON";
         }
         dot.setTextColor(phase==Vpn.ACTIVE?Ui.GREEN:phase==Vpn.FAILED?0xffff9e90:busy?0xffffcf73:0xff91a6be);
         updatePanel();
         boolean active=phase==Vpn.ACTIVE;
+        linkBox.setVisibility(active?View.VISIBLE:View.GONE);
+        if(active) {
+            linkValue.setText(link);
+            policyValue.setText(Vpn.dnsPolicy);
+            nodeValue.setText(node.isEmpty()?"等待选定":node);
+            peerValue.setText(connection);
+        }
         duration.setVisibility(active?View.VISIBLE:View.GONE);
         if(active){duration.setBase(Vpn.connectedSince);duration.start();}else duration.stop();
         state.setText(title);detail.setText(desc);

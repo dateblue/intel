@@ -48,6 +48,11 @@ impl Handler {
         let selected =
             selected.filter(|s| loading || proxies.iter().any(|p| p.name() == s));
 
+        #[cfg(target_os = "android")]
+        {
+            let active = selected.as_deref().or_else(|| proxies.first().map(|p| p.name()));
+            crate::dashboard::selected(&group.name, active.unwrap_or(""));
+        }
         Self {
             group,
             udp,
@@ -88,10 +93,10 @@ impl SelectorControl for Handler {
     async fn select(&self, name: &str) -> Result<(), Error> {
         let proxies = self.group.proxies(false).await;
         if proxies.iter().any(|x| x.name() == name) {
-            *self
-                .selected
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
+            let mut choice = self.selected.write().unwrap_or_else(PoisonError::into_inner);
+            *choice = Some(name.to_owned());
+            #[cfg(target_os = "android")]
+            crate::dashboard::selected(&self.group.name, name);
             Ok(())
         } else {
             Err(Error::Operation(format!("proxy {name} not found")))

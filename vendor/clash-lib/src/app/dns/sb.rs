@@ -177,36 +177,28 @@ impl Plan {
         self.node_strategies.get(tag).map(String::as_str).unwrap_or(&self.strategy)
     }
 }
-#[cfg(target_os="android")]
-static LAST_PEER: std::sync::Mutex<(u64,String)> = std::sync::Mutex::new((0, String::new()));
-
 pub(crate) fn peer_ready(stamp:u64, tag:&str, addr:std::net::SocketAddr) {
     if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
     let family=if addr.is_ipv6() {"IPv6"} else {"IPv4"};
     tracing::debug!(family, "node transport ready");
     #[cfg(target_os="android")]
-    {
-        use std::fmt::Write;
-        let mut state=LAST_PEER.lock().unwrap_or_else(|e|e.into_inner());
-        if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
-        state.0=stamp;
-        state.1.clear();
-        state.1.extend(tag.chars().filter(|c| !c.is_control()).take(32));
-        let _=write!(state.1, " · {family}");
-    }
+    crate::dashboard::transport(stamp,tag,addr);
     #[cfg(not(target_os="android"))]
     let _=tag;
 }
 
 #[cfg(target_os="android")]
-pub fn last_peer() -> String {
-    let state=LAST_PEER.lock().unwrap_or_else(|e|e.into_inner());
-    if state.0==crate::proxy::utils::quic_dial::epoch() { state.1.clone() }
-    else { String::new() }
+pub fn panel_status() -> String {
+    crate::dashboard::snapshot(crate::proxy::utils::quic_dial::epoch())
 }
 
 #[cfg(target_os="android")]
-pub fn start_session() { crate::proxy::utils::quic_dial::link_changed(); }
+pub fn configure_panel(config:&serde_json::Value) {
+    crate::dashboard::configure(config,crate::proxy::utils::quic_dial::epoch());
+}
+
+#[cfg(target_os="android")]
+pub fn advance_link() { crate::proxy::utils::quic_dial::link_changed(); }
 
 pub fn rcode(s: &str) -> Result<ResponseCode> {
     Ok(match s.to_ascii_uppercase().as_str() {

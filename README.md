@@ -7,6 +7,10 @@
 - 保留 HY2 Brutal、TUIC v5 BBRv3、TUN、DNS、分流、Yacd 和 Android 应用选择。未修改系统启动脚本或服务。
 - 此包不带任何用户配置。请只推送源码，将私有配置保留在仓库外。
 
+## R2.5 fix2
+
+从 R2.5 升级只需更新 Android APK。首页分开显示底层网络、DNS 策略、当前节点和实际连接，优先处理 IPv4 单栈 Wi-Fi 与双栈移动网络切换。保留手机配置及服务器部署。详见 [Android 说明](docs/ANDROID.md#单栈网络和切换)。
+
 ## 从 R2.4 升级
 
 保留上版程序、APK 和私有 JSON。通过下文 PowerShell 命令推送，等待 GitHub Actions 的构建与测试结果。Windows、ImmortalWrt、Android、KR 各自保留原有配置。手机先断开 VPN，用相同签名的新版覆盖安装。若一直使用外部旧 Yacd，请把本版的 `yacd` 目录内容同步到配置指向的专用目录。无需清空其他配置或缓存。

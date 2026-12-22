@@ -19,16 +19,61 @@ final class LinkFamily {
         if (b[0] == 0x20 && b[1] == 1 && b[2] == 13 && (b[3]&255) == 184) return 0;
         return 2;
     }
-    static int mask(int routes, int sources) {
-        return classify(routes, sources, 0);
+    // A missing route for one family cannot erase a valid path for the other.
+    // The UI and the strict DNS mask have deliberately different contracts.
+    static int classify(int routes,int sources,int local) {
+        return ((routes & sources) | local) & 3;
     }
-    // A route and source must agree. A socket bound to the physical Network
-    // can also demonstrate local routing when LinkProperties omits an entry.
-    // Neither is proof that a particular remote host will answer.
-    static int classify(int routes, int sources, int local) {
-        int usable = ((routes & sources) | local) & 3;
-        int evidence = (routes | sources | local) & 3;
-        return usable == evidence ? usable : 0;
+    static int policy(int routes,int sources,int local) {
+        int ready=classify(routes,sources,local);
+        if(ready==3)return 3;
+        // Never force single-stack based on a socket alone. Android can
+        // deliver the two address families in successive callbacks.
+        if((routes & sources & ready)==0)return 0;
+        return ready==((routes | sources | local)&3) ? ready : 0;
+    }
+    // A leftover IPv6 default route with no usable source is common on
+    // IPv4 Wi-Fi. Require a repeated, explicit kernel error before discounting
+    // that route. Permission failures and missing snapshots are inconclusive.
+    static int effectiveRoutes(int routes,int sources,boolean confirmedNoV6) {
+        if(confirmedNoV6 && (routes & 1)!=0 && sources==1)return routes & ~2;
+        return routes;
+    }
+    static final class View {
+        final String transport;
+        final int ready, policy;
+        final boolean checking;
+        View(String name,int routes,int sources,int local,boolean checking) {
+            this.transport=name;
+            this.ready=classify(routes,sources,local);
+            this.policy=LinkFamily.policy(routes,sources,local);
+            this.checking=checking;
+        }
+        String describe(int verified) {
+            String name=transport.isEmpty()?"":transport+" · ";
+            if(ready==3)return name+"双栈 IPv4 + IPv6";
+            if(ready!=0 && policy==ready && (verified & ~ready)==0)
+                return name+family(ready)+" 单栈";
+            if(verified==3)return name+"IPv4 + IPv6 已连通";
+            if(verified!=0)return name+family(verified)+" 已连通";
+            if(ready!=0)return name+family(ready)+" 可用";
+            return name+(checking?"检测中":"暂无链路信息");
+        }
+    }
+    static String family(int mask) {
+        switch(mask) {
+            case 1:return "IPv4";
+            case 2:return "IPv6";
+            case 3:return "IPv4 + IPv6";
+            default:return "";
+        }
+    }
+    static String connection(String node,int active,int last) {
+        if("DIRECT".equals(node))return "直连";
+        if("REJECT".equals(node))return "已拦截";
+        if(active!=0)return family(active);
+        if(last!=0)return "空闲 · 上次 "+family(last);
+        return "等待应用访问";
     }
     static String strategy(String name) {
         switch (name) {
@@ -37,14 +82,6 @@ final class LinkFamily {
             case "ipv6_only": return "仅 IPv6";
             case "ipv4_only": return "仅 IPv4";
             default: return "自动";
-        }
-    }
-    static String label(int mask) {
-        switch (mask) {
-            case 1: return "IPv4";
-            case 2: return "IPv6";
-            case 3: return "双栈 IPv4 + IPv6";
-            default: return "待确认";
         }
     }
     private LinkFamily() {}

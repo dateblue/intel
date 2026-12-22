@@ -67,4 +67,16 @@ for file,side in [('client','outbounds'),('server','inbounds')]:
     account=n if file=='client' else n['users'][0]
     assert n['transport']['vision_inner_tls'] is True and account['flow']=='xtls-rprx-vision' and n['tls']['reality']['enabled']
 assert 'scripts/loopback.py' in ci and 'sb-vision' in (root/'scripts'/'loopback.py').read_text(encoding='utf8')
+# Fail before the platform matrix starts if the Java/native bridge diverges.
+import re
+mobile=root/'android/src/net/sbx/rust'
+vpn=(mobile/'Vpn.java').read_text(encoding='utf-8')
+jni=(root/'src/android.rs').read_text(encoding='utf-8')
+declared=set(re.findall(r'\bnative\s+\w+\s+(\w+)\s*\(',vpn))
+exported=set(re.findall(r'fn Java_net_sbx_rust_Vpn_(\w+)\s*\(',jni))
+assert declared==exported and 'panelStatus' in exported and 'lastPeer' not in exported
+for method in exported:
+    assert method in apk
+assert 'NET_CAPABILITY_NOT_VPN' in (mobile/'Monitor.java').read_text(encoding='utf-8')
+assert 'pub(crate) async fn race<' in (root/'vendor/clash-lib/src/proxy/utils/family_race.rs').read_text(encoding='utf-8')
 print('R2.5 source audit passed')

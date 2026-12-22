@@ -70,6 +70,15 @@ impl Debug for Dispatcher {
     }
 }
 
+#[cfg(target_os="android")]
+fn panel_mode(mode:RunMode) {
+    crate::dashboard::mode(match mode {
+        RunMode::Rule => None,
+        RunMode::Global => Some("GLOBAL"),
+        RunMode::Direct => Some("DIRECT"),
+    });
+}
+
 impl Dispatcher {
     pub fn new(
         outbound_manager: ThreadSafeOutboundManager,
@@ -80,6 +89,8 @@ impl Dispatcher {
         tcp_buffer_size: Option<usize>,
         default_interface: SharedOutboundInterface,
     ) -> Self {
+        #[cfg(target_os="android")]
+        panel_mode(mode);
         Self {
             default_interface,
             outbound_manager,
@@ -101,6 +112,8 @@ impl Dispatcher {
         info!("run mode switched to {}", mode);
 
         mode.store(&self.mode);
+        #[cfg(target_os="android")]
+        panel_mode(mode);
     }
 
     pub fn get_mode(&self) -> RunMode {
@@ -190,12 +203,18 @@ impl Dispatcher {
         if original_ip.is_some() {
             sess.destination = dest.clone();
         }
-        match handler
-            .connect_stream(&sess, self.resolver.clone())
-            .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
-            .await
-        {
+        let dial = handler.connect_stream(&sess, self.resolver.clone())
+            .instrument(info_span!("connect_stream", outbound_name = outbound_name,));
+        #[cfg(target_os="android")]
+        let (result,sample) = crate::dashboard::measure(dial).await;
+        #[cfg(not(target_os="android"))]
+        let result = dial.await;
+        match result {
             Ok(rhs) => {
+                #[cfg(target_os="android")]
+                let _usage = crate::dashboard::track(
+                    sess.typ == crate::session::Type::Tun,
+                    crate::proxy::utils::quic_dial::epoch(), &rhs.chain, sample);
                 debug!("remote connection established {}", sess);
                 let (tracker, closed) = Tracker::new(
                     rhs.chain,
@@ -691,7 +710,12 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    let outbound = match handler.connect_datagram(&sess, resolver).await {
+    let dial = handler.connect_datagram(&sess, resolver);
+    #[cfg(target_os="android")]
+    let (result,sample) = crate::dashboard::measure(dial).await;
+    #[cfg(not(target_os="android"))]
+    let result = dial.await;
+    let outbound = match result {
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
@@ -702,6 +726,10 @@ async fn connect_udp_association(
             return;
         }
     };
+    #[cfg(target_os="android")]
+    let _usage = crate::dashboard::track(
+        sess.typ == crate::session::Type::Tun,
+        crate::proxy::utils::quic_dial::epoch(), &outbound.chain, sample);
     debug!("{} outbound datagram connected", sess);
 
     let rule = rule

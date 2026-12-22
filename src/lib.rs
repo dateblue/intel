@@ -120,6 +120,8 @@ pub fn launch(
     }
     #[cfg(target_os = "linux")]
     let hy2_redirects = plan.hy2_redirects;
+    #[cfg(target_os = "android")]
+    clash_lib::sb_dns::configure_panel(&plan.runtime);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("sb-rust")

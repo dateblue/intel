@@ -355,6 +355,8 @@ pub(crate) async fn create_components(
                 };
                 let mask = *signal.borrow_and_update();
                 resolver.update_link(mask);
+                // Android has already advanced the epoch in its JNI callback.
+                #[cfg(not(target_os="android"))]
                 crate::proxy::utils::quic_dial::link_changed();
                 resolver.clear_cache().await;
                 resolver.reset_connections().await;

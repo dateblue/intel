@@ -18,7 +18,7 @@ pub extern "system" fn Java_net_sbx_rust_Vpn_prepareCore(_: *mut JNIEnv, _: jcla
     }
     ANDROID_ACTIVATED.store(false, std::sync::atomic::Ordering::Release);
     #[cfg(target_os="android")]
-    clash_lib::sb_dns::start_session();
+    clash_lib::sb_dns::advance_link();
     *slot = Some(CancellationToken::new());
     0
 }
@@ -77,16 +77,20 @@ pub fn network_events() -> tokio::sync::watch::Receiver<u8> {
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_net_sbx_rust_Vpn_networkChanged(_: *mut JNIEnv, _: jclass, mask: jint) {
     if (0..=3).contains(&mask) {
+        // Invalidate display samples and cached QUIC dials before Java
+        // publishes the new link, even while the DNS worker is busy.
+        #[cfg(target_os="android")]
+        clash_lib::sb_dns::advance_link();
         NETWORK.send_replace(mask as u8);
     }
 }
 
 #[cfg(target_os="android")]
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_lastPeer(
+pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_panelStatus(
     env:*mut JNIEnv, _:jclass,
 ) -> jni_sys::jstring {
-    let peer=clash_lib::sb_dns::last_peer();
+    let peer=clash_lib::sb_dns::panel_status();
     if env.is_null() || peer.is_empty() {return std::ptr::null_mut();}
     let data:Vec<u16>=peer.encode_utf16().collect();
     // SAFETY: Called by the JVM on the invoking thread. NewString copies

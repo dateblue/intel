@@ -211,7 +211,10 @@ impl Handler {
             }
         };
         anyhow::ensure!(stamp == crate::proxy::utils::quic_dial::epoch(),"uplink changed during HY2 authentication");
+        #[cfg(not(target_os="android"))]
         crate::app::dns::sb::peer_ready(stamp,&self.opts.name,peer);
+        #[cfg(target_os="android")]
+        let _ = peer;
         Ok(value)
     }
 
@@ -482,8 +485,14 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
+        #[cfg(target_os="android")]
+        let epoch = crate::proxy::utils::quic_dial::epoch();
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
+        #[cfg(target_os="android")]
+        let actual_peer = authed_conn.conn.remote_address();
         let hy_stream = authed_conn.connect_tcp(sess).await?;
+        #[cfg(target_os="android")]
+        crate::app::dns::sb::peer_ready(epoch,self.name(),actual_peer);
         Ok(Connected::new(hy_stream, self.name()))
     }
 
@@ -493,11 +502,17 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
+        #[cfg(target_os="android")]
+        let epoch = crate::proxy::utils::quic_dial::epoch();
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
+        #[cfg(target_os="android")]
+        let actual_peer = authed_conn.conn.remote_address();
         let next_session_id = self
             .next_session_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
+        #[cfg(target_os="android")]
+        crate::app::dns::sb::peer_ready(epoch,self.name(),actual_peer);
         Ok(Connected::new(Box::new(hy_datagram), self.name()))
     }
 

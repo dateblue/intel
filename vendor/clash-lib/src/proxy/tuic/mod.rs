@@ -419,9 +419,14 @@ impl Handler {
             let io=FramedDatagram::new(connection.io,LengthPacketCodec::new(sess.destination.clone(),EmptyPacket::Deliver),"tuic-uot");
             return Ok(proxy::Connected::new(Box::new(io),self.name()));
         }
-        let Connected { outbound, lease, stamp, .. } = self.get_outbound(sess, &resolver).await?;
+        let active = self.get_outbound(sess, &resolver).await?;
+        #[cfg(target_os="android")]
+        let peer = active.peer;
+        let Connected { outbound, lease, stamp, .. } = active;
         anyhow::ensure!(stamp==crate::proxy::utils::quic_dial::epoch(),"TUIC association belongs to old network");
         let quic_udp = datagram::new_datagram(outbound, lease.0.clone(), sess);
+        #[cfg(target_os="android")]
+        crate::app::dns::sb::peer_ready(stamp,self.name(),peer);
         Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }
 }

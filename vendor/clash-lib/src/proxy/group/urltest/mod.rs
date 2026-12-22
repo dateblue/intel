@@ -247,6 +247,8 @@ impl Handler {
     ) -> Self {
         // Stored as an empty name after a return to automatic.
         let selected = selected.filter(|name| !name.is_empty());
+        #[cfg(target_os = "android")]
+        crate::dashboard::selected(&group.name, selected.as_deref().unwrap_or(""));
         Self {
             group,
             base_tolerance: tolerance,
@@ -300,6 +302,8 @@ impl Handler {
             self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if current.as_deref() != Some(name) {
             *current = Some(name.to_owned());
+            #[cfg(target_os = "android")]
+            crate::dashboard::selected(&self.group.name, name);
         }
     }
 
