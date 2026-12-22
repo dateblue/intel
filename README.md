@@ -1,18 +1,18 @@
-# sb-rust R2.4 · SB-XHTTP Vision、HY2 端口跳跃与 Gecko
+# sb-rust R2.5 · 双栈接入和单流传输
 
-内部版本为 5.2.0-preview.2.4。基于 R2.3，原配置保持原模式。两端开启新功能前先读 [R2.4 配置与验收](docs/R2.4.md)。本包为待远程构建的源码。
+内核版本 2.5.0，Android 显示 R2.5。基于 R2.4，适用原来的客户端和服务端 JSON。请先看 [R2.5 变更、验收与回退](docs/R2.5.md)。本包仅含待远程构建的源码。原有 [Vision、Gecko 和跳端口说明](docs/R2.4.md) 继续适用。
 
 - SB-XHTTP 单流直连可启用配套的 flow 和 vision_inner_tls。支持双向 Vision 帧与符合条件时的内层切换。外层始终保留 REALITY 和 HTTP/2。需要本版两端，ENC CDN 继续独立使用。
 - HY2 支持固定端口、端口跳跃、双端 Gecko 和无混淆模式。Linux 可选 listen_ports。已有外部映射时不要同时启用它。
 - 保留 HY2 Brutal、TUIC v5 BBRv3、TUN、DNS、分流、Yacd 和 Android 应用选择。未修改系统启动脚本或服务。
 - 此包不带任何用户配置。请只推送源码，将私有配置保留在仓库外。
 
-## 从 R2.3 升级
+## 从 R2.4 升级
 
 保留上版程序、APK 和私有 JSON。通过下文 PowerShell 命令推送，等待 GitHub Actions 的构建与测试结果。Windows、ImmortalWrt、Android、KR 各自保留原有配置。手机先断开 VPN，用相同签名的新版覆盖安装。若一直使用外部旧 Yacd，请把本版的 `yacd` 目录内容同步到配置指向的专用目录。无需清空其他配置或缓存。
 
 1. 先用原域名节点复测。在 IPv4 单栈 Wi-Fi 上确认手机显示的底层网络，分别实测 HY2 和 TUIC，再切换到双栈 Wi-Fi 或移动数据重复验证。数字 IPv4 诊断节点只用作对照。
-2. 如需备用线路，客户端与 Linux 服务端均使用 R2.4，按 [ENC CDN 配置与验收](docs/CDN.md) 添加独立入口和节点。两端原有直连参数不动。
+2. 如需备用线路，客户端与 Linux 服务端均使用 R2.5，按 [ENC CDN 配置与验收](docs/CDN.md) 添加独立入口和节点。两端原有直连参数不动。
 3. 仍使用原 APK 应用 ID、图标、签名变量、应用分流和退出操作。见 [手机说明](docs/ANDROID.md)。Yacd 保留服务工作线程的单次注册策略。见 [面板与访问控制](docs/POLICY.md#yacd)。
 
 ## 沿用的 R2.3 功能
@@ -46,7 +46,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R24-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R25-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

@@ -87,7 +87,9 @@ impl EnhancedResolver {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
         let hosts = cfg.hosts.map(Arc::new);
 
+        #[allow(unused_mut)]
         let mut family = cfg.sb.as_ref().map_or(0, |p| p.family);
+        #[cfg(not(any(target_os="linux",windows,target_os="android")))]
         if let (Some(spec), Some(handle)) = (&cfg.sb, &interface)
             && let Some(n) = handle.read().await.as_ref()
             && !n.name.eq_ignore_ascii_case(&spec.tun_name)

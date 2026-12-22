@@ -17,7 +17,18 @@ public final class FilterActivity extends Activity {
     private final ExecutorService loader=Executors.newSingleThreadExecutor();
     private final List<Entry> all=new ArrayList<>(), shown=new ArrayList<>();
     private Ui ui;
-    private TextView help,count,save,empty;
+    private TextView help,count,save,empty,addBrowser;
+    private Entry browser;
+    private String defaultBrowser(PackageManager pm){
+        try{
+            android.content.Intent intent=new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                android.net.Uri.parse("https://example.invalid/")).addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+            ResolveInfo r=pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            if(r!=null && r.activityInfo!=null && !"android".equals(r.activityInfo.packageName))
+                return r.activityInfo.packageName;
+        }catch(RuntimeException ignored){}
+        return "";
+    }
     private final TextView[] tabs=new TextView[3];
     private CheckBox system;
     private EditText search;
@@ -71,6 +82,10 @@ public final class FilterActivity extends Activity {
             modes.addView(tabs[i],ui.stretch());
         }
         ui.item(top,modes,0);help=ui.label("",13,ui.sub,false);ui.item(top,help,10);
+        addBrowser=ui.button("",ui.tint,ui.accent,()->{
+            if(mode==1 && browser!=null){only.add(browser.pkg);refresh();}
+        });
+        addBrowser.setTextSize(13);ui.item(top,addBrowser,6);
         search=new EditText(this);
         search.setHint("搜索应用名或包名");search.setTextSize(15);search.setSingleLine();
         search.setTextColor(ui.text);search.setHintTextColor(ui.sub);
@@ -136,11 +151,13 @@ public final class FilterActivity extends Activity {
                 entries.add(new Entry(name,app.packageName,(app.flags&ApplicationInfo.FLAG_SYSTEM)!=0,false));
                 missing.remove(app.packageName);
             }
+            String browserId=defaultBrowser(pm);
             Collator collator=Collator.getInstance();
             entries.sort((a,b)->collator.compare(a.name,b.name));
             for(String name:missing)entries.add(0,new Entry("不可用 · 点击移除",name,false,true));
             runOnUiThread(()->{
                 if(isDestroyed()||isFinishing())return;
+                for(Entry item:entries)if(!item.missing && item.pkg.equals(browserId))browser=item;
                 all.addAll(entries);ready=true;refresh();
             });
         }catch(RuntimeException failure){
@@ -155,7 +172,10 @@ public final class FilterActivity extends Activity {
         if(mode<0||mode>2)mode=AppPolicy.ALL;
         boolean editing=mode!=AppPolicy.ALL;
         if(editing)loadIfNeeded();
-        help.setText(HINTS[mode]);search.setEnabled(editing);system.setEnabled(editing);
+        boolean offer=mode==1 && browser!=null && !only.contains(browser.pkg);
+        addBrowser.setVisibility(offer?View.VISIBLE:View.GONE);
+        if(offer)addBrowser.setText("外部链接也需浏览器代理 · 加入 "+browser.name);
+        help.setText(mode==1? "新闻等应用可能用外部浏览器打开链接，请按需勾选实际使用的浏览器。":HINTS[mode]);search.setEnabled(editing);system.setEnabled(editing);
         for(int i=0;i<tabs.length;i++){
             TextView tab=tabs[i];
             tab.setSelected(mode==i);

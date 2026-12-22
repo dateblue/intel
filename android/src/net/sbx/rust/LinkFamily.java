@@ -20,15 +20,30 @@ final class LinkFamily {
         return 2;
     }
     static int mask(int routes, int sources) {
-        // Unknown is intentionally distinct from an IPv4-only result. Let
-        // the application race when the OS provides incomplete information.
-        return routes & sources & 3;
+        return classify(routes, sources, 0);
+    }
+    // A route and source must agree. A socket bound to the physical Network
+    // can also demonstrate local routing when LinkProperties omits an entry.
+    // Neither is proof that a particular remote host will answer.
+    static int classify(int routes, int sources, int local) {
+        int usable = ((routes & sources) | local) & 3;
+        int evidence = (routes | sources | local) & 3;
+        return usable == evidence ? usable : 0;
+    }
+    static String strategy(String name) {
+        switch (name) {
+            case "prefer_ipv6": return "IPv6 优先";
+            case "prefer_ipv4": return "IPv4 优先";
+            case "ipv6_only": return "仅 IPv6";
+            case "ipv4_only": return "仅 IPv4";
+            default: return "自动";
+        }
     }
     static String label(int mask) {
         switch (mask) {
             case 1: return "IPv4";
             case 2: return "IPv6";
-            case 3: return "双栈";
+            case 3: return "双栈 IPv4 + IPv6";
             default: return "待确认";
         }
     }

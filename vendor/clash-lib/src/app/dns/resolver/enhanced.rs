@@ -473,6 +473,17 @@ impl ClashResolver for EnhancedResolver {
     fn sb_plan(&self) -> Option<&crate::dns::sb::Plan> {
         Some(&self.ordered.as_ref()?.plan)
     }
+    async fn peer_ip(&self, host: &str, v6: bool, strict: bool) -> anyhow::Result<Option<net::IpAddr>> {
+        if !strict && matches!((self.native(),v6), (1,true) | (2,false)) {
+            return Ok(None);
+        }
+        if let Some(ips) = self.hosts_entry(host) {
+            return Ok(ips.iter().copied().find(|ip|ip.is_ipv6()==v6));
+        }
+        let ty = if v6 {rr::RecordType::AAAA} else {rr::RecordType::A};
+        let ips = self.lookup_ip(host,ty).await?;
+        Ok(ips.into_iter().filter(|ip|ip.is_ipv6()==v6).choose(&mut rand::rng()))
+    }
     async fn route_lookup(&self, host: &str, r: &crate::dns::sb::Resolve) -> Option<net::IpAddr> {
         let o = self.ordered.as_ref()?;
         let mut types = match r.strategy.as_str() {
@@ -482,7 +493,7 @@ impl ClashResolver for EnhancedResolver {
             _ => vec![rr::RecordType::A, rr::RecordType::AAAA],
         };
         types.retain(|ty| {
-            !matches!(
+            matches!(r.strategy.as_str(),"ipv4_only"|"ipv6_only") || !matches!(
                 (self.native(), *ty),
                 (1, rr::RecordType::AAAA) | (2, rr::RecordType::A)
             )

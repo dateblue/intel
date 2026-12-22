@@ -1,6 +1,6 @@
 [package]
 name = "sb-rust"
-version = "5.2.0-preview.2.4"
+version = "2.5.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 default-run = "sb-rust"

@@ -17,6 +17,8 @@ pub extern "system" fn Java_net_sbx_rust_Vpn_prepareCore(_: *mut JNIEnv, _: jcla
         return -1;
     }
     ANDROID_ACTIVATED.store(false, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os="android")]
+    clash_lib::sb_dns::start_session();
     *slot = Some(CancellationToken::new());
     0
 }
@@ -77,6 +79,19 @@ pub extern "system" fn Java_net_sbx_rust_Vpn_networkChanged(_: *mut JNIEnv, _: j
     if (0..=3).contains(&mask) {
         NETWORK.send_replace(mask as u8);
     }
+}
+
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_lastPeer(
+    env:*mut JNIEnv, _:jclass,
+) -> jni_sys::jstring {
+    let peer=clash_lib::sb_dns::last_peer();
+    if env.is_null() || peer.is_empty() {return std::ptr::null_mut();}
+    let data:Vec<u16>=peer.encode_utf16().collect();
+    // SAFETY: Called by the JVM on the invoking thread. NewString copies
+    // the bounded UTF-16 buffer before returning a local reference.
+    unsafe { ((**env).v1_2.NewString)(env, data.as_ptr(), data.len() as jint) }
 }
 
 unsafe fn copy_bytes(env: *mut JNIEnv, data: jbyteArray) -> Result<Vec<u8>> {

@@ -18,6 +18,7 @@ use crate::{
 struct HopState {
     prev_conn: Option<Arc<dyn AsyncUdpSocket>>,
     prev_retire_at: Instant,
+    active_first: bool,
     cur_conn: Arc<dyn AsyncUdpSocket>,
     next_hop_at: Instant,
     // A caller is creating the next socket; others keep the current one.
@@ -125,6 +126,7 @@ impl UdpHop {
             cur_port,
             recv_waker: None,
             send_waker: None,
+            active_first: true,
         };
 
         Ok(Self {
@@ -157,6 +159,7 @@ impl UdpHop {
             cur_port,
             recv_waker: None,
             send_waker: None,
+            active_first: true,
         };
 
         Self {
@@ -263,6 +266,7 @@ impl UdpHop {
                 let drain_duration =
                     std::cmp::min(self.interval, Duration::from_secs(10));
                 state.prev_retire_at = now + drain_duration;
+                state.active_first = true;
                 state.cur_conn = new_conn;
                 state.cur_port = new_port;
                 // new() checked the interval fits; never panic here.
@@ -354,50 +358,47 @@ impl AsyncUdpSocket for UdpHop {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let (prev_conn, cur_conn) = {
+        let (prev_conn, cur_conn, active_first) = {
             let mut state = self.state.lock().unwrap();
             let now = Instant::now();
             if state.prev_conn.is_some() && now >= state.prev_retire_at {
                 state.prev_conn = None;
             }
-            state.recv_waker = Some(cx.waker().clone());
-            (state.prev_conn.clone(), state.cur_conn.clone())
+            if state.recv_waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+                state.recv_waker = Some(cx.waker().clone());
+            }
+            let active_first=state.active_first;
+            if state.prev_conn.is_some(){ state.active_first = !active_first; }
+            (state.prev_conn.clone(), state.cur_conn.clone(), active_first)
         };
 
         let orig_port = self.server_addr.port();
 
-        // 1. If we have a draining previous socket, poll it for in-flight
-        //    packets
-        if let Some(ref prev) = prev_conn {
-            match prev.poll_recv(cx, bufs, meta) {
-                Poll::Ready(Ok(n)) if n > 0 => {
-                    for m in &mut meta[..n] {
-                        m.addr.set_port(orig_port);
-                    }
+        // Alternate which socket is polled first while the previous hop
+        // drains. Sustained traffic on either socket cannot starve the other.
+        for old in [!active_first,active_first] {
+            let socket=if old {
+                let Some(ref prev)=prev_conn else {continue};
+                prev
+            } else { &cur_conn };
+            match socket.poll_recv(cx,bufs,meta) {
+                Poll::Ready(Ok(n)) if n>0 => {
+                    for m in &mut meta[..n] { m.addr.set_port(orig_port); }
                     return Poll::Ready(Ok(n));
                 }
-                Poll::Ready(Err(e)) => {
-                    tracing::trace!("hysteria2 prev socket poll_recv err: {}", e);
-                    let mut state = self.state.lock().unwrap();
-                    if state.prev_conn.as_ref().is_some_and(|old| Arc::ptr_eq(old, prev)) {
-                        state.prev_conn = None;
+                Poll::Ready(Err(e)) if old => {
+                    tracing::trace!("HY2 previous socket receive: {}",e);
+                    let mut state=self.state.lock().unwrap();
+                    if state.prev_conn.as_ref().is_some_and(|v|Arc::ptr_eq(v,socket)) {
+                        state.prev_conn=None;
                     }
                 }
-                Poll::Ready(Ok(_)) | Poll::Pending => {}
+                Poll::Ready(Err(e))=>return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(_))=>cx.waker().wake_by_ref(),
+                Poll::Pending=>{}
             }
         }
-
-        // 2. Poll the active current socket
-        match cur_conn.poll_recv(cx, bufs, meta) {
-            Poll::Ready(Ok(n)) => {
-                for m in &mut meta[..n] {
-                    m.addr.set_port(orig_port);
-                }
-                Poll::Ready(Ok(n))
-            }
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-        }
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

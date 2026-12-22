@@ -222,6 +222,14 @@ impl EnhancedResolver {
             if name.eq_ignore_ascii_case(&o.plan.tun_name) {
                 return;
             }
+            // Android gets link events directly from VpnService.
+            if o.plan.events.is_some() { return; }
+            #[cfg(any(target_os="linux",windows))]
+            let next = {
+                let _ = (v4,v6);
+                sb::current_family(&o.plan.tun_name)
+            };
+            #[cfg(not(any(target_os="linux",windows)))]
             let next = sb::family(name, &o.plan.tun_name, v4, v6);
             if self.link.swap(next, Relaxed) != next {
                 o.clear();

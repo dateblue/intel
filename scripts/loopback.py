@@ -95,7 +95,7 @@ def run(exe,mode,skip_udp=False):
         echo=serve(st,Echo);udp=serve(st,UDP);cover=serve(st,Cover)
         server=json.loads((ROOT/'examples/server.json').read_text())
         client=json.loads((ROOT/'examples/client.json').read_text())
-        idx={'sb':0,'sb-vision':0,'cdn':0,'cdn-auto':0,'hy2':1,'hy2-gecko':1,'hy2-dual':1,'tuic':2,'tuic-dual':2,'tuic-native':2}[mode]
+        idx={'sb':0,'sb-vision':0,'sb-dual':0,'cdn':0,'cdn-auto':0,'hy2':1,'hy2-gecko':1,'hy2-dual':1,'tuic':2,'tuic-dual':2,'tuic-native':2}[mode]
         srv=server['inbounds'][idx];node=client['outbounds'][idx]
         tunnel=port(idx!=0);ctl=port();local=port()
         srv.update(listen=H,listen_port=tunnel);node.update(server=H,server_port=tunnel,tag=mode)
@@ -232,11 +232,11 @@ def run(exe,mode,skip_udp=False):
         else:raise AssertionError('traffic survived removal of the selected relay')
         print('PASS',mode,flush=True)
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','hy2-gecko','tuic','sb','sb-vision','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('exe');ap.add_argument('--mode',choices=['hy2','hy2-gecko','tuic','sb','sb-dual','sb-vision','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']);ap.add_argument('--skip-udp',action='store_true');a=ap.parse_args()
     exe=str(pathlib.Path(a.exe).resolve())
     with tempfile.TemporaryDirectory() as tmp,contextlib.chdir(tmp):
         certs()
-        for mode in ([a.mode] if a.mode else ['sb','sb-vision','hy2','hy2-gecko','tuic','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']):
+        for mode in ([a.mode] if a.mode else ['sb','sb-dual','sb-vision','hy2','hy2-gecko','tuic','tuic-native','hy2-dual','tuic-dual','cdn','cdn-auto']):
             try:run(exe,mode,a.skip_udp)
             except Exception:
                 for f in pathlib.Path('.').glob('*.log'):

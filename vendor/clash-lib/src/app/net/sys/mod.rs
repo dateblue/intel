@@ -42,6 +42,8 @@ pub(crate) mod netlink {
     pub(crate) use super::linux::{dump_messages, transact};
 }
 
+#[cfg(any(target_os="linux",windows))]
+pub(crate) use platform::for_family;
 pub use platform::{
     EventSource, carries_outbound, default_interface, route_interface,
 };

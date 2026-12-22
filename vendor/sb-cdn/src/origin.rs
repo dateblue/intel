@@ -174,13 +174,23 @@ impl Origin {
             if num!=seq.to_string() || seq==u64::MAX || parts.next().is_some(){return answer(res,400)}
             let session={lock(&self.table).get(id).cloned()};
             let Some(session)=session else{return answer(res,409)};
+            // Reject an impossible sequence before reserving a body buffer.
+            // push() verifies the window again after the await.
+            {
+                let q=lock(&session.queue);
+                if q.closed || seq.saturating_sub(q.next)>=WINDOW {return answer(res,409)}
+            }
             let Ok(_slot)=self.readers.try_acquire() else{return answer(res,429)};
             let Ok(_one)=session.readers.try_acquire() else{return answer(res,429)};
             let data=match timeout(REQUEST,body(req.into_body())).await{
                 Ok(Ok(buf))=>buf,Ok(Err(_))=>return answer(res,400),Err(_)=>return answer(res,503),
             };
-            let status=lock(&session.queue).push(seq,data);
-            if status==204 {session.wake.notify_one()}
+            let (status,wake)={
+                let mut queue=lock(&session.queue);
+                let deliver=seq==queue.next && !queue.pending.contains_key(&seq);
+                (queue.push(seq,data),deliver)
+            };
+            if status==204 && wake {session.wake.notify_one()}
             return answer(res,status);
         }
         if req.method()!=http::Method::GET || action!="down" || parts.next().is_some() {
@@ -217,8 +227,13 @@ impl Origin {
                     },
                     _=tokio::time::sleep(PULSE)=>0,
                 };
-                buf[..4].copy_from_slice(&(n as u32).to_be_bytes());
-                timeout(STALL,send(&mut tx,Bytes::copy_from_slice(&buf[..4+n]),false)).await??;
+                let packet=if n==0 {
+                    Bytes::from_static(&[0,0,0,0])
+                } else {
+                    buf[..4].copy_from_slice(&(n as u32).to_be_bytes());
+                    Bytes::copy_from_slice(&buf[..4+n])
+                };
+                timeout(STALL,send(&mut tx,packet,false)).await??;
             }
             Ok::<_,anyhow::Error>(())
         };

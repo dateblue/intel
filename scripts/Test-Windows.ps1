@@ -4,6 +4,7 @@ param(
     [ValidateRange(1,65535)][int]$PanelPort = 9090,
     [ipaddress]$TunAddress = '172.18.0.1',
     [ipaddress]$TunDns = '172.18.0.2',
+    [string]$TunAlias = 'sing-box',
     [switch]$Stopped,
     [switch]$Offline
 )
@@ -13,7 +14,11 @@ $proc = @(Get-Process -Name 'sb-rust' -ErrorAction SilentlyContinue)
 $tun = @(Get-NetIPAddress -IPAddress ($TunAddress.ToString()) -ErrorAction SilentlyContinue)
 Write-Output ('sb-rust processes: {0}    interfaces with expected TUN address: {1}' -f $proc.Count,$tun.Count)
 if ($Stopped) {
-    if ($proc.Count -or $tun.Count) {
+    $left = @(Get-NetRoute -InterfaceAlias $TunAlias -ErrorAction SilentlyContinue | Where-Object {
+        $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')
+    })
+    Write-Output ('Remaining TUN default/split routes: {0}' -f $left.Count)
+    if ($proc.Count -or $tun.Count -or $left.Count) {
         Write-Output 'Process or interface still present. Check again after shutdown has completed.'
     } else {
         Write-Output 'Process and expected TUN address absent. Check normal browsing after disconnect.'
@@ -25,6 +30,14 @@ if ($proc.Count -ne 1 -or $tun.Count -ne 1) {
     return
 }
 $idx = $tun[0].InterfaceIndex
+$outside = @(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -ne $idx })
+$under4 = @($outside | Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' })
+$under6 = @($outside | Where-Object { $_.DestinationPrefix -eq '::/0' })
+Write-Output ('Default routes outside this TUN: IPv4={0} IPv6={1}' -f $under4.Count,$under6.Count)
+$tcp = @(Get-NetTCPConnection -OwningProcess ($proc[0].Id) -State Established -ErrorAction SilentlyContinue |
+    Where-Object { $_.RemoteAddress -notin @('127.0.0.1','::1','::ffff:127.0.0.1') })
+$tcp6 = @($tcp | Where-Object { $_.RemoteAddress -like '*:*' -and $_.RemoteAddress -notlike '::ffff:*' })
+Write-Output ('Non-loopback TCP sessions, all roles: IPv4={0} IPv6={1}' -f ($tcp.Count - $tcp6.Count),$tcp6.Count)
 $dnsRecords = @(Get-DnsClientServerAddress -InterfaceIndex $idx -ErrorAction SilentlyContinue)
 $assigned = @($dnsRecords | ForEach-Object { $_.ServerAddresses })
 Write-Output ('TUN DNS assigned: {0}' -f ($assigned -contains $TunDns.ToString()))

@@ -50,10 +50,17 @@ impl Reassembler {
     fn sweep(&mut self, now: Instant) {
         if now < self.sweep_at { return; }
         self.sweep_at = now + Duration::from_secs(1);
-        let expired: Vec<_> = self.entries.iter()
-            .filter_map(|(key, a)| (now >= a.expires).then_some(*key))
-            .collect();
-        for key in expired { self.remove(key); }
+        // Rebuild accounting in place without a second temporary list of
+        // expired IDs or another hash lookup for every removal.
+        let counts=&mut self.per_peer;
+        self.entries.retain(|key,a|{
+            if now<a.expires {return true;}
+            if let Some(n)=counts.get_mut(&key.0) {
+                *n-=1;
+                if *n==0 {counts.remove(&key.0);}
+            }
+            false
+        });
     }
 
     pub(super) fn insert(

@@ -67,6 +67,12 @@ pub trait ClashResolver: Sync + Send {
     fn sb_plan(&self) -> Option<&sb::Plan> {
         None
     }
+    // Resolve a server address using its real, non-proxied upstream.
+    // Strict per-peer choices may differ from the client-facing DNS policy.
+    async fn peer_ip(&self, host: &str, v6: bool, _strict: bool) -> anyhow::Result<Option<std::net::IpAddr>> {
+        if v6 { Ok(self.resolve_v6(host, false).await?.map(std::net::IpAddr::V6)) }
+        else { Ok(self.resolve_v4(host, false).await?.map(std::net::IpAddr::V4)) }
+    }
     async fn route_lookup(&self, _host: &str, _r: &sb::Resolve) -> Option<std::net::IpAddr> {
         None
     }

@@ -93,41 +93,103 @@ public final class Vpn extends VpnService {
     private volatile boolean done;
     private final Handler main=new Handler(android.os.Looper.getMainLooper());
     private boolean closing(){return done || owned!=sessions.id() || sessions.stopping();}
-    private static int families(LinkProperties links){
+    static volatile String networkType="", dnsPolicy="";
+    static native String lastPeer();
+    // No DNS lookups, packets or reachability pings. Ask the kernel which
+    // source it would pick on this specific non-VPN network.
+    private static int localSource(Network n, String literal) {
+        try (DatagramSocket s=new DatagramSocket(null)) {
+            n.bindSocket(s);
+            s.connect(new InetSocketAddress(InetAddress.getByName(literal),443));
+            return LinkFamily.source(s.getLocalAddress(),0);
+        } catch (IOException | RuntimeException ignored) { return 0; }
+    }
+    private static int families(Network n,LinkProperties links) {
         if(links==null)return 0;
-        int mask=0;
+        int routes=0,sources=0;
         for(RouteInfo r:links.getRoutes()){
             if(!r.isDefaultRoute())continue;
-            if(r.getDestination().getAddress() instanceof Inet6Address)mask|=2;
-            else mask|=1;
+            if(android.os.Build.VERSION.SDK_INT>=33 && r.getType()!=RouteInfo.RTN_UNICAST)continue;
+            routes|=r.getDestination().getAddress() instanceof Inet6Address?2:1;
         }
-        int sources=0;
-        for(LinkAddress a:links.getLinkAddresses())
-            sources |= LinkFamily.source(a.getAddress(), a.getFlags());
-        return LinkFamily.mask(mask,sources);
+        for(LinkAddress addr:links.getLinkAddresses())
+            sources|=LinkFamily.source(addr.getAddress(),addr.getFlags());
+        int local=0;
+        if((routes & sources & 2)==0) local|=localSource(n,"2606:4700:4700::1111") & 2;
+        if((routes & sources & 1)==0) local|=localSource(n,"1.1.1.1") & 1;
+        return LinkFamily.classify(routes,sources,local);
     }
-    // The app UID is outside this VPN, so its default network is the uplink.
-    private final ConnectivityManager.NetworkCallback upstream=new ConnectivityManager.NetworkCallback(){
-        private Network selected;
-        private String signature="";
+    // One monitor per VPN session. All callbacks and delayed snapshots share
+    // a worker looper. An old callback cannot write into a later VPN session.
+    private final class Monitor extends ConnectivityManager.NetworkCallback {
+        final ConnectivityManager cm;
+        final Handler worker;
+        final long id;
+        Network current;
+        String signature="";
+        int retries;
+        final Runnable recheck=()->inspect(null);
+        Monitor(ConnectivityManager cm,Handler worker,long id){
+            this.cm=cm;this.worker=worker;this.id=id;
+        }
+        boolean expired(){return owned!=id || closing();}
         @Override public void onAvailable(Network n){
-            if(!closing()){
-                if(selected!=null && !n.equals(selected)) publishLink(0);
-                selected=n;signature="";
+            if(expired())return;
+            worker.removeCallbacks(recheck);
+            if(!n.equals(current)){
+                current=n;signature="";networkType="";publishLink(0);
             }
+            retries=0;
+            worker.postDelayed(recheck,300);
         }
         @Override public void onLinkPropertiesChanged(Network n,LinkProperties lp){
-            if(closing()||!n.equals(selected))return;
-            String key=n+"/"+lp.getInterfaceName()+"/"+lp.getLinkAddresses()+"/"+lp.getRoutes()+"/"+families(lp);
-            if(!key.equals(signature)){
-                signature=key;
-                publishLink(families(lp));
+            if(expired() || !n.equals(current))return;
+            retries=0;inspect(lp);
+        }
+        @Override public void onCapabilitiesChanged(Network n,NetworkCapabilities cap){
+            if(expired() || !n.equals(current))return;
+            networkType=transport(cap);
+        }
+        String transport(NetworkCapabilities cap){
+            if(cap==null)return "";
+            if(cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))return "Wi-Fi";
+            if(cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))return "移动网络";
+            if(cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))return "以太网";
+            return "";
+        }
+        void inspect(LinkProperties lp){
+            if(expired() || current==null)return;
+            worker.removeCallbacks(recheck);
+            Network n=current;
+            int mask=0;
+            String key=n+"/unknown";
+            try{
+                NetworkCapabilities caps=cm.getNetworkCapabilities(n);
+                networkType=transport(caps);
+                if(caps!=null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)){
+                    if(lp==null)lp=cm.getLinkProperties(n);
+                    if(lp!=null){
+                        mask=families(n,lp);
+                        key=n+"/"+lp.getInterfaceName()+"/"+lp.getLinkAddresses()+"/"+lp.getRoutes()+"/"+mask;
+                    }
+                }
+            }catch(RuntimeException ignored){}
+            if(expired())return;
+            // Allow DAD, CLAT and router advertisements to settle before
+            // declaring an exclusive family. No repeating background timer.
+            if(mask!=3 && retries<2) {
+                if(retries==0 && signature.isEmpty())mask=0;
+                worker.postDelayed(recheck,++retries==1?900:4000);
             }
+            key+="/"+mask;
+            if(!signature.equals(key)){signature=key;publishLink(mask);}
         }
         @Override public void onLost(Network n){
-            if(!closing()&&n.equals(selected)){selected=null;publishLink(0);}
+            if(!expired() && n.equals(current)){
+                worker.removeCallbacks(recheck);current=null;signature="";networkType="";publishLink(0);
+            }
         }
-    };
+    }
     private static JSONArray list(JSONObject t,String field)throws JSONException{
         if(t.isNull(field))return new JSONArray();
         JSONArray items=t.optJSONArray(field);
@@ -208,6 +270,8 @@ public final class Vpn extends VpnService {
     private void serve(long id){
         ConnectivityManager cm=getSystemService(ConnectivityManager.class);
         boolean watching=false;
+        android.os.HandlerThread watcher=new android.os.HandlerThread("sb-uplink");
+        Monitor upstream=null;
         String failure="";
         try{
             if(closing())return;
@@ -229,9 +293,12 @@ public final class Vpn extends VpnService {
             applied=AppPrefs.summary(policy);
             activeController=controller(root);
             if(closing())return;
-            Network n=cm.getActiveNetwork();
-            publishLink(n==null?0:families(cm.getLinkProperties(n)));
-            cm.registerDefaultNetworkCallback(upstream);
+            dnsPolicy=LinkFamily.strategy(root.getJSONObject("dns").optString("strategy","auto"));
+            networkType="";publishLink(0);
+            watcher.start();
+            Handler callbacks=new Handler(watcher.getLooper());
+            upstream=new Monitor(cm,callbacks,id);
+            cm.registerDefaultNetworkCallback(upstream,callbacks);
             watching=true;
             boolean v6=!"ipv4_only".equals(root.getJSONObject("dns").optString("strategy"));
             JSONArray addrs=list(tun,"address");boolean has6=false;
@@ -279,6 +346,7 @@ public final class Vpn extends VpnService {
         finally{
             done=true;
             if(watching)try{cm.unregisterNetworkCallback(upstream);}catch(RuntimeException ignored){}
+            watcher.quitSafely();
             final String result=failure;
             main.post(()->finishRun(id,result));
         }

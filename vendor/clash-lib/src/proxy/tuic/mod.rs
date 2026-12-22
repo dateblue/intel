@@ -92,6 +92,8 @@ pub struct Handler {
 struct Connected {
     outbound: Arc<TuicOutbound>,
     lease: Arc<WorkerLease>,
+    peer: std::net::SocketAddr,
+    stamp: u64,
 }
 
 // Always stop a discarded candidate, including a completed handshake that
@@ -355,7 +357,8 @@ impl Handler {
                 |retired| retired.lease.0.token.cancel(),
                 || async {
                     let host=self.opts.ip.as_deref().unwrap_or(&self.opts.server);
-                    crate::proxy::utils::quic_dial::dial(resolver,host,self.opts.port,|peer| async move {
+                    let stamp=crate::proxy::utils::quic_dial::epoch();
+                    let (connection,addr)=crate::proxy::utils::quic_dial::dial(resolver,&self.opts.name,host,self.opts.port,|peer| async move {
                         let ctx = Arc::new(AppContext {
                             tasks: Default::default(),
                             token: self.ctx.token.child_token(),
@@ -366,8 +369,14 @@ impl Handler {
                         let outbound=Self::init_outbound(
                             self.opts.clone(),ctx.clone(),resolver.clone(),peer,sess,
                         ).await?;
-                        Ok(Connected { outbound,lease })
-                    }).await.map_err(|e|format!("{e:#}"))
+                        Ok(Connected { outbound,lease,peer,stamp })
+                    }).await.map_err(|e|format!("{e:#}"))?;
+                    if stamp!=crate::proxy::utils::quic_dial::epoch(){
+                        connection.lease.0.token.cancel();
+                        return Err("uplink changed during TUIC transport setup".to_owned());
+                    }
+                    debug_assert_eq!(connection.peer,addr);
+                    Ok(connection)
                 },
             )
             .await
@@ -379,15 +388,17 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<ConnectedStream> {
-        let Connected { outbound, .. } = self.get_outbound(sess, &resolver).await?;
+        let active = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
             self.opts.request_timeout,
-            outbound.connect_tcp(&dest),
+            active.outbound.connect_tcp(&dest),
         )
         .await
         .map_err(|_| anyhow::anyhow!("TUIC stream connect timed out"))?
         .map_err(|e| anyhow::anyhow!("TUIC stream connect: {e}"))?;
+        anyhow::ensure!(active.stamp==crate::proxy::utils::quic_dial::epoch(),"uplink changed during TUIC dial");
+        crate::app::dns::sb::peer_ready(active.stamp,&self.opts.name,active.peer);
         Ok(proxy::Connected::new(Box::new(io), self.name()))
     }
 
@@ -408,7 +419,8 @@ impl Handler {
             let io=FramedDatagram::new(connection.io,LengthPacketCodec::new(sess.destination.clone(),EmptyPacket::Deliver),"tuic-uot");
             return Ok(proxy::Connected::new(Box::new(io),self.name()));
         }
-        let Connected { outbound, lease } = self.get_outbound(sess, &resolver).await?;
+        let Connected { outbound, lease, stamp, .. } = self.get_outbound(sess, &resolver).await?;
+        anyhow::ensure!(stamp==crate::proxy::utils::quic_dial::epoch(),"TUIC association belongs to old network");
         let quic_udp = datagram::new_datagram(outbound, lease.0.clone(), sess);
         Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }

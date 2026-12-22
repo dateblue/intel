@@ -111,7 +111,7 @@ async fn switching_only_changes_direct_public_aaaa() {
         quit.clone(),
         Default::default(),
     ));
-    for mask in [1, 3, 1, 2, 1, 3] {
+    for mask in [1, 0, 3, 1, 2, 0, 1, 3] {
         change.send_if_modified(|current| {
             let new = *current != mask;
             *current = mask;

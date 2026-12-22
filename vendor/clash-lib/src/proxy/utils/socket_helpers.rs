@@ -127,6 +127,10 @@ pub async fn new_tcp_stream(
     if let Some(iface) =
         binding_for(iface, Some(endpoint), socket2::Protocol::TCP, so_mark)
     {
+        #[cfg(any(target_os="linux",windows))]
+        let selected = crate::app::dns::sb::binding_for_family(iface, endpoint.is_ipv6());
+        #[cfg(any(target_os="linux",windows))]
+        let iface = selected.as_ref().unwrap_or(iface);
         must_bind_socket_on_interface(&socket, iface, family)?;
         trace!("tcp socket bound to interface: {socket:?}");
     }
@@ -356,6 +360,10 @@ pub fn new_udp_socket_blocking(
     let bind_iface =
         binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
     if let Some(iface) = bind_iface {
+        #[cfg(any(target_os="linux",windows))]
+        let selected = family_hint.and_then(|dst| crate::app::dns::sb::binding_for_family(iface, dst.is_ipv6()));
+        #[cfg(any(target_os="linux",windows))]
+        let iface = selected.as_ref().unwrap_or(iface);
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(
             |error| {
                 error!("failed to bind socket to interface: {error}");

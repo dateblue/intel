@@ -54,9 +54,10 @@ impl Handler {
     pub(super) async fn open_cdn(&self,route:&Route,sess:&Session,resolver:ThreadSafeDNSResolver,
         connector:&dyn RemoteConnector,udp:bool) -> io::Result<ConnectedStream> {
         let dial=async {
+            let stamp=quic_dial::epoch();
             let client=&route.client;
             let h3=||async {
-                quic_dial::dial(&resolver,&self.opts.server,self.opts.port,|addr| async move{
+                quic_dial::dial(&resolver,self.name(),&self.opts.server,self.opts.port,|addr| async move{
                     let local=if addr.is_ipv6() {
                         std::net::SocketAddr::from(([0u16;8],0))
                     } else {
@@ -78,13 +79,14 @@ impl Handler {
                 "h2"=>None,
                 _=>anyhow::bail!("unsupported CDN protocol"),
             };
-            let pending=if let Some(p)=choice {p} else {
-                let stream=connector.connect_stream(resolver.clone(),&self.opts.server,self.opts.port,
-                    sess.iface.as_ref(),sess.so_mark).await?;
+            let (pending,peer)=if let Some(p)=choice {p} else {
+                let (stream,addr)=self.tcp_peer(sess,&resolver,connector,None).await?;
                 chain=stream.chain;
-                client.h2(stream.io).await?
+                (client.h2(stream.io).await?,addr)
             };
             let io=pending.authenticate(&client.key).await?;
+            anyhow::ensure!(stamp==quic_dial::epoch(),"uplink changed during CDN authentication");
+            crate::app::dns::sb::peer_ready(stamp,self.name(),peer);
             let stream:AnyStream=Box::new(SendHeader::new(VlessStream::new(
                 Box::new(io),&self.opts.uuid,&sess.destination,udp,None)?));
             Ok::<ConnectedStream,anyhow::Error>(Connected::via(stream,self.name(),chain))

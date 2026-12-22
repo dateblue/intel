@@ -64,6 +64,33 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
         let port = sess.destination.port();
+        if sess.destination.ip().is_none() && let Some(plan)=resolver.sb_plan() {
+            use crate::proxy::utils::{family_race::race,new_tcp_stream};
+            let host=sess.destination.host();
+            let open=|v6:bool| {
+                let host=&host;
+                let resolver=&resolver;
+                async move {
+                    let ip=if v6 {
+                        std::net::IpAddr::V6(resolver.resolve_v6(host.as_str(),false).await?
+                            .ok_or_else(||anyhow::anyhow!("DIRECT has no AAAA"))?)
+                    } else {
+                        std::net::IpAddr::V4(resolver.resolve_v4(host.as_str(),false).await?
+                            .ok_or_else(||anyhow::anyhow!("DIRECT has no A"))?)
+                    };
+                    Ok::<_,anyhow::Error>(new_tcp_stream((ip,port).into(),sess.iface.as_ref(),sess.so_mark).await?)
+                }
+            };
+            let stream=match plan.strategy.as_str() {
+                "ipv4_only"=>open(false).await,
+                "ipv6_only"=>open(true).await,
+                _=>{
+                    let first=plan.strategy=="prefer_ipv6";
+                    race(open(first),open(!first),std::time::Duration::from_millis(200)).await
+                }
+            }.map_err(map_io_error)?;
+            return Ok(Connected::new(Box::new(stream),self.name()));
+        }
         let addrs: Vec<std::net::SocketAddr> =
             if let Some(ip) = sess.destination.ip() {
                 vec![std::net::SocketAddr::new(ip, port)]

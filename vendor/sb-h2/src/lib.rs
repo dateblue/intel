@@ -187,6 +187,7 @@ pub struct Stream {
     rx: RecvStream,
     send: Sender,
     pending: Bytes,
+    read_error: Option<io::Error>,
     lease: Option<Lease>,
     driver: Option<Driver>,
 }
@@ -201,6 +202,7 @@ impl Stream {
                 wait: None,
             },
             pending: Bytes::new(),
+            read_error: None,
             lease: None,
             driver: None,
         }
@@ -250,6 +252,7 @@ async fn upload<W: AsyncWrite + Unpin>(
     rx: &mut RecvStream,
     pending: &mut Bytes,
     dst: &mut W,
+    stall: Duration,
 ) -> io::Result<u64> {
     let mut total = 0u64;
     loop {
@@ -267,13 +270,15 @@ async fn upload<W: AsyncWrite + Unpin>(
                 }
             }
         }
-        let n = pending.len();
-        dst.write_all(pending).await?;
-        rx.flow_control()
-            .release_capacity(n)
-            .map_err(io::Error::other)?;
+        // Only an outstanding write consumes this deadline. A slow but
+        // progressing destination gets a fresh budget after every write.
+        let n = timeout(stall, dst.write(pending)).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"SB-XHTTP destination write stalled"))??;
+        if n==0 {return Err(io::ErrorKind::WriteZero.into());}
+        pending.advance(n);
+        rx.flow_control().release_capacity(n).map_err(io::Error::other)?;
         total += n as u64;
-        *pending = Bytes::new();
+        if pending.is_empty() { *pending=Bytes::new(); }
     }
 }
 impl Stream {
@@ -287,6 +292,8 @@ impl Stream {
         if self.driver.is_some() || self.send.done {
             return Err(invalid("expected a live server stream"));
         }
+        if let Some(error)=self.read_error { return Err(error); }
+        let stall=self.send.stall;
         let mut rx = self.rx;
         let mut pending = self.pending;
         let mut send = self.send;
@@ -294,7 +301,7 @@ impl Stream {
             let mut total = 0u64;
             let mut slab = BytesMut::with_capacity(32768);
             loop {
-                if slab.capacity() == 0 {
+                if slab.capacity() < 4096 {
                     slab.reserve(32768);
                 }
                 let n = r.read_buf(&mut slab).await?;
@@ -314,7 +321,7 @@ impl Stream {
                 }
             }
         };
-        tokio::try_join!(upload(&mut rx, &mut pending, &mut w), download)
+        tokio::try_join!(upload(&mut rx, &mut pending, &mut w, stall), download)
     }
 }
 
@@ -328,36 +335,44 @@ impl AsyncRead for Stream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut empty = 0;
-        while s.pending.is_empty() {
-            if let Some(d) = &s.driver {
-                d.progress.check()?;
-            }
-            if empty >= 16 {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            empty += 1;
-            match ready!(s.rx.poll_data(cx)) {
-                None => return Poll::Ready(Ok(())),
-                Some(data) => {
-                    s.pending = data.map_err(io::Error::other)?;
-                    if !s.pending.is_empty()
-                        && let Some(d) = &s.driver
-                    {
-                        d.progress.received();
-                    }
+        if let Some(error)=s.read_error.take() { return Poll::Ready(Err(error)); }
+        if let Some(d)=&s.driver { d.progress.check()?; }
+        // Do not wait for another frame after any data has arrived. Coalesce
+        // only already-queued DATA and return one credit update per read.
+        let mut n=0;
+        let mut polls=0;
+        while buf.remaining()>0 && n<FRAME as usize {
+            if s.pending.is_empty() {
+                if polls>=16 {
+                    if n==0 {cx.waker().wake_by_ref();return Poll::Pending;}
+                    break;
                 }
+                polls+=1;
+                match s.rx.poll_data(cx) {
+                    Poll::Pending if n==0 => return Poll::Pending,
+                    Poll::Pending | Poll::Ready(None) => break,
+                    Poll::Ready(Some(Err(error))) => {
+                        if n==0 { return Poll::Ready(Err(io::Error::other(error))); }
+                        s.read_error=Some(io::Error::other(error));
+                        break;
+                    }
+                    Poll::Ready(Some(Ok(data))) => s.pending=data,
+                }
+                if s.pending.is_empty() {continue;}
             }
+            let take=s.pending.len().min(buf.remaining()).min(FRAME as usize-n);
+            buf.put_slice(&s.pending[..take]);
+            s.pending.advance(take);
+            n+=take;
         }
-        let n = s.pending.len().min(buf.remaining());
-        s.rx.flow_control()
-            .release_capacity(n)
-            .map_err(io::Error::other)?;
-        buf.put_slice(&s.pending[..n]);
-        s.pending.advance(n);
-        if let Some(lease) = &mut s.lease {
-            lease.account(n);
+        if n>0 {
+            if let Err(error)=s.rx.flow_control().release_capacity(n) {
+                // AsyncRead must report already copied bytes before an error.
+                s.read_error.get_or_insert_with(||io::Error::other(error));
+            }
+            if let Some(d)=&s.driver {d.progress.received();}
+            if let Some(lease)=&mut s.lease {lease.account(n);}
+            if s.pending.is_empty() {s.pending=Bytes::new();}
         }
         Poll::Ready(Ok(()))
     }
@@ -553,8 +568,23 @@ mod relay_tests {
     // writes, WINDOW_UPDATE, a coalesced header+payload and independent EOFs.
     #[tokio::test]
     async fn relay_preserves_tail_and_half_close() {
-        let (a, b) = duplex(8192);
-        let (remote, mut destination) = duplex(1731);
+        exercise_relay(MIB, MIB+53219, 8192, 1731).await;
+    }
+
+    // Deliberately no minimum throughput assertion on shared runners.
+    #[tokio::test]
+    #[ignore = "manual window comparison"]
+    async fn compare_receive_windows() {
+        for window in [MIB,4*MIB,8*MIB,16*MIB] {
+            let start=Instant::now();
+            exercise_relay(window,18*MIB+127,256*1024,64*1024).await;
+            eprintln!("H2 window {} MiB, 18 MiB each way, loopback {:?}",window/MIB,start.elapsed());
+        }
+    }
+
+    async fn exercise_relay(window:usize,size:usize,pipe:usize,dest_pipe:usize) {
+        let (a, b) = duplex(pipe);
+        let (remote, mut destination) = duplex(dest_pipe);
         let server = async move {
             let mut cfg = h2::server::Builder::new();
             cfg.initial_window_size(8192);
@@ -577,7 +607,7 @@ mod relay_tests {
             let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
             counts
         };
-        let payload = (0..MIB + 53219)
+        let payload = (0..size)
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();
         let dest = async {
@@ -588,7 +618,7 @@ mod relay_tests {
             destination.shutdown().await.unwrap();
         };
         let client = async {
-            let mut s = dial(b, "test.invalid", "/unit", MIB, true, &Hint::default())
+            let mut s = dial(b, "test.invalid", "/unit", window, true, &Hint::default())
                 .await
                 .unwrap();
             let mut data = b"hdr".to_vec();

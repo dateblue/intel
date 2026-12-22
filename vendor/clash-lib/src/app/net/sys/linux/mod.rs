@@ -6,6 +6,8 @@
 mod netlink_msg;
 
 #[cfg(target_os = "linux")]
+pub(crate) use imp::for_family;
+#[cfg(target_os = "linux")]
 pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub(crate) use imp::{dump_messages, transact};
@@ -33,15 +35,17 @@ mod imp {
     /// The interface of the main table's default route. Our TUN routes
     /// through its own table and rules, so it is never found here.
     pub fn default_interface() -> Option<OutboundInterface> {
-        [libc::AF_INET, libc::AF_INET6]
-            .into_iter()
-            .find_map(|family| {
-                let dump = dump(msg::RTM_GETROUTE, family)
-                    .inspect_err(|e| debug!("failed to read the routing table: {e}"))
-                    .ok()?;
-                let index = msg::primary_interface(&dump)?;
-                find_interface(|iface| iface.index == index)
-            })
+        for_family(false).or_else(|| for_family(true))
+    }
+
+    pub(crate) fn for_family(v6: bool) -> Option<OutboundInterface> {
+        let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
+        let dump = dump(msg::RTM_GETROUTE, family)
+            .inspect_err(|e| debug!("failed to read the routing table: {e}"))
+            .ok()?;
+        let index = msg::primary_interface(&dump)?;
+        if crate::app::net::sys::is_receiving_tun(index) { return None; }
+        find_interface(|iface| iface.index == index)
     }
 
     pub fn carries_outbound(_: &OutboundInterface) -> bool {

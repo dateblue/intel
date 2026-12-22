@@ -28,10 +28,12 @@ pub fn route_interface(
 }
 
 pub fn default_interface() -> Option<OutboundInterface> {
-    [AF_INET, AF_INET6].into_iter().find_map(|family| {
-        let index = default_interface_index(family)?;
-        find_interface(|iface| iface.index == index)
-    })
+    for_family(false).or_else(|| for_family(true))
+}
+
+pub(crate) fn for_family(v6: bool) -> Option<OutboundInterface> {
+    let index = default_interface_index(if v6 { AF_INET6 } else { AF_INET })?;
+    find_interface(|iface| iface.index == index)
 }
 
 fn default_interface_index(family: ADDRESS_FAMILY) -> Option<u32> {

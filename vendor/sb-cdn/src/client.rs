@@ -157,7 +157,9 @@ async fn deliver(tx:Sender,url:String,data:Bytes)->Result<()> {
             Ok(Ok((204,true)))=>return Ok(()),
             Ok(Ok((status,_))) if !retryable(status)=>bail!("invalid CDN ACK ({status})"),
             _ if attempt<3=>sleep(Duration::from_millis(100<<attempt)).await,
-            _ =>bail!("CDN upload retries exhausted"),
+            Ok(Ok((status,_)))=>bail!("CDN upload retries exhausted (HTTP {status})"),
+            Ok(Err(e))=>return Err(e).context("CDN upload retries exhausted"),
+            Err(_)=>bail!("CDN upload retry deadline"),
         }
     }
     bail!("CDN upload failed")
@@ -185,13 +187,15 @@ async fn download(mut input:DuplexStream,mut out:tokio::io::WriteHalf<DuplexStre
     let mut buf=vec![0;FRAME];
     loop {
         // Only time network reads. Application backpressure cannot mimic a stalled CDN.
+        // A trickled header cannot extend a frame to three stall periods.
+        let until=tokio::time::Instant::now()+STALL;
         let mut h=[0;4];
-        if timeout(STALL,input.read(&mut h[..1])).await??==0 {out.shutdown().await?;return Ok(())}
-        timeout(STALL,input.read_exact(&mut h[1..])).await??;
+        if tokio::time::timeout_at(until,input.read(&mut h[..1])).await??==0 {out.shutdown().await?;return Ok(())}
+        tokio::time::timeout_at(until,input.read_exact(&mut h[1..])).await??;
         let n=u32::from_be_bytes(h) as usize;
         ensure!(n<=FRAME,"oversized CDN frame");
         if n==0 {continue}
-        timeout(STALL,input.read_exact(&mut buf[..n])).await??;
+        tokio::time::timeout_at(until,input.read_exact(&mut buf[..n])).await??;
         out.write_all(&buf[..n]).await?;
     }
 }

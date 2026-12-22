@@ -181,11 +181,19 @@ impl NetworkWatch {
     }
 
     async fn refresh(&self, affected: bool) -> Outcome {
+        #[cfg(any(target_os="linux",windows))]
+        let affected = if !matches!(&self.selection,InterfaceSelection::Explicit(_))
+            && let Some(plan) = self.resolver.sb_plan() {
+            let (mask, changed) = crate::app::dns::sb::refresh_paths(&plan.tun_name);
+            self.resolver.update_link(mask);
+            if changed { crate::proxy::utils::quic_dial::link_changed(); }
+            affected || changed
+        } else { affected };
         let Some(next) = self.resolve() else {
             return Outcome::Missing;
         };
-        self.resolver
-            .update_families(&next.name, next.addr_v4, next.addr_v6);
+        #[cfg(not(any(target_os="linux",windows)))]
+        self.resolver.update_families(&next.name, next.addr_v4, next.addr_v6);
         let rebound = !self
             .iface
             .read()

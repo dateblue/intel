@@ -284,6 +284,7 @@ impl Framed {
         } else {
             rand::random_range(0usize..256)
         };
+        self.pending.reserve(data.len()+pad+5+if self.send_id.is_some(){16}else{0});
         if let Some(id) = self.send_id.take() { self.pending.put_slice(&id); }
         self.pending.put_u8(self.command);
         self.pending.put_u16(data.len() as u16);
@@ -299,7 +300,8 @@ impl Framed {
         while !self.pending.is_empty() {
             let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.pending))?;
             if n == 0 { return Poll::Ready(Err(io::ErrorKind::WriteZero.into())); }
-            self.pending.advance(n);
+            if n==self.pending.len() { self.pending.clear(); }
+            else { self.pending.advance(n); }
         }
         // Do not signal the writer until the last inner ciphertext is on h2.
         if self.flushing {

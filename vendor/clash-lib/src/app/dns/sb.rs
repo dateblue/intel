@@ -168,7 +168,46 @@ pub struct Plan {
     pub tun_name: String,
     pub legacy_fake: bool,
     pub nodes: HashMap<String, usize>,
+    // Tags, not hostnames: HY2 and TCP can legitimately use different
+    // preferences for the same server. The upstream is still host-scoped.
+    pub node_strategies: HashMap<String,String>,
 }
+impl Plan {
+    pub fn node_strategy(&self, tag: &str) -> &str {
+        self.node_strategies.get(tag).map(String::as_str).unwrap_or(&self.strategy)
+    }
+}
+#[cfg(target_os="android")]
+static LAST_PEER: std::sync::Mutex<(u64,String)> = std::sync::Mutex::new((0, String::new()));
+
+pub(crate) fn peer_ready(stamp:u64, tag:&str, addr:std::net::SocketAddr) {
+    if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
+    let family=if addr.is_ipv6() {"IPv6"} else {"IPv4"};
+    tracing::debug!(family, "node transport ready");
+    #[cfg(target_os="android")]
+    {
+        use std::fmt::Write;
+        let mut state=LAST_PEER.lock().unwrap_or_else(|e|e.into_inner());
+        if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
+        state.0=stamp;
+        state.1.clear();
+        state.1.extend(tag.chars().filter(|c| !c.is_control()).take(32));
+        let _=write!(state.1, " · {family}");
+    }
+    #[cfg(not(target_os="android"))]
+    let _=tag;
+}
+
+#[cfg(target_os="android")]
+pub fn last_peer() -> String {
+    let state=LAST_PEER.lock().unwrap_or_else(|e|e.into_inner());
+    if state.0==crate::proxy::utils::quic_dial::epoch() { state.1.clone() }
+    else { String::new() }
+}
+
+#[cfg(target_os="android")]
+pub fn start_session() { crate::proxy::utils::quic_dial::link_changed(); }
+
 pub fn rcode(s: &str) -> Result<ResponseCode> {
     Ok(match s.to_ascii_uppercase().as_str() {
         "NOERROR" => ResponseCode::NoError,
@@ -227,12 +266,75 @@ pub fn suppress_public_aaaa(
             .all(|ip| matches!(ip,IpAddr::V6(v) if v.segments()[0]&0xe000==0x2000))
 }
 
-/// Query the OS before creating our TUN and disregard its virtual addresses.
-pub fn current_family(exclude: &str) -> u8 {
-    let Some(n) = crate::app::net::get_outbound_interface() else {
+// One immutable snapshot for both address families. Collect outside the lock.
+// Never substitute a detected device for a user-selected interface.
+#[cfg(any(target_os="linux",windows))]
+type Egress = crate::app::net::OutboundInterface;
+#[cfg(any(target_os="linux",windows))]
+static PATHS: std::sync::RwLock<[Option<Egress>; 2]> = std::sync::RwLock::new([None, None]);
+
+#[cfg(any(target_os="linux",windows))]
+pub(crate) fn binding_for_family(original: &Egress, v6: bool) -> Option<Egress> {
+    if !matches!(original, Egress::Detected(_)) { return None; }
+    let paths = PATHS.read().unwrap_or_else(|e|e.into_inner());
+    let selected = paths[usize::from(v6)].as_ref()?;
+    if original.index == selected.index || !paths.iter().flatten().any(|i| i.index == original.index) {
+        return None;
+    }
+    Some(selected.clone().detected())
+}
+
+#[cfg(any(target_os="linux",windows))]
+#[doc(hidden)]
+pub fn combined(v4: Option<u8>, v6: Option<u8>) -> u8 {
+    let usable = v4.unwrap_or(0) & 1 | v6.unwrap_or(0) & 2;
+    // A route without a usable source, or a global source without
+    // a matching default route, is ambiguous during DHCP/RA changes.
+    if v4.is_some_and(|m| m & 1 == 0) || v6.is_some_and(|m| m & 2 == 0)
+        || (v4.unwrap_or(0) | v6.unwrap_or(0)) & !usable != 0 {
         return 0;
-    };
-    family(&n.name, exclude, n.addr_v4, n.addr_v6)
+    }
+    usable
+}
+
+#[cfg(any(target_os="linux",windows))]
+pub(crate) fn refresh_paths(exclude: &str) -> (u8, bool) {
+    let detect = |v6| crate::app::net::sys::for_family(v6)
+        .filter(|n| !n.name.eq_ignore_ascii_case(exclude) && n.name != "lo");
+    let next = [detect(false), detect(true)];
+    let bits = |n: &Egress| family(&n.name, exclude, n.addr_v4, n.addr_v6);
+    let mask = combined(next[0].as_ref().map(bits), next[1].as_ref().map(bits));
+    let mut old = PATHS.write().unwrap_or_else(|e|e.into_inner());
+    let changed = old.iter().zip(next.iter()).any(|(a,b)| match (a,b) {
+        (Some(a),Some(b)) => a.index != b.index || a.name != b.name
+            || a.addr_v4 != b.addr_v4 || a.addr_v6 != b.addr_v6,
+        (None,None) => false,
+        _ => true,
+    });
+    *old = next;
+    (mask,changed)
+}
+
+pub fn current_family(exclude: &str) -> u8 {
+    #[cfg(any(target_os="linux",windows))]
+    { refresh_paths(exclude).0 }
+    #[cfg(not(any(target_os="linux",windows)))]
+    {
+        let Some(n) = crate::app::net::get_outbound_interface() else { return 0; };
+        family(&n.name, exclude, n.addr_v4, n.addr_v6)
+    }
+}
+
+#[cfg(all(test,any(target_os="linux",windows)))]
+#[test]
+fn r25_routes_are_independent() {
+    assert_eq!(combined(Some(1), Some(2)), 3);
+    assert_eq!(combined(Some(3), Some(3)), 3);
+    assert_eq!(combined(Some(1), None), 1);
+    assert_eq!(combined(None, Some(2)), 2);
+    assert_eq!(combined(Some(3), None), 0);
+    assert_eq!(combined(Some(1), Some(0)), 0);
+    assert_eq!(combined(None,None), 0);
 }
 
 #[derive(Clone, Debug)]

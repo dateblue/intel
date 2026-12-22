@@ -9,6 +9,7 @@ use super::LinkEvent;
 use crate::app::net::OutboundInterface;
 
 use super::is_receiving_tun;
+pub(crate) use route_table::for_family;
 pub use route_table::{default_interface, route_interface};
 
 /// Our TUN adapters never carry outbound traffic.

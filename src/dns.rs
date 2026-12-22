@@ -344,11 +344,14 @@ pub(super) fn compile(
             .map(real)
             .transpose()?
             .unwrap_or(default_target);
-        if let Some(s) = explicit.get("strategy") {
-            ensure!(
-                s == &d["strategy"] || s == "prefer_ipv6" && plan.strategy == "auto",
-                "per-node strategy must equal dns.strategy"
-            )
+        let selected = explicit.get("strategy").or_else(|| {
+            if explicit.is_null() { default_node.get("strategy") } else { None }
+        });
+        if let Some(value) = selected {
+            let s = value.as_str().context("invalid domain_resolver.strategy")?;
+            ensure!(matches!(s, "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only" | "auto"),
+                "unsupported domain_resolver.strategy");
+            plan.node_strategies.insert(string(node,"tag")?.to_owned(),s.to_owned());
         }
         let ns = &plan.servers[idx];
         let def = all.iter().find(|s| s["tag"] == ns.tag).unwrap();

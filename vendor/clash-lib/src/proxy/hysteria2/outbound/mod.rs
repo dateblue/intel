@@ -197,14 +197,22 @@ impl Handler {
             "hysteria2 new_authed_connection_inner: starting connection to {:?}",
             self.opts.addr
         );
-        match self.opts.addr.clone() {
-            SocksAddr::Ip(ip) => self.connect_peer(sess,ip).await,
-            SocksAddr::Domain(d, port) => {
-                crate::proxy::utils::quic_dial::dial(&resolver, &d, port, |addr| {
-                    self.connect_peer(sess,addr)
-                }).await
+        let stamp=crate::proxy::utils::quic_dial::epoch();
+        let (value, peer)=match self.opts.addr.clone() {
+            SocksAddr::Ip(ip) => {
+                let value=tokio::time::timeout(std::time::Duration::from_secs(14), self.connect_peer(sess,ip))
+                    .await.map_err(|_|anyhow::anyhow!("HY2 handshake timed out"))??;
+                (value,ip)
             }
-        }
+            SocksAddr::Domain(d, port) => {
+                crate::proxy::utils::quic_dial::dial(&resolver,&self.opts.name,&d,port,|addr| {
+                    self.connect_peer(sess,addr)
+                }).await?
+            }
+        };
+        anyhow::ensure!(stamp == crate::proxy::utils::quic_dial::epoch(),"uplink changed during HY2 authentication");
+        crate::app::dns::sb::peer_ready(stamp,&self.opts.name,peer);
+        Ok(value)
     }
 
     // Keep the fallback strictly inside QUIC establishment. No HY2 password,
@@ -591,13 +599,17 @@ impl HysteriaConnection {
         self: Arc<Self>,
         sess: &Session,
     ) -> std::io::Result<AnyStream> {
-        let (mut tx, rx) = self.conn.open_bi().await?;
-        tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
-            .send(&sess.destination)
-            .await?;
+        // One budget for stream credit, request and response. A stalled
+        // stream must not block other streams or retire the QUIC connection.
+        let deadline = tokio::time::Instant::now()+std::time::Duration::from_secs(12);
+        let expired = |_| std::io::Error::new(std::io::ErrorKind::TimedOut,"HY2 TCP response deadline");
+        let (mut tx, rx) = tokio::time::timeout_at(deadline,self.conn.open_bi()).await.map_err(expired)??;
+        tokio::time::timeout_at(deadline,tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
+            .send(&sess.destination))
+            .await.map_err(expired)??;
 
         let mut framed_rx = tokio_util::codec::FramedRead::new(rx, Hy2TcpCodec);
-        match framed_rx.next().await {
+        match tokio::time::timeout_at(deadline,framed_rx.next()).await.map_err(expired)? {
             Some(Ok(resp)) => {
                 if resp.status != 0x00 {
                     return Err(std::io::Error::other(format!(

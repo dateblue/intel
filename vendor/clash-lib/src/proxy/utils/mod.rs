@@ -9,7 +9,8 @@ mod acceptor;
 pub use acceptor::is_own_listener;
 pub use acceptor::{AllowLan, SourceFilter, TcpAcceptor};
 
-mod family_race;
+pub(crate) mod family_race;
+pub(crate) mod peer;
 pub(crate) mod quic_dial;
 mod dial_cache;
 pub use dial_cache::DialCache;

@@ -26,6 +26,12 @@ public final class Main extends Activity {
     private TextView exit;
     private Chronometer duration;
     private int last=-1, lastLink=-1;
+    private String renderedNetwork="";
+    private boolean reconnect;
+    private String displayVersion(){
+        try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
+        catch(android.content.pm.PackageManager.NameNotFoundException e){return "sb-rust";}
+    }
     private boolean lastImport;
     private File file(){return new File(getFilesDir(),"config.json");}
     private void toast(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
@@ -48,13 +54,14 @@ public final class Main extends Activity {
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);ui=new Ui(this);
         exitAfterStop=b!=null && b.getBoolean("exitAfterStop");
+        reconnect=b!=null && b.getBoolean("reconnect");
         awaiting=b!=null && b.getBoolean("awaiting");
         LinearLayout root=ui.root();
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
         root.addView(scroll,Ui.MATCH,Ui.MATCH);
         LinearLayout body=ui.column();scroll.addView(body,Ui.MATCH,Ui.WRAP);
         LinearLayout bar=ui.title(body,"sb-rust");
-        TextView version=ui.label("R2.4",13,ui.accent,true);
+        TextView version=ui.label(displayVersion(),13,ui.accent,true);
         version.setBackground(ui.shape(ui.tint,16));ui.pad(version,12,5);bar.addView(version);
         LinearLayout content=ui.column();ui.pad(content,18,8);ui.item(body,content,0);
         LinearLayout hero=ui.column();ui.pad(hero,22,24);
@@ -136,8 +143,21 @@ public final class Main extends Activity {
             finishAndRemoveTask();
             return;
         }
+        if(reconnect && !Vpn.busy()){
+            reconnect=false;profileChanged=false;
+            if(phase!=Vpn.FAILED){toggle();return;}
+        }
         int link=Vpn.uplink;
-        if(last==phase && lastImport==loading && lastLink==link)return;
+        String network="";
+        if(phase==Vpn.ACTIVE){
+            String peer=Vpn.lastPeer();
+            String transport=Vpn.networkType;
+            network=(transport.isEmpty()?"底层网络":transport)+" · "+LinkFamily.label(link)
+                +"\n"+Vpn.applied+" · "+Vpn.dnsPolicy
+                +"\n最近建连  "+(peer==null || peer.isEmpty()?"等待节点连接":peer);
+        }
+        if(last==phase && lastImport==loading && lastLink==link && network.equals(renderedNetwork))return;
+        renderedNetwork=network;
         lastLink=link;
         if(lastImport && !loading)readSummary();
         last=phase;lastImport=loading;
@@ -147,7 +167,7 @@ public final class Main extends Activity {
         switch(phase){
         case Vpn.STARTING:title="正在连接";desc="正在加载配置、规则集和虚拟网卡";break;
         case Vpn.STOPPING:title="正在断开";desc="正在释放连接和虚拟网卡";break;
-        case Vpn.ACTIVE:title="VPN 已连接";desc=Vpn.applied+"  ·  底层网络 "+LinkFamily.label(link);break;
+        case Vpn.ACTIVE:title="VPN 已连接";desc=network;break;
         case Vpn.FAILED:title="连接未建立";desc="检查下方提示后重试";break;
         default:title="未连接";desc=file().isFile()?"配置已就绪，点按启动 VPN":"首次使用请先导入 Android JSON";
         }
@@ -177,6 +197,7 @@ public final class Main extends Activity {
     @Override protected void onResume(){super.onResume();readSummary();redraw();}
     @Override protected void onPause(){state.removeCallbacks(refresh);duration.stop();super.onPause();}
     @Override protected void onSaveInstanceState(Bundle out){
+        out.putBoolean("reconnect",reconnect);
         out.putBoolean("exitAfterStop",exitAfterStop);
         out.putBoolean("awaiting",awaiting);
         super.onSaveInstanceState(out);
@@ -185,6 +206,7 @@ public final class Main extends Activity {
         last=-1;state.removeCallbacks(refresh);state.post(refresh);
     }
     private void closeApp(){
+        reconnect=false;
         if(!Vpn.busy()){finishAndRemoveTask();return;}
         exitAfterStop=true;
         Vpn.disconnect();
@@ -237,7 +259,19 @@ public final class Main extends Activity {
             if(result==RESULT_OK)startVpn();else toast("未授予 VPN 权限");return;
         }
         if(result!=RESULT_OK)return;
-        if(request==FILTER){profileChanged=Vpn.busy();readSummary();render();return;}
+        if(request==FILTER){
+            profileChanged=Vpn.busy();readSummary();redraw();
+            if(Vpn.state()==Vpn.ACTIVE)new android.app.AlertDialog.Builder(this)
+                .setTitle("应用分流已保存")
+                .setMessage("重新连接 VPN 后新名单才会生效。当前连接将短暂中断。")
+                .setNegativeButton("稍后",null)
+                .setPositiveButton("立即重连",(dialog,which)->{
+                    if(Vpn.state()==Vpn.ACTIVE && !exitAfterStop){
+                        reconnect=true;Vpn.disconnect();redraw();
+                    }
+                }).show();
+            return;
+        }
         if(request!=PICK || intent==null||intent.getData()==null||!importing.compareAndSet(false,true))return;
         final Uri uri=intent.getData();last=-1;render();
         new Thread(()->importProfile(uri),"profile-check").start();
