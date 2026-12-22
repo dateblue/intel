@@ -706,7 +706,7 @@ f67ad4c686d1a6da441de873b043418fe6e8c55ddb4b1582b23d143a41031a22  vendor/clash-l
 bed090aec3a54d3a5e0650885162f275c47a24043b1979d61c0c773fd8d46bfd  vendor/clash-lib/src/proxy/tunnel/mod.rs
 9de0eb64e8e56b7b566b96b2c5c942ec25d461c9ff6bca837f99ec74187bf62f  vendor/clash-lib/src/proxy/utils/acceptor.rs
 8184078c4e796884d11c951512f1e227705d6abf9841a51b036485661dc73913  vendor/clash-lib/src/proxy/utils/dial_cache.rs
-8c525568ec5d4f18137431ad2b9124856e4ec4a8d8114a8c56a8833f5e7ac105  vendor/clash-lib/src/proxy/utils/family_race.rs
+08906407b526d1bbb4c11b660782b0583655dc04eda61381ad8a27bd997fa24a  vendor/clash-lib/src/proxy/utils/family_race.rs
 00dac7e77784c8024f81f216cef69251312c77b9ce424e0ebf77bf8a986708f4  vendor/clash-lib/src/proxy/utils/mod.rs
 1d6c2ffab4d91a7c6da06f1e5a7c11cf291915f262f550c4dc72ba84ad13fafe  vendor/clash-lib/src/proxy/utils/peer.rs
 990b525eb1254a1fcbf0f8affbe21ccff5884fc6a72d42c61788cf6710d927cf  vendor/clash-lib/src/proxy/utils/platform/apple.rs

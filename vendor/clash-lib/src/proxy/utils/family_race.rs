@@ -2,7 +2,7 @@ use anyhow::{Context,Result};
 use std::{future::Future,time::Duration};
 use tokio::time::sleep;
 
-pub(super) async fn race<T>(a: impl Future<Output=Result<T>>, b: impl Future<Output=Result<T>>, wait: Duration) -> Result<T> {
+pub(crate) async fn race<T>(a: impl Future<Output=Result<T>>, b: impl Future<Output=Result<T>>, wait: Duration) -> Result<T> {
     tokio::pin!(a);
     tokio::select! {
         biased;
