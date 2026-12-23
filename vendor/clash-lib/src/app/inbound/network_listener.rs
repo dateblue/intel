@@ -40,6 +40,7 @@ pub(crate) fn build_network_listeners(
     authenticator: ThreadSafeAuthenticator,
     users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
     dns_resolver: Option<ThreadSafeDNSResolver>,
+    stop: tokio_util::sync::CancellationToken,
 ) -> Option<Vec<BoxFuture<'static, Result<(), crate::Error>>>> {
     let name = &inbound_opts.common_opts().name;
     let addr = inbound_opts.common_opts().listen.0;
@@ -58,15 +59,19 @@ pub(crate) fn build_network_listeners(
 
         if handler.handle_tcp() {
             let tcp_listener = handler.clone();
+            let end = stop.clone();
+            let protocol = if matches!(inbound_opts, InboundOpts::Hysteria2 { .. }) {
+                "QUIC"
+            } else { "TCP" };
 
             let name = name.clone();
             runners.push(Box::pin(async move {
-                info!("{} TCP listening at: {}:{}", name, addr, port,);
+                info!("{} {} listener starting on {}:{}", name, protocol, addr, port);
                 tcp_listener
-                    .listen_tcp()
+                    .listen_tcp_until(end)
                     .await
                     .inspect_err(|x| {
-                        error!("handler {} tcp listen failed: {x}", name);
+                        error!("handler {} {} listen failed: {x}", name, protocol);
                     })
                     .map_err(|e| e.into())
             }));
@@ -76,10 +81,13 @@ pub(crate) fn build_network_listeners(
             let udp_listener = handler.clone();
             let name = name.clone();
             runners.push(Box::pin(async move {
-                udp_listener
-                    .listen_udp()
-                    .instrument(info_span!("udp_listener", inbound = %name))
-                    .await
+                let result = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => Ok(()),
+                    r = udp_listener.listen_udp()
+                        .instrument(info_span!("udp_listener", inbound = %name)) => r,
+                };
+                result
                     .inspect_err(|x| {
                         error!("handler {} udp listen failed: {x}", name);
                     })

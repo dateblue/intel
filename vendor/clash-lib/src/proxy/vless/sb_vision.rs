@@ -243,10 +243,11 @@ pub struct Framed {
     flags: Arc<Flags>,
     send_id: Option<[u8; 16]>,
     hello: Option<Hello>,
+    records: probe::Records,
     pending: BytesMut,
     command: u8,
     framed: bool,
-    left: u8,
+    frames: u8,
     flushing: bool,
     parked: bool,
     closed: bool,
@@ -260,21 +261,28 @@ impl Framed {
         Self {
             io: ChunkedReads(ChunkedStream::new(io, decode)),
             flags, send_id: Some(uuid), hello: server.then(Hello::default),
-            pending: BytesMut::new(), command: MORE, framed: true, left: 8,
+            records: probe::Records::default(),
+            pending: BytesMut::new(), command: MORE, framed: true, frames: 0,
             flushing: false, parked: false, closed: false,
         }
     }
 
-    fn enqueue(&mut self, data: &[u8]) {
+    fn enqueue(&mut self, data: &[u8]) -> usize {
         if let Some(probe) = &mut self.hello {
             if probe.feed(data) { self.flags.seen_tls13.store(true, Release); }
         }
         let tls13 = self.flags.seen_tls13.load(Acquire);
         let tls = tls13 || data.starts_with(&[22, 3]) || data.starts_with(&[20, 3]);
-        self.left = self.left.saturating_sub(1);
-        self.command = if tls13 && probe::application_record(data) {
+        let end = self.records.consume(data, tls13);
+        let data = &data[..end.unwrap_or(data.len())];
+        self.frames = self.frames.saturating_add(1);
+        // Keep the short fallback for non-TLS streams. Give fragmented TLS
+        // some extra observations, without queueing data to fill a record.
+        let rejected = self.hello.as_ref().is_some_and(Hello::rejected);
+        let limit = if self.records.tracking() && !rejected { 32 } else { 8 };
+        self.command = if end.is_some() {
             DIRECT
-        } else if self.left == 0 {
+        } else if self.frames >= limit {
             END
         } else {
             MORE
@@ -294,6 +302,7 @@ impl Framed {
         self.pending.resize(n + pad, 0);
         rand::fill(&mut self.pending[n..]);
         self.flushing = true;
+        data.len()
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -348,8 +357,9 @@ impl AsyncWrite for Framed {
         ready!(self.drain_writer(cx))?;
         if !self.framed { return Pin::new(&mut self.io).poll_write(cx, b); }
         if b.is_empty() { return Poll::Ready(Ok(0)); }
-        let n = b.len().min(8192);
-        self.enqueue(&b[..n]);
+        // A coalesced tail must be retried by the caller after drain()
+        // has flushed the DIRECT frame under the old inner TLS state.
+        let n = self.enqueue(&b[..b.len().min(8192)]);
         // The entire accepted prefix is owned by pending. Even on Pending
         // the caller may safely drop its buffer or cancel the next write.
         if let Poll::Ready(Err(e)) = self.drain(cx) { return Poll::Ready(Err(e)); }

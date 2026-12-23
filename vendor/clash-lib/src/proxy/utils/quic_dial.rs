@@ -9,6 +9,7 @@ pub(crate) fn epoch() -> u64 {
     LINK.load(std::sync::atomic::Ordering::Acquire)
 }
 pub(crate) fn link_changed() {
+    sb_h2::network_changed();
     LINK.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 

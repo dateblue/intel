@@ -359,16 +359,15 @@ impl InboundManager {
                             authenticator.clone(),
                             users_rx,
                             Some(dns_resolver.clone()),
+                            ct.clone(),
                         )
                         .map(|runners| {
                             tokio::spawn(async move {
-                                tokio::select! {
-                                    _ = futures::future::join_all(runners) => {
-                                        warn!("Provider inbound {} exited", listener_name);
-                                    }
-                                    _ = ct.cancelled() => {
-                                        info!("Provider inbound {} closed", listener_name);
-                                    }
+                                let _ = futures::future::join_all(runners).await;
+                                if ct.is_cancelled() {
+                                    info!("Provider inbound {} closed", listener_name);
+                                } else {
+                                    warn!("Provider inbound {} exited", listener_name);
                                 }
                             })
                         });
@@ -453,6 +452,7 @@ impl InboundManager {
                 authenticator.clone(),
                 users_rx,
                 dns_resolver.clone(),
+                cancellation_token.clone(),
             )
             .map(|r| {
                 let failures = failures.clone();
@@ -467,13 +467,13 @@ impl InboundManager {
                 });
                 let name = opts.common_opts().name.clone();
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = futures::future::join_all(r) => {
-                            warn!("Inbound handler {} has exited", name);
-                        },
-                        _ = cancellation_token.cancelled() => {
-                            info!("Inbound handler {} is closed", name);
-                        },
+                    // Cancellation is observed inside the listeners. Dropping
+                    // join_all here would discard pending QUIC close frames.
+                    let _ = futures::future::join_all(r).await;
+                    if cancellation_token.is_cancelled() {
+                        info!("Inbound handler {} is closed", name);
+                    } else {
+                        warn!("Inbound handler {} has exited", name);
                     }
                 })
             });

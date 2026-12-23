@@ -23,6 +23,7 @@ struct HopState {
     next_hop_at: Instant,
     // A caller is creating the next socket; others keep the current one.
     hopping: bool,
+    stopped: bool,
     cur_port: u16,
     recv_waker: Option<std::task::Waker>,
     send_waker: Option<std::task::Waker>,
@@ -123,6 +124,7 @@ impl UdpHop {
             cur_conn,
             next_hop_at,
             hopping: false,
+            stopped: false,
             cur_port,
             recv_waker: None,
             send_waker: None,
@@ -156,6 +158,7 @@ impl UdpHop {
             cur_conn,
             next_hop_at: now + interval.unwrap_or(Self::DEFAULT_INTERVAL),
             hopping: false,
+            stopped: false,
             cur_port,
             recv_waker: None,
             send_waker: None,
@@ -206,6 +209,16 @@ impl UdpHop {
         });
     }
 
+    // A cancelled dial can remain in QUIC's draining state. It must not
+    // create further sockets while waiting for its driver to exit.
+    pub(super) fn stop_clock(&self) {
+        if let Some(task) = self.clock.get() { task.abort(); }
+        if let Ok(mut state) = self.state.lock() {
+            state.prev_conn = None;
+            state.stopped = true;
+        }
+    }
+
     pub fn current_conn(&self) -> Arc<dyn AsyncUdpSocket> {
         self.state.lock().unwrap().cur_conn.clone()
     }
@@ -240,7 +253,7 @@ impl UdpHop {
     pub fn check_hop(&self) -> (Arc<dyn AsyncUdpSocket>, u16) {
         let new_port = {
             let mut state = self.state.lock().unwrap();
-            if state.hopping || Instant::now() < state.next_hop_at {
+            if state.stopped || state.hopping || Instant::now() < state.next_hop_at {
                 return (state.cur_conn.clone(), state.cur_port);
             }
             state.hopping = true;
@@ -254,6 +267,7 @@ impl UdpHop {
         // Cleared here, under the lock, instead.
         std::mem::forget(hop_guard);
         state.hopping = false;
+        if state.stopped { return (state.cur_conn.clone(), state.cur_port); }
         let now = Instant::now();
         match created {
             Ok(new_conn) => {

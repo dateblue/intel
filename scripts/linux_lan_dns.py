@@ -108,6 +108,17 @@ def test(exe, work):
         def query(proto,stage):
             print(run(*into,sys.executable,"-B",SCRIPT,"client",proto,stage),end="")
         query("udp","offline")
+        # An unrelated program can use protocol 236. Cleanup must leave
+        # its different table, fwmark and port selectors intact.
+        run("ip","-4","rule","add","pref","8888","fwmark","0x55",
+            "lookup","23777","protocol","236")
+        run("ip","-4","rule","add","pref","8889","dport","5309",
+            "lookup","2468","protocol","236")
+        def foreign():
+            return [line for line in run("ip","-4","rule","show").splitlines()
+                    if line.startswith(("8888:", "8889:"))]
+        kept = foreign()
+        assert len(kept) == 2
         core = sp.Popen([exe,"run","-c",f],cwd=work)
         try:
             for _ in range(200):
@@ -116,6 +127,7 @@ def test(exe, work):
                     break
                 time.sleep(.05)
             assert len(tables())==1
+            assert foreign() == kept, "startup touched another service's rules"
             query("udp","active")
             query("tcp","active")
             # A firewall reload may remove the private table. Recreate it
@@ -132,6 +144,7 @@ def test(exe, work):
         finally:
             stop(core)
         assert core.returncode==0 and not tables()
+        assert foreign() == kept, "shutdown touched another service's rules"
         query("tcp","offline")
         print("PASS LAN DNS activation, fresh UDP/TCP, reload and shutdown")
     finally:

@@ -67,7 +67,7 @@ fn tls13_detection_requires_an_actual_server_hello() {
     let mut packet = hello();
     let mut app = vec![23,3,3,0,17];
     app.extend_from_slice(&[0;17]);
-    assert!(!probe::application_record(&packet));
+    assert_eq!(probe::Records::default().consume(&packet, true), None);
     for i in 0..packet.len() {
         let mut p = probe::Hello::default();
         assert!(!p.feed(&packet[..i]));
@@ -75,16 +75,78 @@ fn tls13_detection_requires_an_actual_server_hello() {
     }
     packet.extend_from_slice(&[20,3,3,0,1,1]);
     packet.extend_from_slice(&app);
-    assert!(probe::application_record(&packet));
+    assert_eq!(probe::Records::default().consume(&packet, true), Some(packet.len()));
     assert!(probe::Hello::default().feed(&packet));
     assert!(!probe::Hello::default().feed(&app));
-    assert!(!probe::application_record(b"noise\x17\x03\x03\x00\x20"));
+    assert_eq!(probe::Records::default().consume(b"noise\x17\x03\x03\x00\x20", true), None);
     for index in [0, 2, 3, 5, 8, 43, 44, 45, 46, 48, 50, 52, 54] {
         let mut bad = hello();
         bad[index] = 0xff;
         assert!(!probe::Hello::default().feed(&bad), "{index}");
     }
+    let mut retry = hello();
+    retry[11..43].copy_from_slice(&probe::RETRY_RANDOM);
+    let mut retry_hello = probe::Hello::default();
+    assert!(!retry_hello.feed(&retry) && retry_hello.rejected());
     let mut oversized = vec![0; 16_384];
     oversized[..5].copy_from_slice(&[22,3,3,0x3f,0xff]);
     assert!(!probe::Hello::default().feed(&oversized));
+}
+
+fn application(n: u16) -> Vec<u8> {
+    let mut v = vec![23, 3, 3];
+    v.extend_from_slice(&n.to_be_bytes());
+    v.resize(5 + usize::from(n), 0xab);
+    v
+}
+
+#[test]
+fn complete_record_across_every_header_and_body_split() {
+    let mut flight = hello();
+    flight.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+    flight.extend_from_slice(&application(16_401));
+    let boundary = flight.len();
+    flight.extend_from_slice(&application(32));
+    for cut in 0..boundary {
+        let mut records = probe::Records::default();
+        let mut hello = probe::Hello::default();
+        assert_eq!(records.consume(&flight[..cut], hello.feed(&flight[..cut])), None);
+        assert_eq!(records.consume(&flight[cut..], hello.feed(&flight[cut..])),
+                   Some(boundary - cut), "cut {cut}");
+        assert!(records.tracking());
+    }
+    let mut records = probe::Records::default();
+    let mut hello = probe::Hello::default();
+    for (i, b) in flight[..boundary].chunks(1).enumerate() {
+        assert_eq!(records.consume(b, hello.feed(b)), (i + 1 == boundary).then_some(1));
+    }
+}
+
+#[test]
+fn headers_and_payload_lookalikes_never_trigger_early() {
+    let app = application(300);
+    let mut records = probe::Records::default();
+    assert_eq!(records.consume(&[22, 3, 1, 0, 1, 1], false), None);
+    assert_eq!(records.consume(&app, false), None);
+    assert_eq!(records.consume(&app[..5], true), None);
+    assert_eq!(records.consume(&application(17), true), None);
+    assert_eq!(records.consume(&app[27..], true), Some(278));
+    for prefix in [&[23,3,3,0,16][..], &[23,3,3,65,1], &[23,3,1,0,17],
+                   &[20,3,3,0,1,2], &[22,3,3,0,0], b"noise"] {
+        let mut records = probe::Records::default();
+        assert_eq!(records.consume(prefix, true), None);
+        assert!(!records.tracking());
+        assert_eq!(records.consume(&app, true), None);
+    }
+}
+
+#[test]
+fn automatic_and_fixed_windows_share_the_same_json() {
+    for (size, ok) in [(0u64, true), (1, false), (1 << 20, true),
+                       (16 << 20, true), ((16 << 20) + 1, false), (1 << 32, false)] {
+        let mut cfg = client();
+        let node = &mut cfg["outbounds"][0];
+        node["transport"]["direct_receive_window"] = json!(size);
+        assert_eq!(direct(node).is_ok(), ok, "window {size}");
+    }
 }

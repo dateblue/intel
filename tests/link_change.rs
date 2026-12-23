@@ -111,12 +111,10 @@ async fn switching_only_changes_direct_public_aaaa() {
         quit.clone(),
         Default::default(),
     ));
-    for mask in [1, 0, 3, 1, 2, 0, 1, 3] {
-        change.send_if_modified(|current| {
-            let new = *current != mask;
-            *current = mask;
-            new
-        });
+    // Include duplicate family events (two distinct IPv4 Wi-Fi networks)
+    // and brief periods without an assigned address during a handoff.
+    for mask in [1, 0, 3, 1, 2, 0, 1, 3, 0, 1, 1, 3, 1] {
+        change.send_replace(mask);
         expect(
             &client,
             addr,

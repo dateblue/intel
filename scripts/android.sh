@@ -25,7 +25,7 @@ export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$ndk/build/cmake/android.tool
 export ANDROID_ABI=arm64-v8a ANDROID_PLATFORM=android-26
 mkdir -p "$PWD/target"
 # Use fresh resource and DEX inputs. Yacd is already bundled in libsb_rust.so.
-out=$(mktemp -d "$PWD/target/apk-r25-XXXXXXXX")
+out=$(mktemp -d "$PWD/target/apk-r26-XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 mkdir -p "$out"/{lib/arm64-v8a,classes,dex,gen,test}
 src=android/src/net/sbx/rust

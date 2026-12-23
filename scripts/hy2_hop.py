@@ -180,6 +180,23 @@ def run(exe, ip, retry, gecko=False):
             assert len(relay.history) >= 3, relay.history
             exchange(tcp_s, 65536)
             udp_exchange(d, bound, udp)
+            if ip == lb.H and gecko:
+                # Leave the current stream open. A graceful shutdown must
+                # reach the old client before its QUIC idle timeout.
+                a.terminate()
+                assert a.wait(timeout=5) == 0
+                tcp_s.settimeout(5)
+                try:
+                    assert tcp_s.recv(1) == b"", "unexpected data after shutdown"
+                except (ConnectionResetError, ConnectionAbortedError):
+                    pass
+                again = lb.start(st, exe, srv, "hy2-restart.json")
+                time.sleep(.4)
+                assert again.poll() is None and b.poll() is None
+                with lb.proxy(local) as fresh:
+                    lb.request(fresh, 1, tcp)
+                    exchange(fresh)
+                print("PASS HY2 shutdown, port reuse and reconnect with same client", flush=True)
         if retry:
             assert relay.lost and relay.lost != relay.history[0][0], relay.history
         for prev, curr in zip(relay.history[:2], relay.history[1:3]):

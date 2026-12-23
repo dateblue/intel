@@ -220,7 +220,7 @@ impl Handler {
 
     // Keep the fallback strictly inside QUIC establishment. No HY2 password,
     // application stream, or datagram has been submitted when we retry.
-    async fn handshake(&self, sess: &Session, addr: SocketAddr) -> anyhow::Result<Connection> {
+    async fn handshake(&self, sess: &Session, addr: SocketAddr) -> anyhow::Result<(Connection, PendingHop)> {
         use std::time::Duration;
         use tokio::time::timeout;
         let Some(ports) = &self.opts.ports else {
@@ -246,7 +246,7 @@ impl Handler {
 
     async fn open_quic(
         &self, sess: &Session, server_socket_addr: SocketAddr,
-    ) -> anyhow::Result<Connection> {
+    ) -> anyhow::Result<(Connection, PendingHop)> {
         let create_socket = || async {
             new_udp_socket(
                 None,
@@ -267,6 +267,7 @@ impl Handler {
         } else {
             None
         };
+        let pending = PendingHop(hopping.clone());
         let raw: Arc<dyn quinn::AsyncUdpSocket> = if let Some(hop) = &hopping {
             hop.clone()
         } else {
@@ -299,13 +300,14 @@ impl Handler {
         ep.set_default_client_config(client_config);
 
         tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
-        Ok(ep.connect(server_socket_addr, &self.opts.sni)?.await?)
+        let conn = ep.connect(server_socket_addr, &self.opts.sni)?.await?;
+        Ok((conn, pending))
     }
 
     async fn connect_peer(
         &self, sess: &Session, server_socket_addr: SocketAddr,
     ) -> anyhow::Result<(Connection, H3ClientGuard)> {
-        let session = self.handshake(sess, server_socket_addr).await?;
+        let (session, mut pending) = self.handshake(sess, server_socket_addr).await?;
         tracing::trace!("hysteria2 QUIC connection established");
         // Hysteria2 bandwidth negotiation, in bytes/sec like the protocol.
         let (up_bps, down_bps) = (
@@ -368,6 +370,9 @@ impl Handler {
             }
         }
 
+        // Keep the guard armed through authentication, including cancellation
+        // by the dual-stack race. The live socket owns its normal hop clock.
+        pending.0 = None;
         Ok((session, guard))
     }
 
@@ -453,6 +458,15 @@ impl Handler {
             )
             .await
             .map_err(std::io::Error::other)
+    }
+}
+
+// Losing the address-family race or the first hop timeout drops the dial
+// future. Stop the old clock even if the QUIC endpoint is still draining.
+struct PendingHop(Option<Arc<super::udp_hop::UdpHop>>);
+impl Drop for PendingHop {
+    fn drop(&mut self) {
+        if let Some(hop) = &self.0 { hop.stop_clock(); }
     }
 }
 

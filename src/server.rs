@@ -38,6 +38,7 @@ pub struct Direct {
     users: HashSet<Uuid>,
     path: String,
     window: u32,
+    upload_budget: sb_h2::Hint,
     fast: bool,
 }
 impl Server {
@@ -172,7 +173,8 @@ impl Server {
                 vision: config::vision_enabled(v)?.then(sb_vision::Acceptor::new).transpose()?,
                 users: ids,
                 path: path.to_owned(),
-                window: if w == 0 { 4 << 20 } else { w as u32 },
+                window: w as u32,
+                upload_budget: sb_h2::Hint::default(),
                 fast,
             }),
         ))
@@ -190,7 +192,7 @@ impl Server {
                         let mut remote=timeout(sb_h2::DIAL,TcpStream::connect((host.as_str(),port))).await??;
                         remote.set_nodelay(true)?;
                         stream.write_all(&[0,0]).await?;
-                        tokio::io::copy_bidirectional(&mut stream,&mut remote).await?;
+                        sb_h2::relay_guarded(&mut stream, &mut remote, Duration::from_secs(75)).await?;
                         Ok(())
                     }
                 }
@@ -279,7 +281,7 @@ impl Direct {
         s.set_nodelay(true)?;
         let local = s.local_addr()?;
         let io = self.tls.accept(s, peer, local, stop).await?;
-        serve_h2_profile(io, &self.path, self.window, self.fast, &self.users, self.vision.as_ref()).await
+        serve_h2_profile(io, &self.path, self.window, self.fast, &self.users, self.vision.as_ref(), &self.upload_budget).await
     }
 }
 pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
@@ -289,13 +291,16 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
     fast: bool,
     users: &HashSet<Uuid>,
 ) -> Result<()> {
-    serve_h2_profile(io, path, window, fast, users, None).await
+    serve_h2_profile(io, path, window, fast, users, None, &sb_h2::Hint::default()).await
 }
 
 async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
     io: T, path: &str, window: u32, fast: bool, users: &HashSet<Uuid>,
     vision: Option<&sb_vision::Acceptor>,
+    budget: &sb_h2::Hint,
 ) -> Result<()> {
+    let auto = window == 0;
+    let window = if auto { sb_h2::BASE_WINDOW } else { window };
     let (mut conn, req, mut reply) = timeout(sb_h2::DIAL, async {
         let mut conn = h2::server::Builder::new()
             .max_concurrent_streams(1)
@@ -330,7 +335,9 @@ async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
         inner.decorate(response.headers_mut());
     }
     let tx = reply.send_response(response, false)?;
-    let stream = sb_h2::Stream::new(req.into_body(), tx, fast);
+    let mut stream = sb_h2::Stream::new(req.into_body(), tx, fast);
+    let mut updates = if auto { stream.track_upload(budget) }
+                      else { sb_h2::WindowUpdates::default() };
     let transfer = async move {
         match vision {
             Some(inner) => relay_vision(stream, users, inner).await,
@@ -341,6 +348,14 @@ async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
     let result = loop {
         tokio::select! {
             r=&mut transfer=>break r,
+            size = updates.next() => {
+                if conn.set_initial_window_size(size).is_ok() {
+                    conn.set_target_window_size(size);
+                    if std::env::var_os("SB_TEST_TRACE").is_some() {
+                        eprintln!("SB-XHTTP rx window {size}");
+                    }
+                }
+            }
             more=conn.accept()=>match more{
                 Some(Ok((_,mut second)))=>second.send_reset(h2::Reason::REFUSED_STREAM),
                 Some(Err(e))=>return Err(e.into()),
@@ -417,6 +432,7 @@ async fn read_header<T: AsyncRead + Unpin>(
 async fn relay_vision(
     stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor,
 ) -> Result<()> {
+    let stall = stream.stall_timeout();
     let mut inner = acceptor.accept(stream).await?;
     let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
     if udp {
@@ -429,7 +445,7 @@ async fn relay_vision(
     inner.write_all(&[0, 0]).await?;
     inner.flush().await?;
     let mut framed = inner.frame_server(*user.as_bytes());
-    tokio::io::copy_bidirectional_with_sizes(&mut framed, &mut remote, 32768, 32768).await?;
+    sb_h2::relay_guarded(&mut framed, &mut remote, stall).await?;
     Ok(())
 }
 async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>) -> Result<()> {

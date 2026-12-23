@@ -163,6 +163,15 @@ impl Hysteria2Inbound {
     }
 }
 
+// Covers abrupt cancellation during reload as well as the normal stop path.
+struct ClosingEndpoint(Endpoint);
+
+impl Drop for ClosingEndpoint {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"server shutting down");
+    }
+}
+
 #[async_trait::async_trait]
 impl InboundHandlerTrait for Hysteria2Inbound {
     fn handle_tcp(&self) -> bool {
@@ -174,6 +183,13 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
+        self.listen_tcp_until(tokio_util::sync::CancellationToken::new()).await
+    }
+
+    async fn listen_tcp_until(
+        &self, stop: tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<()> {
+        if stop.is_cancelled() { return Ok(()); }
         let endpoint = if let Some(cfg) = &self.gecko {
             use quinn::{Runtime, TokioRuntime};
             let udp = std::net::UdpSocket::bind(self.addr)?;
@@ -188,6 +204,7 @@ impl InboundHandlerTrait for Hysteria2Inbound {
         } else {
             Endpoint::server(self.server_config.clone(), self.addr)?
         };
+        let closing = ClosingEndpoint(endpoint.clone());
         let local_addr = endpoint.local_addr()?;
         let sources = SourceFilter::new(self.allow_lan.clone());
 
@@ -203,7 +220,8 @@ impl InboundHandlerTrait for Hysteria2Inbound {
 
         loop {
             tokio::select! {
-                incoming = endpoint.accept() => {
+                _ = stop.cancelled() => break,
+                incoming = endpoint.accept(), if handshakes.len() < 256 => {
                     let incoming = match incoming {
                         Some(i) => i,
                         None => {
@@ -253,6 +271,11 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                 }
             }
         }
+        // Notify accepted peers while the socket and runtime are still alive.
+        // A peer on a lost link must not delay service restarts indefinitely.
+        drop(handshakes);
+        drop(closing);
+        let _ = tokio::time::timeout(Duration::from_millis(900), endpoint.wait_idle()).await;
         Ok(())
     }
 

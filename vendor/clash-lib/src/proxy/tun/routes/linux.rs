@@ -245,9 +245,17 @@ fn change_policy(
     }
 
     if device.is_some() {
-        remove_stale_rules();
+        // Claim both default routes first. If a live instance owns the
+        // table, NLM_F_EXCL fails before cleanup can touch its policy.
+        let mut checked = false;
         for (i, entry) in entries.iter().enumerate() {
-            if let Err(error) = entry.add() {
+            let result = if !checked && matches!(&entry.message, Entry::Rule(_)) {
+                checked = true;
+                remove_stale_rules(&entries, table).and_then(|()| entry.add())
+            } else {
+                entry.add()
+            };
+            if let Err(error) = result {
                 for applied in entries[..i].iter().rev() {
                     if let Err(e) = applied.del() {
                         warn!("failed to roll back TUN policy: {e}");
@@ -280,30 +288,72 @@ fn is_ours(rule: &RuleMessage) -> bool {
         .any(|a| *a == RuleAttribute::Protocol(RouteProtocol::from(RULE_PROTOCOL)))
 }
 
-/// Remove the rules a previous run could not (it crashed or was killed), so
-/// they do not pile up: those tagged with [`RULE_PROTOCOL`].
-fn remove_stale_rules() {
-    let rules = match netlink::dump_messages(RouteNetlinkMessage::GetRule(
-        RuleMessage::default(),
-    )) {
-        Ok(rules) => rules,
-        Err(e) => {
-            warn!("failed to list policy rules: {e}");
-            return;
+// A protocol number alone is not ownership. Compare the complete selector,
+// including family, inversion, table, destination, mark and port. The kernel
+// supplies a priority, a default full fwmark mask and unset suppression fields.
+fn same_rule(actual: &RuleMessage, planned: &RuleMessage) -> bool {
+    if !is_ours(actual) { return false; }
+    let mut header = actual.header.clone();
+    // Large table IDs use FRA_TABLE. Some kernels also fill the legacy byte.
+    if actual.attributes.iter().any(|a| matches!(a, RuleAttribute::Table(_))) {
+        header.table = planned.header.table;
+    }
+    if header != planned.header { return false; }
+    let has_mark = planned.attributes.iter().any(|a| matches!(a, RuleAttribute::FwMark(_)));
+    let has_suppress = planned.attributes.iter().any(|a| matches!(a, RuleAttribute::SuppressPrefixLen(_)));
+    actual.attributes.iter().all(|a| match a {
+        RuleAttribute::Priority(_) => true,
+        RuleAttribute::FwMask(mask) if has_mark && *mask == u32::MAX => true,
+        RuleAttribute::SuppressPrefixLen(v) if !has_suppress && *v == u32::MAX => true,
+        _ => planned.attributes.contains(a),
+    }) && planned.attributes.iter().all(|a| actual.attributes.contains(a))
+}
+
+fn remove_stale_rules(entries: &[PolicyEntry], table: u32) -> io::Result<()> {
+    let messages = netlink::dump_messages(RouteNetlinkMessage::GetRule(RuleMessage::default()))?;
+    let mut stale = Vec::new();
+    let mut anchored = [false; 2];
+    for message in messages {
+        let RouteNetlinkMessage::NewRule(rule) = message else { continue };
+        if !is_ours(&rule) { continue; }
+        if !entries.iter().any(|entry| match &entry.message {
+            Entry::Rule(expected) => same_rule(&rule, expected),
+            Entry::Route(_) => false,
+        }) { continue; }
+        let index = (rule.header.family == AddressFamily::Inet6) as usize;
+        let private = table != MAIN_TABLE && rule.attributes.contains(&RuleAttribute::Table(table));
+        if private && rule.attributes.iter().any(|a| matches!(a, RuleAttribute::FwMark(_))) {
+            anchored[index] = true;
         }
-    };
-    for message in rules {
-        let RouteNetlinkMessage::NewRule(rule) = message else {
-            continue;
-        };
-        if !is_ours(&rule) {
-            continue;
-        }
-        warn!("removing stale TUN rule: {:?}", rule.attributes);
+        stale.push((index, private, rule));
+    }
+    for (index, private, rule) in stale {
+        // A main-table suppression rule alone cannot identify its owner.
+        if !private && !anchored[index] { continue; }
+        warn!("removing matching stale TUN rule: {:?}", rule.attributes);
         if let Err(e) = netlink::transact(RouteNetlinkMessage::DelRule(rule), 0) {
-            warn!("failed to remove stale TUN rule: {e}");
+            if e.kind() != io::ErrorKind::NotFound { return Err(e); }
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn same_protocol_is_not_enough_for_cleanup() {
+    let Entry::Rule(plan) = PolicyEntry::rule(false, 2468, "dport 53", dport_53).message
+        else { unreachable!() };
+    let mut found = plan.clone();
+    found.attributes.push(RuleAttribute::Priority(100));
+    assert!(same_rule(&found, &plan));
+    found.attributes.push(RuleAttribute::FwMark(888));
+    assert!(!same_rule(&found, &plan));
+    let Entry::Rule(other) = PolicyEntry::rule(false, 2469, "dport 53", dport_53).message
+        else { unreachable!() };
+    assert!(!same_rule(&other, &plan));
+    let mut wrong = plan.clone();
+    wrong.header.flags |= RuleFlags::Invert;
+    assert!(!same_rule(&wrong, &plan));
 }
 
 #[cfg(test)]

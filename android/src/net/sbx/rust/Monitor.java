@@ -29,7 +29,7 @@ final class Monitor extends ConnectivityManager.NetworkCallback {
     private static final class State {
         NetworkCapabilities caps;
         LinkProperties links;
-        int noV6;
+        final LinkFamily.V6Evidence v6 = new LinkFamily.V6Evidence();
     }
     private final HashMap<Network,State> paths=new HashMap<>();
     private Network best,preferred,current;
@@ -108,7 +108,7 @@ final class Monitor extends ConnectivityManager.NetworkCallback {
     @Override public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
         State s=paths.get(n);
         if(closed || s==null)return;
-        s.links=lp;s.noV6=0;step=0;schedule(70);
+        s.links=lp;step=0;schedule(70);
     }
     @Override public void onLost(Network n) {
         if(closed)return;
@@ -210,9 +210,10 @@ final class Monitor extends ConnectivityManager.NetworkCallback {
         int v4=(routes&sources&1)==0 ? local(n,"1.1.1.1") : 0;
         int v6=(routes&sources&2)==0 ? local(n,"2606:4700:4700::1111") : 0;
         int sockets=(v4==1?1:0) | (v6==2?2:0);
-        if(v6==UNROUTABLE && sources==1 && routes==3) s.noV6=Math.min(2,s.noV6+1);
-        else s.noV6=0;
-        routes=LinkFamily.effectiveRoutes(routes,sources,s.noV6>=2);
+        boolean noV6 = s.v6.missing(routes, sources, v6 == UNROUTABLE,
+                android.os.SystemClock.elapsedRealtime());
+        routes = LinkFamily.effectiveRoutes(routes, sources, noV6);
+        if(noV6) sources &= ~2;
         LinkFamily.View view=new LinkFamily.View(transport(s.caps),routes,sources,sockets,step<2);
         String key=(lp==null?"":lp.getInterfaceName())+"/"+addresses+"/"+view.policy;
         boolean changed=!n.equals(current) || !signature.equals(key);

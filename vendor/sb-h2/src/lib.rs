@@ -7,7 +7,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
@@ -62,81 +62,13 @@ pub fn response() -> Response<()> {
         .body(())
         .unwrap()
 }
-#[derive(Clone, Debug, Default)]
-pub struct Hint(Arc<Mutex<Option<(usize, Instant)>>>, Arc<AtomicUsize>);
-struct Lease {
-    owner: Hint,
-    n: usize,
-    at: Instant,
-    sample: Option<Duration>,
-    received: usize,
-}
-impl Hint {
-    fn reserve(&self, fixed: usize) -> Lease {
-        let mut n = fixed;
-        if n == 0 {
-            n = self
-                .0
-                .lock()
-                .unwrap()
-                .filter(|(_, at)| at.elapsed() < Duration::from_secs(120))
-                .map(|t| t.0)
-                .unwrap_or(4 * MIB);
-            if n > 4 * MIB
-                && self
-                    .1
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        let next = cur + n - 4 * MIB;
-                        (next <= 24 * MIB).then_some(next)
-                    })
-                    .is_err()
-            {
-                n = 4 * MIB;
-            }
-        }
-        Lease {
-            owner: self.clone(),
-            n,
-            at: Instant::now(),
-            sample: None,
-            received: if fixed == 0 { 0 } else { usize::MAX },
-        }
-    }
-}
-impl Lease {
-    fn start(&mut self) {
-        let d = self.at.elapsed();
-        self.at = Instant::now();
-        if self.received != usize::MAX
-            && (Duration::from_millis(1)..=Duration::from_millis(250)).contains(&d)
-        {
-            self.sample = Some(d);
-        }
-    }
-    fn account(&mut self, len: usize) {
-        let Some(rtt) = self.sample else { return };
-        self.received += len;
-        if self.at.elapsed() > 3 * rtt {
-            self.sample = None;
-            return;
-        }
-        if self.received >= 2 * self.n {
-            self.sample = None;
-            let mut g = self.owner.0.lock().unwrap();
-            let prev = g
-                .filter(|(_, at)| at.elapsed() < Duration::from_secs(120))
-                .map_or(0, |p| p.0);
-            *g = Some((prev.max((self.n * 2).min(16 * MIB)), Instant::now()));
-        }
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if self.received != usize::MAX && self.n > 4 * MIB {
-            self.owner.1.fetch_sub(self.n - 4 * MIB, Ordering::AcqRel);
-        }
-    }
-}
+mod window;
+pub use window::{BASE_WINDOW, Hint, WindowUpdates, network_changed};
+use window::Lease;
+
+mod relay;
+pub use relay::relay_guarded;
+
 // A received DATA frame is already proof of progress. Do not spend a PING
 // on a busy download. Upload-only streams still get an independent probe.
 struct Progress {
@@ -192,13 +124,26 @@ pub struct Stream {
     driver: Option<Driver>,
 }
 impl Stream {
+    pub fn stall_timeout(&self) -> Duration {
+        self.send.stall
+    }
+
+    // Only the single-stream server uses this. Uploads share a budget per
+    // listener, never a speed hint learned from another user or network.
+    pub fn track_upload(&mut self, budget: &Hint) -> WindowUpdates {
+        let mut lease = budget.upload();
+        let updates = lease.updates();
+        self.lease = Some(lease);
+        updates
+    }
+
     pub fn new(rx: RecvStream, tx: SendStream<Bytes>, fast: bool) -> Self {
         Self {
             rx,
             send: Sender {
                 tx,
                 done: false,
-                stall: Duration::from_secs(if fast { 60 } else { 75 }),
+                stall: if fast { Duration::from_secs(60) } else { Duration::from_secs(75) },
                 wait: None,
             },
             pending: Bytes::new(),
@@ -253,6 +198,7 @@ async fn upload<W: AsyncWrite + Unpin>(
     pending: &mut Bytes,
     dst: &mut W,
     stall: Duration,
+    lease: &mut Option<Lease>,
 ) -> io::Result<u64> {
     let mut total = 0u64;
     loop {
@@ -276,6 +222,7 @@ async fn upload<W: AsyncWrite + Unpin>(
             .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"SB-XHTTP destination write stalled"))??;
         if n==0 {return Err(io::ErrorKind::WriteZero.into());}
         pending.advance(n);
+        if let Some(sample) = lease { sample.account(n); }
         rx.flow_control().release_capacity(n).map_err(io::Error::other)?;
         total += n as u64;
         if pending.is_empty() { *pending=Bytes::new(); }
@@ -297,6 +244,7 @@ impl Stream {
         let mut rx = self.rx;
         let mut pending = self.pending;
         let mut send = self.send;
+        let mut lease = self.lease;
         let download = async {
             let mut total = 0u64;
             let mut slab = BytesMut::with_capacity(32768);
@@ -321,7 +269,7 @@ impl Stream {
                 }
             }
         };
-        tokio::try_join!(upload(&mut rx, &mut pending, &mut w, stall), download)
+        tokio::try_join!(upload(&mut rx, &mut pending, &mut w, stall, &mut lease), download)
     }
 }
 
@@ -454,6 +402,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return Err(invalid("invalid SB-XHTTP profile"));
     }
     let mut lease = hint.reserve(window);
+    let mut updates = lease.updates();
     let req = Request::post(
         http::Uri::builder()
             .scheme("https")
@@ -498,7 +447,23 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             }
         };
-        tokio::select! {_=conn=>{},_=keepalive=>{}}
+        tokio::pin!(keepalive);
+        loop {
+            tokio::select! {
+                _ = &mut conn => break,
+                _ = &mut keepalive => break,
+                n = updates.next() => {
+                    // SETTINGS can already be in flight. A refused resize
+                    // never fails the data stream or increases only one limit.
+                    if conn.set_initial_window_size(n).is_ok() {
+                        conn.set_target_window_size(n);
+                        if std::env::var_os("SB_TEST_TRACE").is_some() {
+                            eprintln!("SB-XHTTP rx window {n}");
+                        }
+                    }
+                }
+            }
+        }
     });
     let driver = Driver { task, progress };
     let (reply, tx) = sender.send_request(req, false).map_err(io::Error::other)?;
@@ -537,13 +502,13 @@ mod tests {
     #[test]
     fn bounded_hints() {
         let h = Hint::default();
-        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now()));
+        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now(), window::generation()));
         let a = h.reserve(0);
         let b = h.reserve(0);
         assert_eq!((a.n, b.n, h.reserve(0).n), (16 * MIB, 16 * MIB, 4 * MIB));
         drop(a);
         assert_eq!(h.reserve(0).n, 16 * MIB);
-        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now() - Duration::from_secs(121)));
+        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now() - Duration::from_secs(121), window::generation()));
         assert_eq!(h.reserve(0).n, 4 * MIB);
     }
     #[test]
@@ -674,7 +639,7 @@ mod relay_tests {
     #[tokio::test]
     async fn cancelled_dial_releases_window_and_driver() {
         let h = Hint::default();
-        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now()));
+        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now(), window::generation()));
         let (a, mut b) = duplex(16384);
         assert!(
             timeout(

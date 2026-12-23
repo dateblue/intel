@@ -46,6 +46,17 @@ public final class LinkFamilyTest {
         check(LinkFamily.connection("KR-xhttp",0,2).equals("空闲 · 上次 IPv6"),"idle");
         check(LinkFamily.connection("SG-hy2",0,0).equals("等待应用访问"),"new selection");
         check(LinkFamily.connection("DIRECT",0,0).equals("直连"),"direct mode");
+        LinkFamily.V6Evidence evidence = new LinkFamily.V6Evidence();
+        check(!evidence.missing(3,1,true,0), "one failure during DHCP");
+        check(!evidence.missing(3,1,true,70), "duplicate callbacks");
+        check(evidence.missing(3,1,true,850), "IPv4 with stale IPv6 route");
+        check(!evidence.missing(3,3,true,900), "real IPv6 restored");
+        check(!evidence.missing(1,3,true,1000), "address awaiting route");
+        check(!evidence.missing(1,3,false,1800), "permission failure or working socket");
+        check(!evidence.missing(1,3,true,1900), "reset after inconclusive lookup");
+        check(evidence.missing(1,3,true,2800), "IPv4 with stale IPv6 address");
+        check(!new LinkFamily.V6Evidence().missing(1,3,true,3700), "new network");
+        check(!evidence.missing(2,2,true,4800), "native IPv6 survives handoff");
         System.out.println("Android physical network and dashboard tests passed");
     }
 }

@@ -129,9 +129,9 @@ pub fn direct(v: &J) -> Result<(&str, usize, bool)> {
     let w = if t["direct_receive_window"].is_null() {
         0
     } else {
-        t["direct_receive_window"]
-            .as_u64()
-            .context("window must be bytes")? as usize
+        usize::try_from(t["direct_receive_window"]
+            .as_u64().context("window must be bytes")?)
+            .context("window exceeds platform capacity")?
     };
     ensure!(
         w == 0 || (sb_h2::MIB..=16 * sb_h2::MIB).contains(&w),

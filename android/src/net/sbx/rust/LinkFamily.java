@@ -39,6 +39,27 @@ final class LinkFamily {
         if(confirmedNoV6 && (routes & 1)!=0 && sources==1)return routes & ~2;
         return routes;
     }
+    // One instance per Android Network. A partial route/address pair is
+    // inconclusive until two independent, spaced kernel failures. Repeated
+    // capability callbacks and other radios must not increment the counter.
+    static final class V6Evidence {
+        private int shape;
+        private long first;
+        boolean missing(int routes, int sources, boolean unreachable, long now) {
+            boolean partial = (routes == 3 && sources == 1) || (routes == 1 && sources == 3);
+            if (!partial || !unreachable) {
+                shape = 0;
+                return false;
+            }
+            int key = (routes << 2) | sources;
+            if (shape != key || now < first) {
+                shape = key;
+                first = now;
+                return false;
+            }
+            return now - first >= 500;
+        }
+    }
     static final class View {
         final String transport;
         final int ready, policy;

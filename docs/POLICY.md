@@ -1,4 +1,4 @@
-# R2.5 的 DNS、TUN 与路由
+# R2.6 的 DNS、TUN 与路由
 
 Linux 旁路由上要接管发往网关本地地址的 DNS，请按 [LAN DNS 说明](LAN_DNS.md) 启用 auto_redirect。
 
@@ -96,3 +96,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-Windows.ps1 -Pane
 ~~~
 
 默认检查 TUN 地址 172.18.0.1、DNS 172.18.0.2 和回环面板 9090。可用 `-PanelPort 9999`、`-TunAddress` 与 `-TunDns` 指定实际值。添加 `-Offline` 时只查本机进程、网卡、路由、DNS 设置和面板。默认还会用虚拟 DNS 查询百度和 Google 的 A 与 AAAA 记录，经系统解析访问这两个站点的 IPv4 HTTPS。纯 IPv4 网络上直连域名的 AAAA 可以为空。检测到面板页面不代表已通过 API 身份验证，检测到 TUN 路由不代表物理网卡具有 IPv6。停止检查只确认进程和指定地址消失，退出后还要试一次普通网页。
+
+## Linux 策略规则的归属
+
+R2.6 先申请本次 TUN 的路由，再清理符合本程序特征的历史规则。仅凭协议号 236 不能判定规则的归属。涉及主路由表的旧规则还要有同一地址族私有表规则作依据。不要与其他程序共用相同的表号、标记和规则组合。服务停止后用 ip -4 rule 和 ip -6 rule 核对现场，尤其注意从外网连接设备时的管理回程。
