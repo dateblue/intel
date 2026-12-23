@@ -1,6 +1,12 @@
-# R2.6 的 DNS、TUN 与路由
+# R2.6.1 的 DNS、TUN 与路由
 
 Linux 旁路由上要接管发往网关本地地址的 DNS，请按 [LAN DNS 说明](LAN_DNS.md) 启用 auto_redirect。
+
+## DNS 连接与查询复用
+
+TUN 客户端用 TCP 查询时，内核只响应有效的 EDNS TCP Keepalive 请求。当前本地超时是 5 秒。该选项不进入缓存或上游，UDP 不返回此选项。上游 TCP 和 DoT 连接使用各自收到的空闲提示。未通告时不额外设置 10 秒上限。
+
+常规 A 和 AAAA 查询按上游和类型独立合并。并发请求还要匹配网络代次、是否带 EDNS 及相应的载荷上限。DNSSEC DO、ECS 和其他需要单独处理的选项不参与共享。命中 FakeIP 的 HTTPS 和 SVCB 仍返回成功空答案。
 
 ## 同一份配置怎样适应不同网络
 

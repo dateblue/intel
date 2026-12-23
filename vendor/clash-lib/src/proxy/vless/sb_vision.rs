@@ -376,3 +376,24 @@ impl AsyncWrite for Framed {
     }
 }
 impl ProxyStream for Framed {}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[doc(hidden)]
+pub fn check_frame_padding() {
+    let (io, _peer) = tokio::io::duplex(4096);
+    let id = [0x61; 16];
+    let mut stream = Framed::new(Box::new(io), id, Arc::default(), false);
+    let payload = [22, 3, 3, 0, 1, 0];
+    stream.pending.resize(2048, 0xfe);
+    stream.pending.clear();
+    assert_eq!(stream.enqueue(&payload), payload.len());
+    let frame = &stream.pending[..];
+    assert_eq!(&frame[..16], &id);
+    let body = usize::from(u16::from_be_bytes([frame[17], frame[18]]));
+    let pad = usize::from(u16::from_be_bytes([frame[19], frame[20]]));
+    assert_eq!(body, payload.len());
+    assert_eq!(&frame[21..21 + body], &payload);
+    assert_eq!(frame.len(), 21 + body + pad);
+    assert!((900..1400).contains(&(body + pad)));
+    assert!(!frame[21 + body..].iter().all(|b| *b == 0xfe));
+}

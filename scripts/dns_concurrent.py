@@ -55,25 +55,37 @@ def run(exe, st):
             pass
     else:
         raise RuntimeError("local DNS listener not ready")
-    # Use independent sockets and IDs. The same hostname fans out in both families.
+    for edns in (False, True):
+        up.counts.clear()
+        burst(st, listen, edns)
+        assert up.counts == {1: 1, 28: 1}, up.counts
+    print("PASS DNS burst: 32 independent IDs, one request per family per name, plain and EDNS")
+
+
+def burst(st, listen, edns):
     sockets=[]
     for i in range(16):
         s=st.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
         s.settimeout(5)
         ty=1 if i%2==0 else 28
-        ident=401+i
-        data=wire(ident,"parallel.example.org",ty)
+        ident = 401 + i + (16 if edns else 0)
+        data = wire(ident, "parallel-opt.example.org" if edns else "parallel.example.org", ty)
+        sockets.append((s, ident, ty, len(data)))
+        if edns:
+            # Mix empty OPT and transport-only OPT under identical EDNS limits.
+            options = b"\0\x0b\0\0" if (i // 2) % 2 else b""
+            data = data[:10] + b"\0\1" + data[12:] + struct.pack(
+                "!BHHIH", 0, 41, 1232, 0, len(options)) + options
         s.sendto(data,listen)
-        sockets.append((s,ident,ty,len(data)))
     for s,ident,ty,end in sockets:
         reply=s.recv(4096)
         rid,flags,qd,count,_,_=struct.unpack("!6H",reply[:12])
         assert (rid,flags & 15,qd,count)==(ident,0,1,1)
         assert int.from_bytes(reply[end-4:end-2],"big")==ty
         ip="192.0.2.77" if ty==1 else "fd01::77"
-        assert reply.endswith(ipaddress.ip_address(ip).packed)
-    assert up.counts=={1:1,28:1},up.counts
-    print("PASS DNS burst: 16 responses, independent IDs, one upstream request per family")
+        offset = end + 2 if reply[end] & 0xc0 == 0xc0 else reply.index(0, end) + 1
+        packed = ipaddress.ip_address(ip).packed
+        assert reply[offset+10:offset+10+len(packed)] == packed
 
 
 if __name__=="__main__":

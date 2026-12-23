@@ -18,7 +18,7 @@ fn sum(bytes: &[u8]) -> [u8; 2] {
     }
     (!(total as u16)).to_be_bytes()
 }
-fn packet(v6: bool, blocked: bool) -> Vec<u8> {
+fn packet(v6: bool, blocked: bool, options: Option<&[u8]>) -> Vec<u8> {
     let mut udp = vec![
         0xb2, 0x33, 0, 53, 0, 0, 0, 0, 0xfe, 0x11, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
     ];
@@ -28,6 +28,12 @@ fn packet(v6: bool, blocked: bool) -> Vec<u8> {
         b"\x03app\x04test\0"
     });
     udp.extend([0, if v6 { 28 } else { 1 }, 0, 1]);
+    if let Some(opts) = options {
+        udp[19] = 1; // ARCOUNT
+        udp.extend([0, 0, 41, 4, 208, 0, 0, 0, 0]);
+        udp.extend((opts.len() as u16).to_be_bytes());
+        udp.extend_from_slice(opts);
+    }
     let n = udp.len() as u16;
     udp[4..6].copy_from_slice(&n.to_be_bytes());
     let mut p = vec![];
@@ -81,7 +87,21 @@ async fn both_virtual_gateways_intercept_dns() {
     let mut inputs = Vec::new();
     for v6 in [false, true] {
         for blocked in [false, true] {
-            inputs.push(packet(v6, blocked));
+            inputs.push(packet(v6, blocked, None));
+        }
+    }
+    // Reuse the same TCP session, mixing normal, invalid, and omitted
+    // options. The in-memory fixture checks TCP and UDP independently.
+    let options: &[&[u8]] = &[
+        &[0, 11, 0, 0],
+        &[],
+        &[0, 11, 0, 2, 0, 100],
+        &[0, 11, 0, 0, 0, 11, 0, 0],
+        &[0, 11, 0, 0, 0xfd, 0xe9, 0, 1, 9],
+    ];
+    for v6 in [false, true] {
+        for opts in options {
+            inputs.push(packet(v6, false, Some(*opts)));
         }
     }
     let result = timeout(
@@ -91,7 +111,7 @@ async fn both_virtual_gateways_intercept_dns() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(result.len(), 4);
+    assert_eq!(result.len(), 4 + 2 * options.len());
     let mut responses = result.iter();
     for v6 in [false, true] {
         for blocked in [false, true] {
@@ -109,6 +129,16 @@ async fn both_virtual_gateways_intercept_dns() {
             if !blocked && !v6 {
                 assert!(dns.ends_with(&[192, 0, 2, 41]));
             }
+        }
+    }
+    for _ in 0..2 {
+        for opts in options {
+            let packet = responses.next().unwrap();
+            assert!(packet.ends_with(if opts.ends_with(&[0xfd, 0xe9, 0, 1, 9]) {
+                &[0, 5, 0xfd, 0xe9, 0, 1, 9][..]
+            } else {
+                &[0, 0][..]
+            }));
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

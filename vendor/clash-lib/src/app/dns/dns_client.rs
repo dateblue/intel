@@ -6,13 +6,13 @@ use std::{
     net::{self, IpAddr},
     str::FromStr,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 
 use hickory_net::{
-    BufDnsStreamHandle, DnsHandle, client,
+    BufDnsStreamHandle, DnsHandle, NetError, client,
     h2::HttpsClientStream,
     tcp::TcpClientStream,
     tls::tls_client_connect,
@@ -29,7 +29,7 @@ use hickory_proto::{
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
     sync::{RwLock, Semaphore},
-    task::JoinHandle,
+    task::{Id, JoinHandle},
     time::timeout,
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -46,6 +46,7 @@ use crate::{
     proxy::OutboundHandler,
 };
 use anyhow::anyhow;
+use watfaq_dns::keepalive;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DNSNetMode {
@@ -186,7 +187,7 @@ mod tests {
         client.opts.port = addr.port();
         client.opts.net = DNSNetMode::Tcp;
         client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
-        let handle = client.connect().await.unwrap();
+        let handle = client.connect().await.unwrap().client;
         let mut msg = Message::query();
         msg.add_query(op::Query::query(
             Name::from_ascii("batch.test.").unwrap(),
@@ -515,6 +516,52 @@ struct Inner {
     /// Bumped by `reset`: a connection set up before it may use the old
     /// interface, and is not kept.
     generation: u64,
+    idle: PeerIdle,
+}
+
+/// Kept under the existing pool lock. No task, interval or per-query timer
+/// is needed to age idle streams. No hint means no arbitrary idle cutoff.
+#[derive(Default)]
+struct PeerIdle {
+    last_answer: Option<Instant>,
+    limit: Option<Duration>,
+}
+
+impl PeerIdle {
+    fn available(&self) -> bool {
+        match (self.limit, self.last_answer) {
+            (Some(limit), _) if limit.is_zero() => false,
+            (Some(limit), Some(last)) => last.elapsed() < limit,
+            _ => true,
+        }
+    }
+
+    fn answered(&mut self, hint: Option<Duration>) {
+        self.last_answer = Some(Instant::now());
+        // A late in-flight reply must never reopen a retired stream.
+        if hint.is_some() && self.limit != Some(Duration::ZERO) {
+            self.limit = hint;
+        }
+    }
+}
+
+struct Active {
+    client: client::Client<DnsRuntimeProvider>,
+    task: Id,
+    reused: bool,
+    timed: bool,
+}
+
+fn stream_closed(err: &NetError) -> bool {
+    use std::io::ErrorKind;
+    match err {
+        NetError::ConnectionClosed => true,
+        NetError::Io(e) => matches!(e.kind(),
+            ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof |
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
 }
 
 const STREAM_QUERY_LIMIT: usize = 32;
@@ -543,18 +590,67 @@ impl DnsClient {
     }
 
     /// The current client handle, if its background task is still running.
-    async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
+    async fn live_client(&self) -> Option<Active> {
         let inner = self.inner.read().await;
         match (&inner.c, &inner.bg_handle) {
-            (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
+            (Some(c), Some(bg)) if !bg.is_finished() && inner.idle.available() => {
+                Some(Active {
+                    client: c.clone(),
+                    task: bg.id(),
+                    reused: inner.idle.last_answer.is_some(),
+                    timed: inner.idle.limit.is_some(),
+                })
+            }
             _ => None,
         }
+    }
+
+    async fn acquire(&self) -> anyhow::Result<Active> {
+        if let Some(active) = self.live_client().await {
+            return Ok(active);
+        }
+        let _rebuild = self.rebuild_lock.lock().await;
+        // Waiters share the replacement instead of rebuilding in parallel.
+        if let Some(active) = self.live_client().await {
+            return Ok(active);
+        }
+        info!("initializing dns client: {self:?}");
+        self.connect().await
+    }
+
+    // Do not let an old stream's delayed failure retire its replacement.
+    async fn note_stream(&self, task: Id, hint: Option<Duration>) {
+        let mut inner = self.inner.write().await;
+        if inner.bg_handle.as_ref().is_some_and(|bg| bg.id() == task) {
+            inner.idle.answered(hint);
+        }
+    }
+
+    fn request(&self, msg: &Message) -> DnsRequest {
+        let mut outbound = msg.clone();
+        keepalive::strip(&mut outbound);
+        self.apply_edns_client_subnet(&mut outbound);
+        if outbound.metadata.id == 0 {
+            outbound.metadata.id = rand::random();
+        }
+        DnsRequest::new(outbound, DnsRequestOptions::default())
+    }
+
+    async fn send_once(&self, active: &Active, msg: &Message) -> Result<Message, NetError> {
+        let mut answer = active.client.send(self.request(msg))
+            .first_answer().await?.into_message();
+        let hint = keepalive::take_timeout(&mut answer);
+        // A warm stream without a peer timeout needs no per-answer write lock.
+        if self.stream_slots.is_some() && (!active.reused || active.timed || hint.is_some()) {
+            self.note_stream(active.task, hint).await;
+        }
+        Ok(answer)
     }
 
     /// Connects and publishes the new client. A connection that a reset
     /// overtook may use the interface from before it: it is dropped, and
     /// the connect repeated with the current one. Run under `rebuild_lock`.
-    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
+    async fn connect(&self) -> anyhow::Result<Active> {
         loop {
             let generation = self.inner.read().await.generation;
             let (client, bg) = self.rebuild_with_retries().await?;
@@ -574,15 +670,19 @@ impl DnsClient {
         generation: u64,
         client: client::Client<DnsRuntimeProvider>,
         bg: JoinHandle<()>,
-    ) -> Option<client::Client<DnsRuntimeProvider>> {
+    ) -> Option<Active> {
         let mut inner = self.inner.write().await;
         if inner.generation != generation {
             bg.abort();
             return None;
         }
+        let task = bg.id();
+        // Dropping the old handle detaches it. Existing borrowers can finish
+        // before Hickory drops the old exchange. A reset still aborts promptly.
+        inner.idle = PeerIdle::default();
         inner.c = Some(client.clone());
         inner.bg_handle = Some(bg);
-        Some(client)
+        Some(Active { client, task, reused: false, timed: false })
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.
@@ -774,6 +874,7 @@ impl Client for DnsClient {
             bg.abort();
         }
         inner.c = None;
+        inner.idle = PeerIdle::default();
     }
 
     #[instrument(skip(msg), level = "trace")]
@@ -782,45 +883,34 @@ impl Client for DnsClient {
             Some(slots) => Some(slots.acquire().await?),
             None => None,
         };
-        // Neither lock is held across the upstream query: the client handle
-        // is cloned out, and (re)connects run under `rebuild_lock` only.
-        let client = match self.live_client().await {
-            Some(client) => client,
-            None => {
-                let _rebuild = self.rebuild_lock.lock().await;
-                // Another query may have rebuilt the stream while we waited.
-                match self.live_client().await {
-                    Some(client) => client,
-                    None => {
-                        if self.inner.read().await.bg_handle.is_some() {
-                            warn!(
-                                "dns client background task is finished, likely \
-                                 connection closed, restarting a new one"
-                            );
-                        } else {
-                            info!("initializing dns client: {self:?}");
-                        }
-                        self.connect().await?
-                    }
+        let active = self.acquire().await?;
+        let response = match self.send_once(&active, msg).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                if self.stream_slots.is_none() || !stream_closed(&e) {
+                    return Err(Error::DNSError(e.to_string()).into());
                 }
+                self.note_stream(active.task, Some(Duration::ZERO)).await;
+                // Only replay an ordinary read on a previously working stream
+                // that closed underneath us. Never replay timeouts or RCODEs.
+                if !active.reused || !dns::helper::shareable_address_query(msg) {
+                    return Err(Error::DNSError(e.to_string()).into());
+                }
+                drop(active);
+                timeout(TCP_RETRY_TIMEOUT, async {
+                    let next = self.acquire().await?;
+                    self.send_once(&next, msg).await
+                        .map_err(|e| anyhow!(Error::DNSError(e.to_string())))
+                }).await.map_err(|_| Error::DNSError("DNS reconnect timed out".into()))??
             }
         };
-
-        let mut outbound = msg.clone();
-        self.apply_edns_client_subnet(&mut outbound);
-        if outbound.metadata.id == 0 {
-            outbound.metadata.id = rand::random();
-        }
-        let req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        let response = client
-            .send(req.clone())
-            .first_answer()
-            .await
-            .map_err(|err| Error::DNSError(err.to_string()))?
-            .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
+            let req = self.request(msg);
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
-                Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),
+                Ok(Ok(mut full)) if !is_server_failure(&full) => {
+                    keepalive::strip(&mut full);
+                    return Ok(full);
+                }
                 Ok(Ok(full)) => warn!(
                     "{}: retry over TCP failed: {}",
                     self.id(),

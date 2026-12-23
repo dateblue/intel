@@ -1,6 +1,7 @@
 //! DNS hijacking shared by the TUN and TPROXY inbounds.
 
 use crate::app::dns::{ThreadSafeDNSResolver, exchange_with_resolver};
+use hickory_net::xfer::Protocol;
 use hickory_proto::op::{Message, ResponseCode};
 use std::{future::Future, io};
 use tokio::task::JoinSet;
@@ -16,8 +17,10 @@ const MAX_IN_FLIGHT: usize = 256;
 pub(crate) async fn exchange(
     resolver: &ThreadSafeDNSResolver,
     wire: &[u8],
+    protocol: Protocol,
 ) -> io::Result<Vec<u8>> {
-    let query = Message::from_vec(wire).map_err(io::Error::other)?;
+    let mut query = Message::from_vec(wire).map_err(io::Error::other)?;
+    let hop = watfaq_dns::keepalive::ClientHop::begin(&mut query, protocol);
     trace!("hijack dns request: {query:?}");
     let encoded = match exchange_with_resolver(resolver, &query).await {
         Ok(mut response) => {
@@ -27,6 +30,7 @@ pub(crate) async fn exchange(
             // cached answer does keep it. The DNS listener in clash-dns
             // likewise builds its header from the request.
             response.metadata.id = query.metadata.id;
+            hop.finish(&mut response);
             trace!("hijack dns response: {response:?}");
             response.to_vec().map_err(io::Error::other)
         }
@@ -34,7 +38,9 @@ pub(crate) async fn exchange(
     };
     encoded.or_else(|e| {
         warn!("hijacked dns exchange failed, answering SERVFAIL: {e}");
-        server_failure(&query).to_vec().map_err(io::Error::other)
+        let mut failure = server_failure(&query);
+        hop.finish(&mut failure);
+        failure.to_vec().map_err(io::Error::other)
     })
 }
 
@@ -107,7 +113,7 @@ impl DnsHijacker {
         self.saturated = false;
         let resolver = self.resolver.clone();
         self.tasks.spawn(async move {
-            match exchange(&resolver, &query).await {
+            match exchange(&resolver, &query, Protocol::Udp).await {
                 Ok(data) => reply(fit_udp(&query, data)).await,
                 Err(e) => warn!("dropping hijacked dns query: {e}"),
             }
@@ -156,7 +162,7 @@ mod tests {
     #[tokio::test]
     async fn fake_ip_preserves_txt_queries() {
         let req = txt_query();
-        let wire = exchange(&txt_resolver(), &req.to_vec().unwrap())
+        let wire = exchange(&txt_resolver(), &req.to_vec().unwrap(), Protocol::Udp)
             .await
             .unwrap();
         let reply = Message::from_vec(&wire).unwrap();
@@ -174,7 +180,7 @@ mod tests {
             .returning(|_| Err(anyhow::anyhow!("upstream timed out")));
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
         let req = txt_query();
-        let wire = exchange(&resolver, &req.to_vec().unwrap()).await.unwrap();
+        let wire = exchange(&resolver, &req.to_vec().unwrap(), Protocol::Udp).await.unwrap();
         let reply = Message::from_vec(&wire).unwrap();
         assert_eq!(reply.metadata.id, req.metadata.id);
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
@@ -184,7 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn undecodable_query_gets_no_reply() {
-        assert!(exchange(&txt_resolver(), b"\x00").await.is_err());
+        assert!(exchange(&txt_resolver(), b"\x00", Protocol::Udp).await.is_err());
     }
 
     #[tokio::test]

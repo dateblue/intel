@@ -1,4 +1,5 @@
 use crate::{app::dns::ThreadSafeDNSResolver, proxy::dns_hijack::exchange};
+use hickory_net::xfer::Protocol;
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -8,12 +9,18 @@ pub(super) async fn serve_tcp(
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     resolver: &ThreadSafeDNSResolver,
 ) -> io::Result<()> {
+    // Reuse normal query buffers only inside this TCP session. Release
+    // oversized frames after use, even when the client keeps the stream.
+    let mut query = Vec::new();
     loop {
         tokio::time::timeout(watfaq_dns::DEFAULT_DNS_SERVER_TIMEOUT, async {
             let len = stream.read_u16().await?;
-            let mut query = vec![0; usize::from(len)];
+            query.resize(usize::from(len), 0);
             stream.read_exact(&mut query).await?;
-            let response = exchange(resolver, &query).await?;
+            let response = exchange(resolver, &query, Protocol::Tcp).await?;
+            if query.capacity() > 4096 {
+                query = Vec::new();
+            }
             stream
                 .write_u16(u16::try_from(response.len()).map_err(io::Error::other)?)
                 .await?;

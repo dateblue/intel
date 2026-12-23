@@ -71,7 +71,7 @@ impl Decoder for Hy2TcpReqCodec {
         if src.is_empty() {
             return Ok(None);
         }
-        let mut tmp = src.clone();
+        let mut tmp = &src[..];
         // A `VarInt::decode` error here means the buffer does not yet hold the
         // full varint (quinn's only decode error is `UnexpectedEnd`). Since the
         // request may arrive split across QUIC reads — especially given the up
@@ -107,7 +107,7 @@ impl Decoder for Hy2TcpReqCodec {
         if tmp.remaining() < addr_len {
             return Ok(None);
         }
-        let addr_bytes: Vec<u8> = tmp.split_to(addr_len).into();
+        let (addr_bytes, mut tmp) = tmp.split_at(addr_len);
         // Padding length + bytes
         let Ok(padding_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
@@ -125,11 +125,10 @@ impl Decoder for Hy2TcpReqCodec {
         }
         tmp.advance(padding_len);
 
-        // Commit: advance src by amount consumed
+        // Do not commit partial frames or copy the coalesced TCP payload.
+        let addr = to_socksaddr(addr_bytes)?;
         let consumed = src.remaining() - tmp.remaining();
         src.advance(consumed);
-
-        let addr = to_socksaddr(&addr_bytes)?;
         Ok(Some(Hy2TcpReq { addr }))
     }
 }
@@ -155,18 +154,18 @@ impl Encoder<Hy2TcpResp> for Hy2TcpRespEncoder {
         item: Hy2TcpResp,
         buf: &mut BytesMut,
     ) -> Result<(), Self::Error> {
-        let pad = padding(64..=512);
+        let pad_len = rand::random_range(64u32..=512);
         let msg_bytes = item.msg.into_bytes();
         let msg_var = VarInt::from_u32(msg_bytes.len() as u32);
-        let pad_var = VarInt::from_u32(pad.len() as u32);
+        let pad_var = VarInt::from_u32(pad_len);
         buf.reserve(
-            1 + var_size(msg_var) + msg_bytes.len() + var_size(pad_var) + pad.len(),
+            1 + var_size(msg_var) + msg_bytes.len() + var_size(pad_var) + pad_len as usize,
         );
         buf.put_u8(item.status);
         msg_var.encode(buf);
         buf.put_slice(&msg_bytes);
         pad_var.encode(buf);
-        buf.put_slice(&pad);
+        buf.extend(padding_bytes(pad_len));
         Ok(())
     }
 }
@@ -179,9 +178,9 @@ impl Decoder for Hy2TcpCodec {
         &mut self,
         src: &mut BytesMut,
     ) -> Result<Option<Self::Item>, Self::Error> {
-        // The response may arrive split across QUIC reads: parse from a copy
+        // A response may be split across QUIC reads. Use a borrowed cursor
         // and return `Ok(None)` until the whole frame is buffered.
-        let mut tmp = src.clone();
+        let mut tmp = &src[..];
         if !tmp.has_remaining() {
             return Ok(None);
         }
@@ -199,7 +198,7 @@ impl Decoder for Hy2TcpCodec {
         if tmp.remaining() < msg_len {
             return Ok(None);
         }
-        let msg: Vec<u8> = tmp.split_to(msg_len).into();
+        let (msg, mut tmp) = tmp.split_at(msg_len);
 
         let Ok(padding_len) = VarInt::decode(&mut tmp) else {
             return Ok(None);
@@ -217,22 +216,25 @@ impl Decoder for Hy2TcpCodec {
         }
         tmp.advance(padding_len);
 
+        let msg = std::str::from_utf8(msg)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?
+            .to_owned();
         let consumed = src.remaining() - tmp.remaining();
         src.advance(consumed);
-
-        let msg = String::from_utf8(msg)
-            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
         Ok(Hy2TcpResp { status, msg }.into())
     }
 }
 
+// Every appended byte is newly generated. Reserve alone never makes
+// old capacity readable, even when the frame buffer is reused.
+#[inline]
+fn padding_bytes(len: u32) -> impl Iterator<Item = u8> {
+    rand::distr::Alphanumeric.sample_iter(rand::rng()).take(len as usize)
+}
+
 #[inline]
 pub fn padding(range: std::ops::RangeInclusive<u32>) -> Vec<u8> {
-    let len = rand::random_range(range) as usize;
-    rand::distr::Alphanumeric
-        .sample_iter(rand::rng())
-        .take(len)
-        .collect()
+    padding_bytes(rand::random_range(range)).collect()
 }
 
 impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
@@ -245,8 +247,8 @@ impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
     ) -> Result<(), Self::Error> {
         const REQ_ID: VarInt = VarInt::from_u32(0x401);
 
-        let padding = padding(64..=512);
-        let padding_var = VarInt::from_u32(padding.len() as u32);
+        let pad_len = rand::random_range(64u32..=512);
+        let padding_var = VarInt::from_u32(pad_len);
 
         let addr = item.to_string().into_bytes();
         let addr_var = VarInt::from_u32(addr.len() as u32);
@@ -256,7 +258,7 @@ impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
                 + var_size(padding_var)
                 + var_size(addr_var)
                 + addr.len()
-                + padding.len(),
+                + pad_len as usize,
         );
 
         REQ_ID.encode(buf);
@@ -265,7 +267,7 @@ impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
         buf.put_slice(&addr);
 
         padding_var.encode(buf);
-        buf.put_slice(&padding);
+        buf.extend(padding_bytes(pad_len));
 
         Ok(())
     }

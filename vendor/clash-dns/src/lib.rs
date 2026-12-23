@@ -6,6 +6,7 @@ use std::{future::Future, net::SocketAddr};
 
 
 mod handler;
+pub mod keepalive;
 
 #[cfg(test)]
 mod tls;

@@ -37,15 +37,38 @@ pub async fn check_tun_packets(
             tx.write_all(&q[offset..]).await?;
             let mut frame = vec![0; tx.read_u16().await? as usize];
             tx.read_exact(&mut frame).await?;
+            use hickory_proto::{op::Message, rr::rdata::opt::{EdnsCode, EdnsOption}};
+            let question = Message::from_vec(&q[offset..])?;
+            let requested = question.edns.as_ref().is_some_and(|e| {
+                let mut it = e.options().options.iter().filter(|(c, _)| *c == EdnsCode::Keepalive);
+                matches!(it.next(), Some((_, EdnsOption::Unknown(11, b))) if b.is_empty())
+                    && it.next().is_none()
+            });
+            let mut tcp_answer = Message::from_vec(&frame)?;
+            let adv = tcp_answer.edns.as_ref().and_then(|e| e.option(EdnsCode::Keepalive));
+            if requested {
+                let units = u16::try_from(watfaq_dns::DEFAULT_DNS_SERVER_TIMEOUT.as_millis() / 100)?;
+                anyhow::ensure!(matches!(adv, Some(EdnsOption::Unknown(11, b))
+                    if b.as_slice() == &units.to_be_bytes()[..]), "bad local TCP timeout");
+                watfaq_dns::keepalive::strip(&mut tcp_answer);
+            } else {
+                anyhow::ensure!(adv.is_none(), "unexpected TCP Keepalive");
+            }
             writer.send(Packet::new(q)).await?;
             let response = reader
                 .next()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("TUN stack stopped"))??;
+            let datagram = &response.data()[offset..];
+            let udp_answer = Message::from_vec(datagram)?;
             anyhow::ensure!(
-                response.data().get(offset..) == Some(frame.as_slice()),
-                "TCP/UDP DNS mismatch"
+                udp_answer.edns.as_ref().is_none_or(|e| e.option(EdnsCode::Keepalive).is_none()),
+                "UDP echoed TCP Keepalive"
             );
+            anyhow::ensure!(tcp_answer == udp_answer, "TCP/UDP DNS mismatch");
+            if !requested {
+                anyhow::ensure!(datagram == frame.as_slice(), "unexpected wire difference");
+            }
             replies.push(response.into_bytes().to_vec());
         }
         Ok(replies)

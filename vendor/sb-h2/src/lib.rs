@@ -84,11 +84,13 @@ impl Progress {
             expired: AtomicBool::new(false),
         }
     }
-    fn received(&self) {
-        let tick = self.start.elapsed().as_millis() as usize;
+    fn received(&self) -> Instant {
+        let now = Instant::now();
+        let tick = now.duration_since(self.start).as_millis() as usize;
         if tick != self.last.load(Ordering::Relaxed) {
             self.last.store(tick, Ordering::Relaxed);
         }
+        now
     }
     fn remaining(&self, interval: Duration) -> Duration {
         let last = self.last.load(Ordering::Relaxed);
@@ -318,8 +320,9 @@ impl AsyncRead for Stream {
                 // AsyncRead must report already copied bytes before an error.
                 s.read_error.get_or_insert_with(||io::Error::other(error));
             }
-            if let Some(d)=&s.driver {d.progress.received();}
-            if let Some(lease)=&mut s.lease {lease.account(n);}
+            // Share one clock sample between idle detection and auto-growth.
+            let now = s.driver.as_ref().map(|d| d.progress.received());
+            if let Some(lease) = &mut s.lease { lease.account_at(n, now); }
             if s.pending.is_empty() {s.pending=Bytes::new();}
         }
         Poll::Ready(Ok(()))
@@ -438,7 +441,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     continue;
                 }
                 match timeout(deadline, ping.ping(h2::Ping::opaque())).await {
-                    Ok(Ok(_)) => monitor.received(),
+                    Ok(Ok(_)) => { monitor.received(); }
                     Ok(Err(_)) => break,
                     Err(_) => {
                         monitor.expired.store(true, Ordering::Release);
@@ -455,12 +458,14 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 n = updates.next() => {
                     // SETTINGS can already be in flight. A refused resize
                     // never fails the data stream or increases only one limit.
-                    if conn.set_initial_window_size(n).is_ok() {
-                        conn.set_target_window_size(n);
+                    updates.apply(n, |size| {
+                        if conn.set_initial_window_size(size).is_err() { return false; }
+                        conn.set_target_window_size(size);
                         if std::env::var_os("SB_TEST_TRACE").is_some() {
-                            eprintln!("SB-XHTTP rx window {n}");
+                            eprintln!("SB-XHTTP rx window {size}");
                         }
-                    }
+                        true
+                    });
                 }
             }
         }

@@ -37,7 +37,7 @@ assert launcher.find('intent-filter/category').get(a+'name') == 'android.intent.
 assert launcher.get(a+'label') == app.get(a+'label') and launcher.get(a+'icon') == app.get(a+'icon')
 assert not any(x.get(a+'name')=='android.permission.QUERY_ALL_PACKAGES' for x in m.findall('uses-permission'))
 for x in (root/'android/res').rglob('*.xml'): ET.parse(x)
-assert '2.6.0' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
+assert '2.6.1' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
 templates=root/'docs'/'cdn'
 client=json.loads((templates/'client-outbound.template.json').read_text(encoding='utf8'))
 origin=json.loads((templates/'kr-inbound.template.json').read_text(encoding='utf8'))
@@ -50,7 +50,7 @@ assert client['tls']['enabled'] and not client['tls'].get('insecure')
 assert origin['tls']['enabled'] and origin['tls']['alpn']==['h2']
 assert (root/'vendor/sb-cdn/src/enc.rs').is_file()
 assert (root/'android/src/net/sbx/rust/LinkFamily.java').is_file()
-assert 'sb-rust R2.6' in (root/'Push-R2.ps1').read_text(encoding='utf8')
+assert 'sb-rust R2.6.1' in (root/'Push-R2.ps1').read_text(encoding='utf8')
 hop=json.loads((root/'examples/hy2-hop.json').read_text(encoding='utf8'))['outbounds'][1]
 assert hop['type']=='hysteria2' and 'server_port' not in hop
 assert hop['server_ports']==['30000:40000'] and hop['hop_interval']=='45s'
@@ -59,8 +59,9 @@ apk=(root/'scripts/android.sh').read_text(encoding='utf8')
 assert 'Cargo.toml' in apk and '--version-name "$display"' in apk and "versionName='$display'" in apk
 assert 'getPackageInfo(getPackageName(),0).versionName' in (root/'android/src/net/sbx/rust/Main.java').read_text('utf8')
 ci=(root/'.github/workflows/rust-r2.yml').read_text(encoding='utf8')
-assert ci.count('sb-rust-R26-lock')==4 and 'sb-rust-R25-lock' not in ci
-for script in ('hy2_hop.py','linux_hy2_nft.py','window_rtt.py','linux_lan_dns.py'):
+assert ci.count('sb-rust-R261-lock')==4 and 'sb-rust-R26-lock' not in ci
+for script in ('hy2_hop.py','linux_hy2_nft.py','window_rtt.py','linux_lan_dns.py',
+               'dns_rules.py','dns_concurrent.py','dns_transport.py'):
     assert (root/'scripts'/script).is_file() and script in ci
 for file,side in [('client','outbounds'),('server','inbounds')]:
     n=json.loads((root/'examples'/f'vision-{file}.json').read_text(encoding='utf8'))[side][0]
@@ -79,11 +80,11 @@ for method in exported:
     assert method in apk
 assert 'NET_CAPABILITY_NOT_VPN' in (mobile/'Monitor.java').read_text(encoding='utf-8')
 assert 'pub(crate) async fn race<' in (root/'vendor/clash-lib/src/proxy/utils/family_race.rs').read_text(encoding='utf-8')
-assert any(p['name']=='sb-rust' and p['version']=='2.6.0'
+assert any(p['name']=='sb-rust' and p['version']=='2.6.1'
            for p in tomllib.loads((root/'Cargo.lock').read_text(encoding='utf8'))['package'])
 for file in ('relay.rs','window.rs'):
     assert (root/'vendor/sb-h2/src'/file).is_file()
 probe = (root/'vendor/clash-lib/src/proxy/vless/sb_vision_probe.rs').read_text('utf8')
 assert 'pub(super) struct Records' in probe and 'fn consume(' in probe
 assert 'probe::application_record(' not in (root/'tests/vision.rs').read_text('utf8')
-print('R2.6 source audit passed')
+print('R2.6.1 source audit passed')

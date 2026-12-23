@@ -93,6 +93,35 @@ pub fn build_dns_response_message(
     res
 }
 
+/// Only ordinary recursive address queries can share work or be retried
+/// on a stale stream. Callers remove hop-local Keepalive first.
+pub(super) fn shareable_address_query(q: &hickory_proto::op::Message) -> bool {
+    use hickory_proto::{
+        op::{MessageType, OpCode, ResponseCode},
+        rr::{DNSClass, RecordType},
+    };
+    q.metadata.message_type == MessageType::Query
+        && q.metadata.op_code == OpCode::Query
+        && q.metadata.response_code == ResponseCode::NoError
+        && q.metadata.recursion_desired
+        && !q.metadata.truncation
+        && !q.metadata.checking_disabled
+        && !q.metadata.authentic_data
+        && !q.metadata.authoritative
+        && !q.metadata.recursion_available
+        && q.queries.len() == 1
+        && q.queries[0].query_class() == DNSClass::IN
+        && matches!(q.queries[0].query_type(), RecordType::A | RecordType::AAAA)
+        && q.answers.is_empty()
+        && q.authorities.is_empty()
+        && q.additionals.is_empty()
+        && q.signature.is_none()
+        && q.edns.as_ref().is_none_or(|e| {
+            e.version() == 0 && !e.flags().dnssec_ok && e.flags().z == 0
+                && e.options().options.is_empty()
+        })
+}
+
 /// Upstream replies that mean "this server could not answer", as opposed to a
 /// real answer such as NOERROR or NXDOMAIN.
 pub fn is_server_failure(msg: &hickory_proto::op::Message) -> bool {

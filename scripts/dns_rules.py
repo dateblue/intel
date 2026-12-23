@@ -94,6 +94,9 @@ def test(exe,st):
     fake=query(listen,'proxyd.test',1)
     assert fake in ipaddress.ip_network('28.0.0.0/8')
     assert query(listen,'proxyd.test',28) in ipaddress.ip_network('2001:db8::/32')
+    for ty in (64, 65):  # SVCB and HTTPS use successful NODATA on FakeIP routes.
+        assert query(listen,'proxyd.test',ty) is None
+    assert query(listen,'proxyd.test',1) == fake
     assert not a.queries and not b.queries,(a.queries,b.queries)
     assert_ip('locald.test','198.51.100.22')
     assert_ip('lan.locald.test','fd42::1')

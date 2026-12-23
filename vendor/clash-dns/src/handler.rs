@@ -98,17 +98,6 @@ where
             .first()
             .ok_or(DNSError::QueryFailed("no query".to_string()))?;
 
-        if query.query_type() == RecordType::AAAA && !self.exchanger.ipv6() {
-            metadata.authoritative = true;
-
-            let resp = MessageResponseBuilder::from_message_request(request)
-                .build_no_records(metadata);
-            return response_handle
-                .send_response(resp)
-                .await
-                .map_err(|e| DNSError::QueryFailed(e.to_string()));
-        }
-
         let mut m = Message::new(
             request.metadata.id,
             request.metadata.message_type,
@@ -116,6 +105,8 @@ where
         );
         m.metadata.recursion_desired = request.metadata.recursion_desired;
         m.metadata.checking_disabled = request.metadata.checking_disabled;
+        m.metadata.authentic_data = request.metadata.authentic_data;
+        m.metadata.truncation = request.metadata.truncation;
         m.add_query(query.original().clone());
         m.add_additionals(request.additionals.iter().cloned());
         m.add_authorities(request.authorities.iter().cloned());
@@ -123,8 +114,23 @@ where
             m.set_edns(edns.clone());
         }
 
-        match self.exchanger.exchange(&m).await {
-            Ok(m) => {
+        let hop = crate::keepalive::ClientHop::begin(&mut m, request.protocol());
+        let answer = if query.query_type() == RecordType::AAAA && !self.exchanger.ipv6() {
+            let mut empty = Message::response(metadata.id, OpCode::Query);
+            empty.metadata.authoritative = true;
+            empty.metadata.checking_disabled = m.metadata.checking_disabled;
+            empty.edns = m.edns;
+            if let Some(edns) = empty.edns.as_mut() {
+                edns.options_mut().remove(hickory_proto::rr::rdata::opt::EdnsCode::Padding);
+            }
+            Ok(empty)
+        } else {
+            self.exchanger.exchange(&m).await
+        };
+
+        match answer {
+            Ok(mut m) => {
+                hop.finish(&mut m);
                 metadata.recursion_available = m.metadata.recursion_available;
                 metadata.response_code = m.metadata.response_code;
                 metadata.authoritative = m.metadata.authoritative;
@@ -132,15 +138,9 @@ where
                 metadata.authentic_data = m.metadata.authentic_data;
                 metadata.checking_disabled = m.metadata.checking_disabled;
 
-                let resp_edns = if request.edns.is_some() {
-                    m.edns.clone()
-                } else {
-                    None
-                };
-
                 let rv = MessageResponseBuilder::new(
                     &request.queries,
-                    resp_edns.as_ref(),
+                    m.edns.as_ref(),
                 )
                 .build(
                     metadata,

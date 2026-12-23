@@ -1,11 +1,11 @@
-# sb-rust R2.6 · 单流直连与网络切换
+# sb-rust R2.6.1 · 直连窗口与 DNS 复用
 
-内核 2.6.0，Android 显示 R2.6。基于 R2.5 fix2，客户端和服务端均沿用原 JSON。请先看 [本次变更、验收与回退](docs/R2.6.md)。本包包含待远程构建的源码，不含个人配置。
+内核 2.6.1，Android 显示 R2.6.1。支持沿用 R2.6 两端 JSON。请看 [本次变更及验收](docs/R2.6.1.md) 和 [R2.6 直连说明](docs/R2.6.md)。
 
-- SB-XHTTP 每条直连使用一条独立 H2 连接。增强 Vision 分段处理、双向接收窗口调整和目标写入停滞保护。
-- HY2 保留 Brutal、Gecko 和端口跳跃，改进握手取消及服务停止时的资源回收。保留 TUIC v5 BBRv3、TUN、DNS、分流、Yacd 和 Android 应用选择。
-- Android 细化单栈网络识别，Linux 缩小旧 TUN 策略规则清理范围。详见 [手机说明](docs/ANDROID.md)、[策略说明](docs/POLICY.md) 和 [服务端与客户端参数](docs/R2.4.md)。
-- 建议先升级一对测试设备。保留原有私有 JSON 和程序备份，等待 GitHub Actions 构建和测试完成后再替换。ENC CDN 仍为独立备用通道，见 [配置说明](docs/CDN.md)。
+- SB-XHTTP 保留单流直连。H2 本地接受扩窗后才更新提示，失败时立即退还本次额度。下载窗口采样与保活共用一次时钟读取。
+- 普通地址查询支持合并空 EDNS 请求。TCP 保活选项按连接处理。上游 TCP 或 DoT 复用连接中断时，合格的查询最多重试一次。
+- HY2 的 TCP 握手分段解析借用原缓冲区。请求和响应的填充直接写入输出帧。保留 Brutal、Gecko、端口跳跃、TUIC v5 和独立的 ENC CDN 备用通道。
+- 沿用 [Android 应用分流](docs/ANDROID.md)、[DNS 与路由](docs/POLICY.md)、[节点参数](docs/R2.4.md) 和 [CDN 配置](docs/CDN.md)。保留原程序备份，先查看构建和回环测试结果。
 
 ## 沿用的 R2.3 功能
 
@@ -38,7 +38,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R26-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R261-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

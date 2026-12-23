@@ -25,25 +25,13 @@ pub(super) struct Ordered {
     pub plan: Plan,
     pub upstreams: Vec<Vec<ThreadSafeDNSClient>>,
     cache: Mutex<Cache>,
-    // Only plain, cacheable A/AAAA misses. The cache epoch separates
-    // lookups created on opposite sides of a link change.
-    pending: SingleFlight<(u64, Key), SharedAnswer>,
+    // Never combine different networks, upstreams, or EDNS payload sizes.
+    // None (no OPT) is distinct from an empty EDNS(0) OPT.
+    pending: SingleFlight<(u64, Key, Option<u16>), SharedAnswer>,
     refresh: Arc<tokio::sync::Semaphore>,
 }
 fn secure(q: &Message) -> bool {
     q.edns.as_ref().is_some_and(|edns| edns.flags().dnssec_ok)
-}
-fn eligible(q: &Message) -> bool {
-    q.queries.len() == 1
-        && q.queries[0].query_class() == rr::DNSClass::IN
-        && matches!(q.queries[0].query_type(), RecordType::A | RecordType::AAAA)
-        && q.metadata.recursion_desired
-        && !q.metadata.checking_disabled
-        && !q.metadata.authentic_data
-        && !secure(q)
-        && q.edns
-            .as_ref()
-            .is_none_or(|e| e.options().options.is_empty())
 }
 impl Ordered {
     pub fn new(plan: Plan, upstreams: Vec<Vec<ThreadSafeDNSClient>>) -> Self {
@@ -85,6 +73,7 @@ impl Ordered {
         if reply.metadata.response_code != ResponseCode::NoError
             || reply.metadata.truncation
             || reply.metadata.authentic_data
+            || reply.signature.is_some()
             || reply.answers.is_empty()
         {
             return;
@@ -115,7 +104,8 @@ impl Ordered {
         optimistic: bool,
     ) -> Result<Message> {
         let clients = &self.upstreams[n];
-        let valid = cache && !self.plan.disable_cache && eligible(q);
+        let valid = cache && !self.plan.disable_cache
+            && crate::app::dns::helper::shareable_address_query(q);
         if !valid {
             return EnhancedResolver::batch_exchange(clients, q).await;
         }
@@ -177,20 +167,12 @@ impl Ordered {
                 }
             }
         }
-        // Never share a client's EDNS, authentication or extra records.
-        let plain = q.edns.is_none()
-            && q.additionals.is_empty()
-            && q.authorities.is_empty()
-            && q.answers.is_empty()
-            && !q.metadata.truncation;
-        if !plain {
-            let out = EnhancedResolver::batch_exchange(clients, q).await?;
-            self.put(key, epoch, &out, None);
-            return Ok(out);
-        }
+        // At this point EDNS, if present, has no flags or options left.
+        // Reapply per-client Keepalive only after this shared work returns.
+        let payload = q.edns.as_ref().map(|_| q.max_payload());
         let mut out = self
             .pending
-            .work((epoch, key.clone()), || async {
+            .work((epoch, key.clone(), payload), || async {
                 match EnhancedResolver::batch_exchange(clients, q).await {
                     Ok(out) => {
                         self.put(key, epoch, &out, None);

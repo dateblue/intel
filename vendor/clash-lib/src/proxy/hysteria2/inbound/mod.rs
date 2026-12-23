@@ -420,10 +420,7 @@ pub(super) async fn authenticate(
             .status(233)
             .header("Hysteria-CC-RX", "0")
             .header("Hysteria-UDP", "true")
-            .header(
-                "Hysteria-Padding",
-                String::from_utf8_lossy(&padding(64..=512)).into_owned(),
-            )
+            .header("Hysteria-Padding", padding(64..=512))
             .body(())
             .unwrap();
         stream.send_response(resp).await?;
@@ -438,10 +435,7 @@ pub(super) async fn authenticate(
         // Send 401 failure response
         let resp = http::Response::builder()
             .status(401)
-            .header(
-                "Hysteria-Padding",
-                String::from_utf8_lossy(&padding(64..=512)).into_owned(),
-            )
+            .header("Hysteria-Padding", padding(64..=512))
             .body(())
             .unwrap();
         let _ = stream.send_response(resp).await;

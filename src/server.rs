@@ -349,12 +349,14 @@ async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             r=&mut transfer=>break r,
             size = updates.next() => {
-                if conn.set_initial_window_size(size).is_ok() {
+                updates.apply(size, |size| {
+                    if conn.set_initial_window_size(size).is_err() { return false; }
                     conn.set_target_window_size(size);
                     if std::env::var_os("SB_TEST_TRACE").is_some() {
                         eprintln!("SB-XHTTP rx window {size}");
                     }
-                }
+                    true
+                });
             }
             more=conn.accept()=>match more{
                 Some(Ok((_,mut second)))=>second.send_reset(h2::Reason::REFUSED_STREAM),

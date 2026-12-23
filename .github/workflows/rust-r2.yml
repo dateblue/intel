@@ -1,4 +1,4 @@
-name: sb-rust R2.6
+name: sb-rust R2.6.1
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.6 dependencies once
+    name: Lock R2.6.1 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -33,7 +33,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R26-lock
+          name: sb-rust-R261-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -73,7 +73,7 @@ jobs:
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R26-lock
+          name: sb-rust-R261-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -115,6 +115,7 @@ jobs:
           python3 -B scripts/dns_rules.py ./dist/sb-rust
           python3 -B scripts/dns_detour.py ./dist/sb-rust
           python3 -B scripts/dns_concurrent.py ./dist/sb-rust
+          python3 -B scripts/dns_transport.py ./dist/sb-rust
       - name: Vision on delayed local links, fixed and automatic H2
         if: matrix.name == 'linux-amd64-musl'
         timeout-minutes: 7
@@ -152,7 +153,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R26-lock
+          name: sb-rust-R261-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -174,7 +175,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R26-lock
+          name: sb-rust-R261-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
