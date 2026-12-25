@@ -5,6 +5,8 @@ import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 
 /** Android-free policy. Numeric addresses only. Never substitute wildcard for a bad input. */
 final class HotspotPolicy {
@@ -17,8 +19,12 @@ final class HotspotPolicy {
     static final class Link {
         final String name, ip;
         final int prefix,index;
+        final boolean restricted;
         Link(String name,int index,String ip,int prefix){
-            this.name=name;this.index=index;this.ip=ip;this.prefix=prefix;
+            this(name,index,ip,prefix,false);
+        }
+        Link(String name,int index,String ip,int prefix,boolean restricted){
+            this.name=name;this.index=index;this.ip=ip;this.prefix=prefix;this.restricted=restricted;
         }
         boolean usable(){
             if(index<=0 || name==null || prefix<16 || prefix>30 || !isPrivate(ip))return false;
@@ -32,10 +38,17 @@ final class HotspotPolicy {
             return client!=server && ((client^server)&~mask)==0 &&
                 (client&mask)!=0 && (client&mask)!=mask;
         }
+        boolean blockedType(){
+            String n=name.toLowerCase(Locale.ROOT);
+            return n.matches("(?:rmnet|ccmni|pdp|wwan|v4-|clat|radio|r_rmnet|cell|apn|tun|utun|tap|ppp|vpn|ipsec|wg|eth|veth|enp|usb|rndis|bt|bnep|docker|dummy).*")
+                || n.matches("lo[0-9]*") || n.contains("p2p") || n.contains("aware") || n.contains("sta");
+        }
         boolean wifiLike(){
             String n=name.toLowerCase(Locale.ROOT);
-            return n.matches("(?:wlan|swlan|softap|sap|ap|wifi|wifi_ap|ap_br|br_wlan|ap_br_wlan|ap_br_wifi)[0-9_.-]*")
-                && !n.contains("p2p") && !n.contains("aware") && !n.contains("sta");
+            return !blockedType() && n.matches("(?:wlan|swlan|wl|softap|sap|ap|wifi)[0-9_.-]*(?:(?:br|wlan|wifi|ap|softap)[0-9_.-]*)*|br[_-](?:wlan|wifi|ap)[0-9_.-]*");
+        }
+        boolean bridgeLike(){
+            return name.toLowerCase(Locale.ROOT).matches("(?:br|bridge|softap_br|ap_bridge)[0-9_.-]+");
         }
     }
 
@@ -77,29 +90,106 @@ final class HotspotPolicy {
         int x=parse(ip);
         return (x>>>24)==10 || (x>>>20)==0xac1 || (x>>>16)==0xc0a8;
     }
+    boolean direct(){return sharing && !pinned.isEmpty() && !clients.isEmpty();}
     String clientList(){return String.join(",",clients);}
     String command(Link link){
         if(!sharing || link==null || !link.usable() || (!pinned.isEmpty() && !pinned.equals(link.ip)))return "-";
+        if(link.blockedType() || (link.restricted && clients.isEmpty()))return "-";
         for(String ip:clients)if(!link.contains(ip))return "-";
         return link.ip+"/"+link.prefix+" "+port+" "+link.index+" "+(clients.isEmpty()?"*":clientList());
     }
 
-    // An empty system list is authoritative. null means the legacy heuristic.
-    Selection select(Collection<Link> links, Set<String> excluded, Set<String> tethered){
-        if(!sharing)return new Selection(null,"共享已关闭");
-        ArrayList<Link> candidates=new ArrayList<>();
-        for(Link link:links){
-            if(!link.usable() || excluded.contains(link.name) || excluded.contains(link.ip))continue;
-            if(tethered!=null ? !tethered.contains(link.name) : !link.wifiLike())continue;
-            if(!pinned.isEmpty() && !pinned.equals(link.ip))continue;
-            candidates.add(link);
-        }
-        if(candidates.isEmpty())return new Selection(null,pinned.isEmpty()?
-            "等待 Wi-Fi 热点，请先在系统中开启热点":"未找到指定的热点地址，请检查地址或清空后自动识别");
-        if(candidates.size()!=1)return new Selection(null,"检测到多个候选地址，请指定手机热点 IPv4");
-        Link link=candidates.get(0);
-        for(String ip:clients)if(!link.contains(ip))
-            return new Selection(null,"设备 "+ip+" 不在当前热点 "+link.ip+"/"+link.prefix+" 内");
+    // A positive token for address-only leases. Rust compares it on renewals,
+    // but binds to the checked IPv4 literal, never to a guessed device index.
+    private static final int ADDRESS_ONLY=Integer.MAX_VALUE;
+    private String badClient(Link link){
+        for(String ip:clients)if(!link.contains(ip))return ip;
+        return null;
+    }
+    private Selection check(Link link){
+        if(!link.usable())return new Selection(null,"无法确认热点子网，请检查地址和设备名单");
+        String bad=badClient(link);
+        if(bad!=null)return new Selection(null,"设备 "+bad+" 不在允许范围 "+link.ip+"/"+link.prefix+" 内");
         return new Selection(link,"");
+    }
+    // Missing prefix information must never create a wildcard ACL. The /24
+    // here is an extra proximity limit on an explicit list, not a subnet grant.
+    private Link limited(Link found,String ip){
+        int prefix=found==null?0:found.prefix;
+        if(prefix<=0 || (prefix==32 && found.wifiLike()))prefix=24;
+        return new Link(found==null?"IPv4":found.name,
+            found==null || found.index<=0?ADDRESS_ONLY:found.index,ip,prefix,true);
+    }
+
+    // null means pre-36. An empty or unavailable Android report never permits
+    // subnet-wide access. A typed IP is handled separately from auto discovery.
+    Selection select(Collection<Link> links, Set<String> excluded, Set<String> tethered,
+                     String routed){
+        if(!sharing)return new Selection(null,"共享已关闭");
+        if(!pinned.isEmpty()){
+            if(excluded.contains(pinned))return new Selection(null,"指定地址属于上行网络或 VPN，请填写热点网关");
+            Link match=null;
+            for(Link link:links)if(pinned.equals(link.ip)){
+                if(excluded.contains(link.name) || link.blockedType())
+                    return new Selection(null,"指定地址所在接口已排除，请核对热点网关");
+                if(match!=null)return new Selection(null,"指定地址出现在多个接口，已暂停共享");
+                match=link;
+            }
+            if(direct())return check(limited(match,pinned));
+            if(match!=null && match.usable() &&
+                    (tethered!=null?tethered.contains(match.name):match.wifiLike()))
+                return check(match);
+            return new Selection(null,"系统未确认该热点，请同时填写允许的设备 IPv4");
+        }
+
+        ArrayList<Link> candidates=new ArrayList<>();
+        boolean sawRoute=false;
+        for(Link link:links){
+            if(link.ip.equals(routed))sawRoute=true;
+            if(!isPrivate(link.ip) || excluded.contains(link.name) ||
+                   excluded.contains(link.ip) || link.blockedType())continue;
+            boolean standard=tethered==null?link.wifiLike():tethered.contains(link.name);
+            if(standard && link.usable())candidates.add(link);
+            else if(!clients.isEmpty() && (standard || link.ip.equals(routed) ||
+                        ((tethered==null || tethered.isEmpty()) && (link.wifiLike() || link.bridgeLike())))){
+                Link fallback=limited(link,link.ip);
+                if(fallback.usable() && badClient(fallback)==null)candidates.add(fallback);
+            }
+        }
+        if(candidates.isEmpty() && !sawRoute && !clients.isEmpty() && isPrivate(routed) &&
+                !excluded.contains(routed)){
+            Link hidden=limited(null,routed);
+            if(hidden.usable() && badClient(hidden)==null)candidates.add(hidden);
+        }
+        if(candidates.isEmpty())return new Selection(null,"未识别到热点，请填写手机热点 IPv4 和允许的设备 IPv4");
+        if(candidates.size()>1 && !clients.isEmpty()){
+            candidates.removeIf(link->badClient(link)!=null);
+            if(candidates.isEmpty())return new Selection(null,"没有与设备名单匹配的热点，请检查设备地址");
+        }
+        if(candidates.size()!=1)return new Selection(null,"检测到多个候选地址，请指定手机热点 IPv4");
+        return check(candidates.get(0));
+    }
+
+    // The first attempt goes straight to the real TCP listener. The native
+    // heartbeat reuses its socket, so revalidate address ownership on renewals.
+    static final class Lease {
+        private final ToIntFunction<String> apply;
+        private final Predicate<String> isLocal;
+        private String active="";
+        Lease(ToIntFunction<String> apply,Predicate<String> isLocal){
+            this.apply=apply;this.isLocal=isLocal;
+        }
+        void stop(){
+            if(!active.isEmpty()){apply.applyAsInt("-");active="";}
+        }
+        int update(HotspotPolicy policy,Link link){
+            String command=policy.command(link);
+            if(command.equals("-")){stop();return -1;}
+            if(!active.equals(command))stop();
+            else if(link.restricted && !isLocal.test(link.ip)){stop();return -3;}
+            int code=apply.applyAsInt(command);
+            active=code==1?command:"";
+            return code;
+        }
     }
 }

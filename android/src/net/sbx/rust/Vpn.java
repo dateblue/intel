@@ -45,6 +45,7 @@ public final class Vpn extends VpnService {
             if(STOP.equals(i.getAction()))sessions.stop(i.getLongExtra(SESSION,0));
         }
     }
+    static volatile String shareDiagnostics="";
     static volatile String shareStatus="等待热点";
     static native int updateHotspot(byte[] command);
     static volatile String applied="";

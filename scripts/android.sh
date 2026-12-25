@@ -7,6 +7,7 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb")
 IFS=. read -r major minor patch <<< "$version"
 display="R$major.$minor"
 if [[ $patch != 0 ]]; then display+=".$patch"; fi
+if [[ $display == R2.6.3 ]]; then display+="-fix1"; fi
 run=${GITHUB_RUN_NUMBER:-1}
 [[ $run =~ ^[1-9][0-9]{0,7}$ ]]
 code=$((1000000 + run))
@@ -29,7 +30,7 @@ out=$(mktemp -d "$PWD/target/apk-r26-XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 mkdir -p "$out"/{lib/arm64-v8a,classes,dex,gen,test}
 src=android/src/net/sbx/rust
-javac --release 11 -encoding UTF-8 -d "$out/test" "$src/LinkFamily.java" "$src/AppPolicy.java" "$src/VpnSession.java" "$src/HotspotPolicy.java" android/test/net/sbx/rust/*.java
+javac --release 11 -encoding UTF-8 -d "$out/test" "$src/LinkFamily.java" "$src/AppPolicy.java" "$src/VpnSession.java" "$src/HotspotPolicy.java" "$src/HotspotProbe.java" android/test/net/sbx/rust/*.java
 java -cp "$out/test" net.sbx.rust.LinkFamilyTest
 java -cp "$out/test" net.sbx.rust.AppPolicyTest
 java -cp "$out/test" net.sbx.rust.VpnSessionTest

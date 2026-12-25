@@ -5,16 +5,19 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.RouteInfo;
 import android.net.TetheringInterface;
 import android.net.TetheringManager;
 import android.os.Build;
 import android.os.Handler;
 import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
@@ -31,9 +34,10 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     private Runnable unregister;
     private Set<String> wifiAP;
     private String lastCandidate="";
-    private boolean requested;
-    private boolean waitingCallback;
-    private static final byte[] OFF={'-'};
+    private final HotspotPolicy.Lease lease=new HotspotPolicy.Lease(
+        value->Vpn.updateHotspot(value.getBytes(StandardCharsets.US_ASCII)),HotspotProbe::local);
+    private boolean reportFailed;
+    private int registration;
 
     HotspotMonitor(Vpn service,Handler handler){
         this.service=service;
@@ -49,6 +53,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     @Override public synchronized void onSharedPreferenceChanged(SharedPreferences p,String k){
         if(!closed){
             // Revoke the old allowance immediately. The new one requires fresh discovery.
+            Vpn.shareDiagnostics="";
             disable("正在更新共享设置");
             lastCandidate="";
             again(0);
@@ -59,14 +64,13 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
         handler.postDelayed(scan,delay);
     }
     private void disable(String reason){
-        if(requested){Vpn.updateHotspot(OFF);requested=false;}
+        lease.stop();
         Vpn.shareStatus=reason;
     }
-    private synchronized void onInterfaces(Set<String> names){
-        if(closed || unregister==null)return;
+    private synchronized void onInterfaces(int id,Set<String> names){
+        if(closed || unregister==null || id!=registration)return;
         if(!names.equals(wifiAP)){
             wifiAP=names;
-            waitingCallback=false;
             lastCandidate="";
             disable("正在检查热点");
             again(0);
@@ -74,7 +78,8 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     }
     private void stopCallback(){
         if(unregister!=null)try{unregister.run();}catch(RuntimeException ignored){}
-        unregister=null;wifiAP=null;waitingCallback=false;
+        unregister=null;wifiAP=null;reportFailed=false;registration++;
+        Vpn.shareDiagnostics="";
     }
     synchronized void close(){
         closed=true;
@@ -85,7 +90,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     }
     // Isolate API 36 references from devices that do not have these classes.
     private static final class Api36 {
-        static Runnable register(HotspotMonitor target){
+        static Runnable register(HotspotMonitor target,int id){
             TetheringManager tm=target.service.getSystemService(TetheringManager.class);
             if(tm==null)throw new IllegalStateException();
             TetheringManager.TetheringEventCallback cb=new TetheringManager.TetheringEventCallback(){
@@ -93,7 +98,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
                     HashSet<String> names=new HashSet<>();
                     for(TetheringInterface item:interfaces)
                         if(item.getType()==TetheringManager.TETHERING_WIFI)names.add(item.getInterface());
-                    target.onInterfaces(names);
+                    target.onInterfaces(id,names);
                 }
             };
             tm.registerTetheringEventCallback(target.handler::post,cb);
@@ -101,30 +106,113 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
         }
     }
 
+    // On API 35+ Android can expose an address-providing network in getAllNetworks.
+    // Keep normal Wi-Fi clients, cellular, P2P, Ethernet and the VPN excluded.
+    private static boolean downstream(NetworkCapabilities caps,LinkProperties lp,boolean reported){
+        if(caps==null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+            || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            || caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_WIFI_P2P)
+            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))return false;
+        for(RouteInfo route:lp.getRoutes())if(route.isDefaultRoute())return false;
+        return reported || (Build.VERSION.SDK_INT>=35 &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK));
+    }
+
+    private static void record(LinkedHashMap<String,HotspotPolicy.Link> links,
+                               String name,int index,InetAddress addr,int prefix){
+        if(name==null || !(addr instanceof Inet4Address))return;
+        String ip=addr.getHostAddress();
+        if(!HotspotPolicy.isPrivate(ip))return;
+        String key=name+"/"+ip;
+        HotspotPolicy.Link prev=links.get(key);
+        if(prev!=null){
+            if(index<=0)index=prev.index;
+            if(prefix<=0 || (prev.prefix>=16 && prev.prefix<=30))prefix=prev.prefix;
+        }
+        links.put(key,new HotspotPolicy.Link(name,index,ip,prefix));
+    }
+    private static void readInterfaces(LinkedHashMap<String,HotspotPolicy.Link> links){
+        Enumeration<NetworkInterface> all;
+        try{all=NetworkInterface.getNetworkInterfaces();}
+        catch(SocketException | RuntimeException e){return;}
+        if(all==null)return;
+        for(NetworkInterface nic:Collections.list(all)){
+            String name=nic.getName();
+            int index=nic.getIndex();
+            // Some devices expose addresses but restrict flag ioctls or masks.
+            // Do not throw away the address because a flag query was denied.
+            try{
+                if(!nic.isUp() || nic.isLoopback() || nic.isPointToPoint())continue;
+            }catch(SocketException | SecurityException ignored){}
+            try{
+                for(InterfaceAddress addr:nic.getInterfaceAddresses())
+                    record(links,name,index,addr.getAddress(),addr.getNetworkPrefixLength());
+            }catch(RuntimeException ignored){}
+            try{
+                for(InetAddress addr:Collections.list(nic.getInetAddresses()))
+                    record(links,name,index,addr,0);
+            }catch(RuntimeException ignored){}
+        }
+    }
+
     @SuppressWarnings("deprecation")
-    private HotspotPolicy.Selection discover(HotspotPolicy policy)throws SocketException {
+    private HotspotPolicy.Selection discover(HotspotPolicy policy){
         HashSet<String> used=new HashSet<>();
-        // Ignore every Android-managed upstream, VPN, Wi-Fi STA and cellular address.
+        HashSet<String> localWifi=new HashSet<>();
+        LinkedHashMap<String,HotspotPolicy.Link> links=new LinkedHashMap<>();
         for(Network n:cm.getAllNetworks()){
             LinkProperties lp=cm.getLinkProperties(n);
             if(lp==null)continue;
-            used.add(lp.getInterfaceName());
-            for(LinkAddress addr:lp.getLinkAddresses())used.add(addr.getAddress().getHostAddress());
+            String name=lp.getInterfaceName();
+            boolean reported=wifiAP!=null && wifiAP.contains(name);
+            if(name!=null && downstream(cm.getNetworkCapabilities(n),lp,reported)){
+                localWifi.add(name);
+                for(LinkAddress a:lp.getLinkAddresses())
+                    record(links,name,0,a.getAddress(),a.getPrefixLength());
+            }else{
+                used.add(name);
+                for(LinkAddress addr:lp.getLinkAddresses())used.add(addr.getAddress().getHostAddress());
+            }
         }
-        ArrayList<HotspotPolicy.Link> links=new ArrayList<>();
-        Enumeration<NetworkInterface> all=NetworkInterface.getNetworkInterfaces();
-        if(all!=null)for(NetworkInterface nic:Collections.list(all)){
-            if(used.contains(nic.getName()) || (wifiAP!=null && !wifiAP.contains(nic.getName())))continue;
-            try{
-                if(!nic.isUp() || nic.isLoopback() || nic.isPointToPoint())continue;
-                for(InterfaceAddress addr:nic.getInterfaceAddresses()){
-                    if(addr.getAddress() instanceof Inet4Address)
-                        links.add(new HotspotPolicy.Link(nic.getName(),nic.getIndex(),
-                            addr.getAddress().getHostAddress(),addr.getNetworkPrefixLength()));
-                }
-            }catch(SocketException ignored){/* Disappeared during enumeration. */}
+        readInterfaces(links);
+        Set<String> confirmed=wifiAP;
+        if(Build.VERSION.SDK_INT>=36 && confirmed==null)confirmed=Collections.emptySet();
+        if(!localWifi.isEmpty()){
+            HashSet<String> names=new HashSet<>(localWifi);
+            if(confirmed!=null)names.addAll(confirmed);
+            confirmed=names;
         }
-        return policy.select(links,used,wifiAP);
+        String via="";
+        if(policy.pinned.isEmpty() && !policy.clients.isEmpty())
+            via=HotspotProbe.routeTo(policy.clients.iterator().next());
+        HotspotPolicy.Selection result=policy.select(links.values(),used,confirmed,via);
+
+        // Diagnostics stay on this page. No SSID, public IP, credentials or profile.
+        StringBuilder diag=new StringBuilder("Android API ").append(Build.VERSION.SDK_INT).append("  /  ");
+        if(policy.direct())diag.append("手动指定网关");
+        else if(confirmed==null)diag.append("网卡识别");
+        else if(!confirmed.isEmpty())diag.append("系统接口 ").append(String.join(", ",confirmed));
+        else if(reportFailed)diag.append("系统接口查询受限");
+        else if(wifiAP==null)diag.append("系统暂未报告接口");
+        else diag.append("系统热点名单为空");
+        int shown=0;
+        for(HotspotPolicy.Link link:links.values()){
+            if(used.contains(link.name) || used.contains(link.ip) || link.blockedType())continue;
+            if(++shown>5){diag.append("\n…");break;}
+            diag.append("\n").append(link.name).append("  ").append(link.ip);
+            if(link.prefix>0)diag.append('/').append(link.prefix);
+            else diag.append("  掩码未知");
+            if(link.ip.equals(via))diag.append("  设备回程");
+        }
+        if(shown==0)diag.append("\n未列出可用的本地 IPv4");
+        if(!via.isEmpty() && !used.contains(via) && shown==0)diag.append("，回程 ").append(via);
+        if(result.link!=null && result.link.restricted)diag.append("\n仅允许设备名单内的地址，逐次核实本机绑定");
+        Vpn.shareDiagnostics=diag.toString();
+        return result;
     }
 
     private synchronized void tick(){
@@ -143,11 +231,12 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
                 again(600);
                 return;
             }
-            if(Build.VERSION.SDK_INT>=36 && unregister==null){
-                waitingCallback=true;
-                unregister=Api36.register(this);
+            if(policy.direct()){
+                if(unregister!=null || reportFailed)stopCallback();
+            }else if(Build.VERSION.SDK_INT>=36 && unregister==null && !reportFailed){
+                try{unregister=Api36.register(this,++registration);}
+                catch(RuntimeException | LinkageError ex){reportFailed=true;}
             }
-            if(waitingCallback){disable("等待系统报告热点接口");again(2500);return;}
             HotspotPolicy.Selection chosen=discover(policy);
             if(chosen.link==null){
                 lastCandidate="";
@@ -158,25 +247,25 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
                 if(!lastCandidate.equals(value)){
                     disable("正在核实 "+endpoint);
                     lastCandidate=value;
-                    delay=550;
-                }else{
-                    requested=true;
-                    int code=Vpn.updateHotspot(value.getBytes(StandardCharsets.US_ASCII));
-                    switch(code){
-                        case 1: Vpn.shareStatus=endpoint+"  ·  "+chosen.link.name+
-                            (policy.clients.isEmpty()?"  ·  热点子网":"  ·  限 "+policy.clients.size()+" 台");break;
-                        case 0: Vpn.shareStatus="正在等待内核";break;
-                        case -1: Vpn.shareStatus="共享参数无效，请重新保存";break;
-                        case -2: Vpn.shareStatus="端口 "+policy.port+" 已占用，请改端口";break;
-                        case -3: Vpn.shareStatus="热点地址已变化，正在重新检测";break;
-                        case -4: Vpn.shareStatus="系统拒绝监听，请检查本地网络权限";break;
-                        default: Vpn.shareStatus="无法监听 "+endpoint+"，正在重试";
-                    }
+                    if(!policy.direct()){again(550);return;}
+                }
+                int code=lease.update(policy,chosen.link);
+                switch(code){
+                    case 1: Vpn.shareStatus=endpoint+"  ·  已监听  ·  "+
+                        (chosen.link.restricted?(policy.pinned.isEmpty()?"名单核验":"手动绑定"):chosen.link.name)+
+                        (policy.clients.isEmpty()?"  ·  热点子网":"  ·  限 "+policy.clients.size()+" 台");break;
+                    case 0: Vpn.shareStatus="正在等待内核";break;
+                    case -1: Vpn.shareStatus="共享参数无效，请重新保存";break;
+                    case -2: Vpn.shareStatus="端口 "+policy.port+" 已占用，请改端口";break;
+                    case -3: Vpn.shareStatus="手机无法绑定 "+endpoint+"，请核对热点网关";break;
+                    case -4: Vpn.shareStatus="系统拒绝监听，请检查本地网络权限";break;
+                    default: Vpn.shareStatus="无法监听 "+endpoint+"，正在重试";
                 }
             }
-        } catch(RuntimeException | SocketException ex){
+        } catch(RuntimeException ex){
             lastCandidate="";
-            disable("无法读取热点接口，已暂停共享");
+            Vpn.shareDiagnostics="Android API "+Build.VERSION.SDK_INT+"  /  "+ex.getClass().getSimpleName();
+            disable("无法核实上行网络，已暂停共享");
         }
         again(delay);
     }

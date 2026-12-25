@@ -13,12 +13,15 @@ public final class HotspotActivity extends Activity {
     private HotspotPrefs prefs;
     private Switch lan,hotspot;
     private EditText port,pinned,clients;
-    private TextView live,copy,tip;
+    private TextView live,copy,tip,diagnostics;
     private final Runnable refresh=new Runnable(){
         public void run(){
             String now=prefs.summary();
-            live.setText(now);
-            boolean ready=now.contains("  ·  ");
+            if(!now.contentEquals(live.getText()))live.setText(now);
+            String details=Vpn.state()==Vpn.ACTIVE?Vpn.shareDiagnostics:"";
+            if(!details.contentEquals(diagnostics.getText()))diagnostics.setText(details);
+            diagnostics.setVisibility(details.isEmpty()?android.view.View.GONE:android.view.View.VISIBLE);
+            boolean ready=now.contains("  ·  已监听  ·  ");
             copy.setVisibility(ready?android.view.View.VISIBLE:android.view.View.GONE);
             if(!isDestroyed() && !isFinishing())live.postDelayed(this,1000);
         }
@@ -61,6 +64,8 @@ public final class HotspotActivity extends Activity {
             Toast.makeText(this,"已复制 "+address,Toast.LENGTH_SHORT).show();
         });
         ui.item(hero,copy,13);ui.item(content,hero,0);
+        diagnostics=ui.label("",13,ui.sub,false);
+        diagnostics.setTextIsSelectable(true);ui.item(content,diagnostics,8);
         LinearLayout box=ui.column();box.setBackground(ui.shape(ui.card,20));ui.pad(box,16,12);
         ui.item(content,box,14);
         lan=toggle(box,"允许局域网连接",state==null?current.lan:state.getBoolean("lan"));
@@ -69,15 +74,15 @@ public final class HotspotActivity extends Activity {
         lan.setOnCheckedChangeListener((v,on)->{
             hotspot.setEnabled(on);if(!on)hotspot.setChecked(false);
         });
-        ui.item(box,ui.label("两个开关都打开后，只在手机的 Wi-Fi 热点上提供代理。请先在系统设置中开启个人热点。",13,ui.sub,false),3);
+        ui.item(box,ui.label("请先开启个人热点和手机 VPN。开启两个开关后，点下方「保存并应用」。",13,ui.sub,false),3);
         int text=InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
         port=field(box,"混合代理端口","1024 至 65535",
             state==null?Integer.toString(current.port):state.getString("port"),InputType.TYPE_CLASS_NUMBER);
-        pinned=field(box,"手机热点 IPv4（可选）","留空自动识别",
+        pinned=field(box,"手机热点 IPv4（可选）","自动识别失败时填热点网关",
             state==null?current.pinned:state.getString("pinned"),text);
         clients=field(box,"允许的设备 IPv4（可选）","多个地址用逗号分隔",
             state==null?current.clientList():state.getString("clients"),text);
-        ui.item(box,ui.label("留空允许当前热点子网内的设备。仅在可信且有密码的热点上使用。地址改变后请检查设备名单。",13,ui.sub,false),9);
+        ui.item(box,ui.label("自动识别失败时，请同时填写热点网关和允许的设备地址。正常识别时，名单留空允许热点子网内的设备。仅在私人加密热点上使用。",13,ui.sub,false),9);
         tip=ui.label("",14,ui.error,false);tip.setVisibility(android.view.View.GONE);ui.item(content,tip,8);
         ui.item(content,ui.button("保存并应用",ui.accent,ui.dark?Ui.NAVY:Ui.WHITE,this::save),14);
         ui.item(content,ui.button("立即停止共享",ui.card,ui.error,()->{
@@ -85,6 +90,7 @@ public final class HotspotActivity extends Activity {
             prefs.save(new HotspotPolicy(false,false,p.port,p.pinned,p.clientList()));
             lan.setChecked(false);hotspot.setChecked(false);tip.setVisibility(android.view.View.GONE);
             live.setText(prefs.summary());copy.setVisibility(android.view.View.GONE);
+            diagnostics.setVisibility(android.view.View.GONE);
         }),10);
         ui.item(content,ui.label("在电视上选择手动 HTTP 代理，分别填写上方显示的地址和端口。仅支持使用代理的应用，连接热点本身不会自动代理所有流量。",13,ui.sub,false),12);
         ui.gap(content,22);
