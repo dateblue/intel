@@ -62,8 +62,7 @@ impl InboundHandlerTrait for MixedInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let acceptor =
-            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "mixed")?;
+        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "mixed")?;
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
         loop {
@@ -88,69 +87,84 @@ impl InboundHandlerTrait for MixedInbound {
             // for everyone else.
             tokio::spawn(async move {
                 let mut p = [0; 1];
-                let n = match tokio::time::timeout(
-                    PROTOCOL_SNIFF_TIMEOUT,
-                    socket.peek(&mut p),
-                )
-                .await
-                {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => {
-                        warn!(
-                            "failed to peek socket on mixed listener {}: {:?}",
-                            listen_addr, e
-                        );
-                        return;
-                    }
-                    Err(_) => {
-                        // Idle preconnects and port scanners hit this
-                        // routinely, so keep it out of the warn log.
-                        debug!(
-                            "mixed listener {}: no data from {} within {:?}",
-                            listen_addr, src_addr, PROTOCOL_SNIFF_TIMEOUT
-                        );
-                        return;
-                    }
-                };
+                let n =
+                    match tokio::time::timeout(PROTOCOL_SNIFF_TIMEOUT, socket.peek(&mut p)).await {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => {
+                            warn!(
+                                "failed to peek socket on mixed listener {}: {:?}",
+                                listen_addr, e
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            // Idle preconnects and port scanners hit this
+                            // routinely, so keep it out of the warn log.
+                            debug!(
+                                "mixed listener {}: no data from {} within {:?}",
+                                listen_addr, src_addr, PROTOCOL_SNIFF_TIMEOUT
+                            );
+                            return;
+                        }
+                    };
                 drop(sniff_permit);
                 if n != 1 {
                     warn!("failed to peek socket on mixed listener {}", listen_addr);
                     return;
                 }
 
-                match p[0] {
-                    socks::SOCKS5_VERSION => {
-                        let mut sess = Session {
-                            network: Network::Tcp,
-                            typ: Type::Socks5,
-                            source: src_addr,
-                            so_mark: fw_mark,
-                            ..Default::default()
-                        };
-                        let _ = socks::inbound::handle_tcp(
-                            &mut sess,
-                            socket,
-                            dispatcher,
-                            authenticator,
-                        )
-                        .await;
-                    }
-                    _ => {
-                        http::handle_http(
-                            TokioIo::new(Box::new(socket) as _),
-                            src_addr,
-                            dispatcher,
-                            authenticator,
-                            fw_mark,
-                        )
-                        .await;
-                    }
-                }
+                dispatch_mixed(
+                    p[0],
+                    socket,
+                    src_addr,
+                    dispatcher,
+                    authenticator,
+                    fw_mark,
+                    |stream| Box::new(stream),
+                )
+                .await;
             });
         }
     }
 
     async fn listen_udp(&self) -> std::io::Result<()> {
         Err(new_io_error("UDP is not supported"))
+    }
+}
+
+/// Both loopback and the Android hotspot enter the same protocol handlers.
+/// HTTP CONNECT can outlive Hyper's initial connection future. Let the
+/// caller attach a connection lease to the stream through the upgrade.
+pub(crate) async fn dispatch_mixed(
+    first: u8,
+    socket: tokio::net::TcpStream,
+    src_addr: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    authenticator: ThreadSafeAuthenticator,
+    fw_mark: Option<SocketMark>,
+    wrap: impl FnOnce(tokio::net::TcpStream) -> crate::proxy::AnyStream + Send,
+) {
+    match first {
+        socks::SOCKS5_VERSION => {
+            let mut sess = Session {
+                network: Network::Tcp,
+                typ: Type::Socks5,
+                source: src_addr,
+                so_mark: fw_mark,
+                ..Default::default()
+            };
+            let _ = socks::inbound::handle_tcp(&mut sess, socket, dispatcher, authenticator).await;
+            drop(wrap);
+        }
+        _ => {
+            http::handle_http(
+                TokioIo::new(wrap(socket)),
+                src_addr,
+                dispatcher,
+                authenticator,
+                fw_mark,
+            )
+            .await;
+        }
     }
 }

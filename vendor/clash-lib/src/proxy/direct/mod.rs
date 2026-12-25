@@ -78,6 +78,10 @@ impl OutboundHandler for Handler {
                         std::net::IpAddr::V4(resolver.resolve_v4(host.as_str(),false).await?
                             .ok_or_else(||anyhow::anyhow!("DIRECT has no A"))?)
                     };
+                    #[cfg(target_os="android")]
+                    if crate::hotspot::shared(sess) && !crate::hotspot::internet_address(ip) {
+                        anyhow::bail!("local network target not available through hotspot");
+                    }
                     Ok::<_,anyhow::Error>(new_tcp_stream((ip,port).into(),sess.iface.as_ref(),sess.so_mark).await?)
                 }
             };
@@ -114,6 +118,10 @@ impl OutboundHandler for Handler {
                 }
             };
 
+        #[cfg(target_os="android")]
+        if crate::hotspot::shared(sess) && addrs.iter().any(|a|!crate::hotspot::internet_address(a.ip())) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let s =
             new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
                 .await?;
@@ -131,8 +139,11 @@ impl OutboundHandler for Handler {
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
         let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
+        let io = DirectUdpIo::new(udp, resolver);
+        #[cfg(target_os="android")]
+        let io = io.for_hotspot(crate::hotspot::shared(sess));
         Ok(Connected::new(
-            Box::new(PacketDatagram::new(DirectUdpIo::new(udp, resolver))),
+            Box::new(PacketDatagram::new(io)),
             self.name(),
         ))
     }

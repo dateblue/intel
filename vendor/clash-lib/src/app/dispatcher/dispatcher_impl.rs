@@ -173,6 +173,8 @@ impl Dispatcher {
             }
         };
 
+        #[cfg(target_os="android")]
+        if crate::hotspot::shared(&sess) && crate::hotspot::blocked(&dest) { return; }
         sess.destination = dest.clone();
         let original_ip = dest.ip();
         if let Some(ip) = original_ip
@@ -447,6 +449,8 @@ impl Dispatcher {
                     debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
                 };
+                #[cfg(target_os="android")]
+                if crate::hotspot::shared(&sess) && crate::hotspot::blocked(&dest) { continue; }
                 if let Some(route) = routes.get(&key, mode, &dest) {
                     send(route, packet).await;
                     continue;

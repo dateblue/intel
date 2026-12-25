@@ -23,6 +23,8 @@ mod common;
 mod components;
 #[cfg(target_os = "android")]
 pub mod dashboard;
+#[cfg(target_os = "android")]
+pub mod hotspot;
 mod config;
 mod proxy;
 mod runner;
@@ -425,6 +427,8 @@ pub async fn start(
         ANDROID_ACTIVATED.store(!shutdown_token.is_cancelled(), std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(target_os = "android")]
+    let _hotspot = hotspot::install(shared_components.clone(), stop_token.child_token());
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
 

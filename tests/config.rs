@@ -147,3 +147,19 @@ fn lan_dns_is_explicit_and_router_only() {
     #[cfg(target_os = "linux")]
     assert!(ordinary.lan_dns.is_none());
 }
+
+#[test]
+fn android_sharing_does_not_relax_imported_listeners() {
+    let mut r: serde_json::Value = serde_json::from_str(include_str!("../examples/android.json")).unwrap();
+    for ty in ["http", "socks", "mixed"] {
+        let arr = r["inbounds"].as_array_mut().unwrap();
+        let i = arr.len();
+        arr.push(json!({"type":ty,"tag":"imported","listen":"127.0.0.1","listen_port":27890}));
+        assert!(translate(&r, Some(42), true).is_ok());
+        for ip in ["0.0.0.0", "::", "10.23.45.240", "192.168.43.1"] {
+            r["inbounds"][i]["listen"] = json!(ip);
+            assert!(translate(&r, Some(42), true).is_err(), "{ty} {ip}");
+        }
+        r["inbounds"].as_array_mut().unwrap().pop();
+    }
+}

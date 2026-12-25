@@ -1,0 +1,115 @@
+package net.sbx.rust;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.widget.*;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+
+public final class HotspotActivity extends Activity {
+    private Ui ui;
+    private HotspotPrefs prefs;
+    private Switch lan,hotspot;
+    private EditText port,pinned,clients;
+    private TextView live,copy,tip;
+    private final Runnable refresh=new Runnable(){
+        public void run(){
+            String now=prefs.summary();
+            live.setText(now);
+            boolean ready=now.contains("  ·  ");
+            copy.setVisibility(ready?android.view.View.VISIBLE:android.view.View.GONE);
+            if(!isDestroyed() && !isFinishing())live.postDelayed(this,1000);
+        }
+    };
+    private Switch toggle(LinearLayout box,String label,boolean checked){
+        Switch s=new Switch(this);
+        s.setText(label);s.setTextColor(ui.text);s.setTextSize(16);
+        s.setGravity(Gravity.CENTER_VERTICAL);s.setMinHeight(ui.dp(50));
+        s.setSwitchPadding(ui.dp(10));s.setChecked(checked);ui.item(box,s,0);
+        return s;
+    }
+    private EditText field(LinearLayout box,String label,String placeholder,String value,int type){
+        TextView name=ui.label(label,14,ui.text,true);
+        ui.item(box,name,16);
+        EditText edit=new EditText(this);
+        edit.setId(android.view.View.generateViewId());name.setLabelFor(edit.getId());
+        edit.setSaveEnabled(false);
+        edit.setInputType(type);edit.setSingleLine();edit.setTextSize(16);
+        edit.setTextColor(ui.text);edit.setHintTextColor(ui.sub);edit.setHint(placeholder);
+        edit.setBackground(ui.shape(ui.bg,12));ui.pad(edit,12,13);
+        edit.setText(value);ui.item(box,edit,7);return edit;
+    }
+    @Override protected void onCreate(Bundle state){
+        super.onCreate(state);
+        ui=new Ui(this);prefs=new HotspotPrefs(this);
+        HotspotPolicy current=prefs.read();
+        LinearLayout root=ui.root();
+        ScrollView scroller=new ScrollView(this);root.addView(scroller,Ui.MATCH,Ui.MATCH);
+        LinearLayout body=ui.column();scroller.addView(body,Ui.MATCH,Ui.WRAP);
+        LinearLayout bar=ui.title(body,"热点共享");
+        bar.addView(ui.button("返回",ui.tint,ui.accent,this::finish));
+        LinearLayout content=ui.column();ui.pad(content,18,8);ui.item(body,content,0);
+        LinearLayout hero=ui.column();hero.setBackground(ui.hero());ui.pad(hero,18,17);
+        ui.item(hero,ui.label("当前状态   /   HTTP + SOCKS5",13,Ui.GREEN,true),0);
+        live=ui.label("",18,Ui.WHITE,true);live.setTextIsSelectable(true);ui.item(hero,live,8);
+        copy=ui.button("复制代理地址",Ui.GREEN,Ui.NAVY,()->{
+            String address=prefs.summary().split("  ·  ",2)[0];
+            if(!address.matches("[0-9.]+:[0-9]+"))return;
+            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("sb-rust",address));
+            Toast.makeText(this,"已复制 "+address,Toast.LENGTH_SHORT).show();
+        });
+        ui.item(hero,copy,13);ui.item(content,hero,0);
+        LinearLayout box=ui.column();box.setBackground(ui.shape(ui.card,20));ui.pad(box,16,12);
+        ui.item(content,box,14);
+        lan=toggle(box,"允许局域网连接",state==null?current.lan:state.getBoolean("lan"));
+        hotspot=toggle(box,"热点代理共享",state==null?current.sharing:state.getBoolean("hotspot"));
+        hotspot.setEnabled(lan.isChecked());
+        lan.setOnCheckedChangeListener((v,on)->{
+            hotspot.setEnabled(on);if(!on)hotspot.setChecked(false);
+        });
+        ui.item(box,ui.label("两个开关都打开后，只在手机的 Wi-Fi 热点上提供代理。请先在系统设置中开启个人热点。",13,ui.sub,false),3);
+        int text=InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        port=field(box,"混合代理端口","1024 至 65535",
+            state==null?Integer.toString(current.port):state.getString("port"),InputType.TYPE_CLASS_NUMBER);
+        pinned=field(box,"手机热点 IPv4（可选）","留空自动识别",
+            state==null?current.pinned:state.getString("pinned"),text);
+        clients=field(box,"允许的设备 IPv4（可选）","多个地址用逗号分隔",
+            state==null?current.clientList():state.getString("clients"),text);
+        ui.item(box,ui.label("留空允许当前热点子网内的设备。仅在可信且有密码的热点上使用。地址改变后请检查设备名单。",13,ui.sub,false),9);
+        tip=ui.label("",14,ui.error,false);tip.setVisibility(android.view.View.GONE);ui.item(content,tip,8);
+        ui.item(content,ui.button("保存并应用",ui.accent,ui.dark?Ui.NAVY:Ui.WHITE,this::save),14);
+        ui.item(content,ui.button("立即停止共享",ui.card,ui.error,()->{
+            HotspotPolicy p=prefs.read();
+            prefs.save(new HotspotPolicy(false,false,p.port,p.pinned,p.clientList()));
+            lan.setChecked(false);hotspot.setChecked(false);tip.setVisibility(android.view.View.GONE);
+            live.setText(prefs.summary());copy.setVisibility(android.view.View.GONE);
+        }),10);
+        ui.item(content,ui.label("在电视上选择手动 HTTP 代理，分别填写上方显示的地址和端口。仅支持使用代理的应用，连接热点本身不会自动代理所有流量。",13,ui.sub,false),12);
+        ui.gap(content,22);
+    }
+    private void save(){
+        try{
+            int value;
+            try{value=Integer.parseInt(port.getText().toString().trim());}
+            catch(NumberFormatException e){throw new IllegalArgumentException("请填写有效端口");}
+            HotspotPolicy p=new HotspotPolicy(lan.isChecked(),hotspot.isChecked(),value,
+                pinned.getText().toString(),clients.getText().toString());
+            prefs.save(p);
+            tip.setVisibility(android.view.View.GONE);
+            Toast.makeText(this,"设置已保存",Toast.LENGTH_SHORT).show();
+            live.setText(prefs.summary());
+            live.post(()->live.requestRectangleOnScreen(new android.graphics.Rect(0,0,live.getWidth(),live.getHeight())));
+        }catch(IllegalArgumentException e){
+            tip.setText(e.getMessage());tip.setVisibility(android.view.View.VISIBLE);
+        }
+    }
+    @Override protected void onResume(){super.onResume();refresh.run();}
+    @Override protected void onPause(){live.removeCallbacks(refresh);super.onPause();}
+    @Override protected void onSaveInstanceState(Bundle state){
+        state.putBoolean("lan",lan.isChecked());state.putBoolean("hotspot",hotspot.isChecked());
+        state.putString("port",port.getText().toString());state.putString("pinned",pinned.getText().toString());
+        state.putString("clients",clients.getText().toString());super.onSaveInstanceState(state);
+    }
+}

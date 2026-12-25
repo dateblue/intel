@@ -18,6 +18,8 @@ public final class Main extends Activity {
     private static final AtomicBoolean importing=new AtomicBoolean();
     private static volatile boolean profileChanged;
     private Ui ui;
+    private HotspotPrefs hotspotPrefs;
+    private TextView hotspot;
     private TextView state,detail,power,config,filter,panel,notice,dot;
     private int summaryGeneration;
     private long lastSize=-1,lastWrite=-1;
@@ -108,6 +110,8 @@ public final class Main extends Activity {
         ui.item(content,ui.label("连接设置",15,ui.sub,true),16);
         config=row(content,R.drawable.ic_profile,"导入 JSON",this::pick);
         filter=row(content,R.drawable.ic_filter,"应用分流",()->startActivityForResult(new Intent(this,FilterActivity.class),FILTER));
+        hotspotPrefs=new HotspotPrefs(this);
+        hotspot=row(content,R.drawable.ic_hotspot,"热点共享",()->startActivity(new Intent(this,HotspotActivity.class)));
         panel=row(content,R.drawable.ic_dashboard,"打开 Yacd",this::openPanel);
         exit=ui.button("退出应用",ui.bg,ui.sub,this::closeApp);
         ui.item(content,exit,12);
@@ -186,6 +190,8 @@ public final class Main extends Activity {
             connection=LinkFamily.connection(node,live,recent);
             network=link+"\n"+snapshot+"\n"+Vpn.applied+"\n"+Vpn.dnsPolicy;
         }
+        String sharing=hotspotPrefs.summary();
+        if(!android.text.TextUtils.equals(hotspot.getText(),sharing))hotspot.setText(sharing);
         if(last==phase && lastImport==loading && network.equals(renderedNetwork))return;
         renderedNetwork=network;
         if(lastImport && !loading)readSummary();

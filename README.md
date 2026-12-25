@@ -1,6 +1,10 @@
-# sb-rust R2.6.2 · Linux 旁路由回程与传输稳定性
+# sb-rust R2.6.3 · Android 热点共享
 
-内核 2.6.2，Android 显示 R2.6.2。兼容 R2.6 和 R2.6.1 两端 JSON。详见 [本版变更、上游依据与验收](docs/R2.6.2.md) 及 [测试安排](docs/VALIDATION.md)。
+手机端在「热点共享」里打开两个开关，保存后使用实际显示的地址。默认混合端口为 7890。电视仍需设置 HTTP 代理，忽略系统代理的应用不会被自动接管。详见 [设置、限制与验证](docs/R2.6.3.md)。
+
+沿用 R2.6.2 DNS-fix1 的 JSON、路由、DNS 修复、服务器协议和签名流程。无需修改服务器。新增功能默认关闭。
+
+## 沿用的 [R2.6.2](docs/R2.6.2.md) 功能
 
 - Linux 全量 TUN 结合 auto_redirect 时，重新查找误入 TUN 的本机 TCP、UDP 回复包的出口。覆盖 IPv4 与 IPv6，保留已有数据包标记和管理监听策略。
 - 完善 SB-XHTTP 双向写入及关闭超时、CDN 重复 GET、HY2 分片和 TUN 收包路径。增加分段域名识别、DNS 上游超时与恢复测试。
@@ -44,7 +48,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R262-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R263-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

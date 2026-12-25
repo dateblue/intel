@@ -49,6 +49,8 @@ impl Drop for DirectOutgoing {
 
 /// Plain UDP socket for the DIRECT outbound.
 pub(crate) struct DirectUdpIo {
+    #[cfg(target_os="android")]
+    hotspot: bool,
     socket: UdpSocket,
     resolver: ThreadSafeDNSResolver,
     /// The socket is AF_INET6 (dual-stack): IPv4 destinations need mapping.
@@ -70,10 +72,18 @@ impl DirectUdpIo {
             resolver,
             is_ipv6,
             recv_buf: vec![0u8; 65535],
+            #[cfg(target_os="android")]
+            hotspot: false,
             ip_to_logical: HashMap::new(),
             last_sweep: Instant::now(),
             resolved: HashMap::new(),
         }
+    }
+
+    #[cfg(target_os="android")]
+    pub(super) fn for_hotspot(mut self, value: bool) -> Self {
+        self.hotspot = value;
+        self
     }
 
     fn spawn_resolve(
@@ -156,6 +166,10 @@ impl PacketIo for DirectUdpIo {
             unreachable!("resolved above");
         };
         let dst = *dst;
+        #[cfg(target_os="android")]
+        if self.hotspot && !crate::hotspot::internet_address(dst.ip()) {
+            return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+        }
         // A dual-stack AF_INET6 socket needs IPv4 destinations as
         // IPv4-mapped addresses, or sendto fails with EINVAL.
         let send_dst =

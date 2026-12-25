@@ -45,6 +45,8 @@ public final class Vpn extends VpnService {
             if(STOP.equals(i.getAction()))sessions.stop(i.getLongExtra(SESSION,0));
         }
     }
+    static volatile String shareStatus="等待热点";
+    static native int updateHotspot(byte[] command);
     static volatile String applied="";
     static volatile String activeController;
     static String controller(JSONObject config){
@@ -175,6 +177,7 @@ public final class Vpn extends VpnService {
 
         android.os.HandlerThread watcher=new android.os.HandlerThread("sb-uplink");
         Monitor upstream=null;
+        HotspotMonitor hotspot=null;
         String failure="";
         try{
             if(closing())return;
@@ -207,6 +210,8 @@ public final class Vpn extends VpnService {
                 network=view;
             });
             upstream.start();
+            hotspot=new HotspotMonitor(this,callbacks);
+            hotspot.start();
             boolean v6=!"ipv4_only".equals(root.getJSONObject("dns").optString("strategy"));
             JSONArray addrs=list(tun,"address");boolean has6=false;
             JSONArray dns=list(tun,"dns_address");boolean derive=dns.length()==0;
@@ -252,6 +257,7 @@ public final class Vpn extends VpnService {
         catch(Exception e){failure="VPN 建立失败，请检查配置及系统授权";}
         finally{
             done=true;
+            if(hotspot!=null)hotspot.close();
             if(upstream!=null)upstream.close();
             watcher.quitSafely();
             final String result=failure;

@@ -1,0 +1,96 @@
+"""Run the shared HTTP/SOCKS code on loopback, including a reject rule. No WAN."""
+import contextlib
+import http.client
+import pathlib
+import socket
+import socketserver
+import struct
+import sys
+import tempfile
+import time
+from loopback import H, Echo, UDP, port, proxy, read_exact, request, serve, start
+
+
+class Web(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(5)
+        data = b''
+        while b'\r\n\r\n' not in data and len(data) < 16384:
+            chunk = self.request.recv(2048)
+            if not chunk:
+                return
+            data += chunk
+        assert data.startswith(b'GET ') and b'/mixed-proof ' in data
+        self.request.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nmixed-proof')
+
+
+def socks(ingress, target, allow):
+    with proxy(ingress) as client:
+        client.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(H) + struct.pack('!H', target))
+        assert read_exact(client, 4) == b'\x05\x00\x00\x01'
+        read_exact(client, 6)
+        client.settimeout(4)
+        try:
+            client.sendall(b'mixed-test')
+            if allow:
+                assert read_exact(client, 10) == b'mixed-test'
+            else:
+                assert client.recv(16) == b''
+        except (ConnectionResetError, BrokenPipeError):
+            if allow:
+                raise
+
+
+def check(exe, stack):
+    echo = serve(stack, Echo)
+    denied = serve(stack, Echo)
+    web = serve(stack, Web)
+    inbound = port()
+    cfg = dict(inbounds=[dict(type='mixed', tag='mixed-local', listen=H, listen_port=inbound)],
+               outbounds=[dict(type='direct', tag='local')],
+               route=dict(rules=[dict(port=denied, action='reject')], final='local'))
+    proc = start(stack, exe, cfg, 'test.json')
+    for _ in range(100):
+        assert proc.poll() is None
+        try:
+            idle = stack.enter_context(socket.create_connection((H, inbound), timeout=3))
+            break
+        except ConnectionRefusedError:
+            time.sleep(.05)
+    else:
+        raise TimeoutError('mixed listener was not reachable')
+    # A silent connection must not block the dispatcher.
+    with contextlib.closing(http.client.HTTPConnection(H, inbound, timeout=5)) as c:
+        c.request('GET', f'http://{H}:{web}/mixed-proof')
+        r = c.getresponse()
+        assert r.status == 200 and r.read() == b'mixed-proof'
+    with contextlib.closing(http.client.HTTPConnection(H, inbound, timeout=5)) as c:
+        c.set_tunnel(H, echo)
+        c.connect()
+        c.sock.sendall(b'hello-https')
+        assert read_exact(c.sock, 11) == b'hello-https'
+    socks(inbound, echo, True)
+    socks(inbound, denied, False)
+    datagram = serve(stack, UDP)
+    with proxy(inbound) as control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        _, relay = request(control, 3, 0)
+        udp.settimeout(5)
+        payload = b'mixed-udp'
+        packet = bytes([0, 0, 0, 1]) + socket.inet_aton(H) + struct.pack('!H', datagram) + payload
+        udp.sendto(packet, (H, relay))
+        assert udp.recvfrom(65536)[0][10:] == payload
+    idle.close()
+    print('PASS one mixed port: HTTP GET, CONNECT, SOCKS5 TCP/UDP, direct, reject and idle client')
+
+
+if __name__ == '__main__':
+    binary = str(pathlib.Path(sys.argv[1]).resolve())
+    with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+        try:
+            with contextlib.ExitStack() as stack:
+                check(binary, stack)
+        except Exception:
+            log = pathlib.Path('test.json.log')
+            if log.is_file():
+                print(log.read_text(errors='replace')[-1200:])
+            raise

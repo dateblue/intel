@@ -98,6 +98,18 @@ pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_panelStatus(
     unsafe { ((**env).v1_2.NewString)(env, data.as_ptr(), data.len() as jint) }
 }
 
+// Private JNI channel. Ordinary JSON cannot open a LAN listener.
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_updateHotspot(
+    env: *mut JNIEnv, _: jclass, data: jbyteArray,
+) -> jint {
+    let value = unsafe { copy_bytes(env, data) }.ok();
+    let cmd = value.as_deref().filter(|b| b.len() <= 640)
+        .and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("-");
+    clash_lib::hotspot::configure(cmd)
+}
+
 unsafe fn copy_bytes(env: *mut JNIEnv, data: jbyteArray) -> Result<Vec<u8>> {
     ensure!(!data.is_null() && !env.is_null(), "missing data");
     // The caller owns the Java references for this native call.

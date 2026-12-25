@@ -13,7 +13,7 @@ code=$((1000000 + run))
 sdk="${ANDROID_HOME:?ANDROID_HOME required}"
 ndk="$sdk/ndk/28.2.13676358"
 bt="$sdk/build-tools/35.0.0"
-jar="$sdk/platforms/android-35/android.jar"
+jar="$sdk/platforms/android-36/android.jar"
 llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export ANDROID_NDK_HOME="$ndk"
 export CC_aarch64_linux_android="$llvm/aarch64-linux-android26-clang"
@@ -29,10 +29,11 @@ out=$(mktemp -d "$PWD/target/apk-r26-XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 mkdir -p "$out"/{lib/arm64-v8a,classes,dex,gen,test}
 src=android/src/net/sbx/rust
-javac --release 11 -encoding UTF-8 -d "$out/test" "$src/LinkFamily.java" "$src/AppPolicy.java" "$src/VpnSession.java" android/test/net/sbx/rust/*.java
+javac --release 11 -encoding UTF-8 -d "$out/test" "$src/LinkFamily.java" "$src/AppPolicy.java" "$src/VpnSession.java" "$src/HotspotPolicy.java" android/test/net/sbx/rust/*.java
 java -cp "$out/test" net.sbx.rust.LinkFamilyTest
 java -cp "$out/test" net.sbx.rust.AppPolicyTest
 java -cp "$out/test" net.sbx.rust.VpnSessionTest
+java -cp "$out/test" net.sbx.rust.HotspotPolicyTest
 "$bt/aapt2" compile --dir android/res -o "$out/res.zip"
 "$bt/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml \
   --version-code "$code" --version-name "$display" \
@@ -46,7 +47,7 @@ javac --release 11 -encoding UTF-8 -classpath "$jar" -d "$out/classes" "$out"/ge
 cargo build -p sb-rust --locked --release --lib --target aarch64-linux-android
 cp target/aarch64-linux-android/release/libsb_rust.so "$out/lib/arm64-v8a/"
 "$llvm/llvm-readelf" -Ws "$out/lib/arm64-v8a/libsb_rust.so" > "$out/symbols"
-for method in prepareCore runCore stopCore networkChanged panelStatus coreReady checkCore; do grep -q "Java_net_sbx_rust_Vpn_$method" "$out/symbols"; done
+for method in prepareCore runCore stopCore networkChanged panelStatus coreReady checkCore updateHotspot; do grep -q "Java_net_sbx_rust_Vpn_$method" "$out/symbols"; done
 cp "$out/dex/classes.dex" "$out/"
 (cd "$out" && zip -q -0 unsigned.apk classes.dex lib/arm64-v8a/libsb_rust.so)
 "$bt/zipalign" -P 16 -f 4 "$out/unsigned.apk" "$out/aligned.apk"
