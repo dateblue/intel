@@ -69,6 +69,9 @@ impl ClashResolver for SystemResolver {
                 }
             })
             .collect::<Vec<_>>();
+        if let Some(ip) = response.iter().copied().filter(IpAddr::is_ipv6).choose(&mut rand::rng()) {
+            return Ok(Some(ip));
+        }
         Ok(response.into_iter().choose(&mut rand::rng()))
     }
 

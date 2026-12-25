@@ -63,36 +63,18 @@ impl Handler {
         let connect=async {
             use crate::proxy::utils::{peer,quic_dial};
             let host=&self.opts.server;
-            if resolver.sb_plan().is_none() ||
-                !matches!(self.opts.transport.as_ref(),Some(TransportLayer::Xhttp(x)) if x.mode=="sb-direct") {
+            if !matches!(self.opts.transport.as_ref(),Some(TransportLayer::Xhttp(x)) if x.mode=="sb-direct") {
                 let connected=connector.connect_stream(resolver,host,self.opts.port,sess.iface.as_ref(),sess.so_mark).await?;
                 return self.wrap_peer(connected,sess,udp).await;
             }
             let stamp=quic_dial::epoch();
-            let policy=peer::strategy(&resolver,self.name());
-            let dual=!matches!(policy,"ipv4_only"|"ipv6_only") &&
-                crate::app::dns::parse_ip_literal(host).is_none();
-            let (first,addr)=self.tcp_peer(sess,&resolver,connector,None).await?;
-            let initial=self.wrap_peer(first,sess,udp);
-            tokio::pin!(initial);
-            let (stream,selected) = if dual {
-                // Race only transport establishment. SendHeader is lazy. Never
-                // resend a target, a VLESS request, or application payload.
-                let alternate=async {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    let (other,ip)=self.tcp_peer(sess,&resolver,connector,Some(!addr.is_ipv6())).await?;
-                    self.wrap_peer(other,sess,udp).await.map(|s|(s,ip))
-                };
-                tokio::pin!(alternate);
-                tokio::select! {
-                    biased;
-                    result=&mut initial => (result?,addr),
-                    result=&mut alternate => match result {
-                        Ok(pair)=>pair,
-                        Err(_)=>(initial.await?,addr),
-                    }
-                }
-            } else { (initial.await?,addr) };
+            // Include the full transport handshake in one family attempt.
+            // SendHeader remains lazy. No target bytes are replayed on failure.
+            let resolver=&resolver;
+            let (stream,selected)=peer::dial(resolver,self.name(),host,self.opts.port,|addr| async move {
+                let connected=self.tcp_peer(sess,resolver,connector,addr).await?;
+                Ok(self.wrap_peer(connected,sess,udp).await?)
+            }).await.map_err(io::Error::other)?;
             if stamp!=quic_dial::epoch() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted,"uplink changed during SB-XHTTP handshake"));
             }
@@ -107,12 +89,9 @@ impl Handler {
         Ok(Connected::via(s,self.name(),chain))
     }
     async fn tcp_peer(&self, sess:&Session, resolver:&ThreadSafeDNSResolver, connector:&dyn RemoteConnector,
-        only:Option<bool>)->io::Result<(ConnectedStream,std::net::SocketAddr)> {
-        crate::proxy::utils::peer::dial(resolver,self.name(),&self.opts.server,self.opts.port,
-            std::time::Duration::from_millis(200),only,|addr| async move {
-                let ip=addr.ip().to_string();
-                Ok(connector.connect_stream(resolver.clone(),&ip,addr.port(),sess.iface.as_ref(),sess.so_mark).await?)
-            }).await.map_err(io::Error::other)
+        addr:std::net::SocketAddr)->io::Result<ConnectedStream> {
+        let ip=addr.ip().to_string();
+        connector.connect_stream(resolver.clone(),&ip,addr.port(),sess.iface.as_ref(),sess.so_mark).await
     }
     pub fn new(opts: HandlerOptions) -> Self {
         Self {

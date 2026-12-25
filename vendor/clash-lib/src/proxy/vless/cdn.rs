@@ -1,6 +1,6 @@
 //! Optional per-stream CDN route, independent of the direct HTTP/2 client.
 use super::*;
-use crate::proxy::utils::{new_udp_socket_blocking,quic_dial};
+use crate::proxy::utils::{new_udp_socket_blocking,peer,quic_dial};
 use std::{sync::Mutex,time::{Duration,Instant}};
 use tokio::time::timeout;
 
@@ -56,8 +56,11 @@ impl Handler {
         let dial=async {
             let stamp=quic_dial::epoch();
             let client=&route.client;
-            let h3=||async {
-                quic_dial::dial(&resolver,self.name(),&self.opts.server,self.opts.port,|addr| async move{
+            let resolver=&resolver;
+            // In auto mode try H3, then H2 on this SAME address. Only a
+            // failed transport may advance to another address or family.
+            let setup=peer::dial(resolver,self.name(),&self.opts.server,self.opts.port,|addr| async move {
+                let h3=||async {
                     let local=if addr.is_ipv6() {
                         std::net::SocketAddr::from(([0u16;8],0))
                     } else {
@@ -65,25 +68,27 @@ impl Handler {
                     };
                     let sock=new_udp_socket_blocking(Some(local),sess.iface.as_ref(),sess.so_mark,Some(addr))?;
                     client.h3(sock,addr).await
-                }).await
+                };
+                match route.proto.as_str() {
+                    "h3"=>return Ok((h3().await?,Vec::new())),
+                    "auto"=>if let Some(probe)=route.trial() {
+                        let ready=timeout(Duration::from_millis(2200),h3()).await.ok().and_then(Result::ok);
+                        route.finish(&probe,ready.is_some());
+                        if let Some(pending)=ready { return Ok((pending,Vec::new())) }
+                    },
+                    "h2"=>{},
+                    _=>anyhow::bail!("unsupported CDN protocol"),
+                }
+                anyhow::ensure!(stamp==quic_dial::epoch(),"uplink changed during CDN setup");
+                let stream=self.tcp_peer(sess,resolver,connector,addr).await?;
+                Ok((client.h2(stream.io).await?,stream.chain))
+            });
+            let ((pending,chain),peer)=if route.proto=="h3" {
+                timeout(Duration::from_secs(14),setup).await??
+            } else {
+                setup.await?
             };
-            let mut chain=Vec::new();
-            let choice=match route.proto.as_str(){
-                "h3"=>Some(h3().await?),
-                "auto"=>if let Some(probe)=route.trial() {
-                    let result=timeout(Duration::from_millis(2200),h3()).await;
-                    let ready=result.ok().and_then(Result::ok);
-                    route.finish(&probe,ready.is_some());
-                    ready
-                }else{None},
-                "h2"=>None,
-                _=>anyhow::bail!("unsupported CDN protocol"),
-            };
-            let (pending,peer)=if let Some(p)=choice {p} else {
-                let (stream,addr)=self.tcp_peer(sess,&resolver,connector,None).await?;
-                chain=stream.chain;
-                (client.h2(stream.io).await?,addr)
-            };
+            // Authentication is committed once, outside the retry boundary.
             let io=pending.authenticate(&client.key).await?;
             anyhow::ensure!(stamp==quic_dial::epoch(),"uplink changed during CDN authentication");
             crate::app::dns::sb::peer_ready(stamp,self.name(),peer);

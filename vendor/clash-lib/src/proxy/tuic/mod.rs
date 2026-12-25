@@ -363,8 +363,8 @@ impl Handler {
                             tasks: Default::default(),
                             token: self.ctx.token.child_token(),
                         });
-                        // Cancels Wind workers on rejection, timeout and when the
-                        // competing family wins. No application bytes were sent.
+                        // Cancels Wind workers on rejection or timeout, before
+                        // starting another family. No application bytes were sent.
                         let lease=Arc::new(WorkerLease(ctx.clone()));
                         let outbound=Self::init_outbound(
                             self.opts.clone(),ctx.clone(),resolver.clone(),peer,sess,

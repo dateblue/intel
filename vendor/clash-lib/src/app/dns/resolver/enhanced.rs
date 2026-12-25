@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use hickory_proto::{op, rr};
 use rand::seq::IteratorRandom;
 use std::{
@@ -482,24 +482,28 @@ impl ClashResolver for EnhancedResolver {
     fn sb_plan(&self) -> Option<&crate::dns::sb::Plan> {
         Some(&self.ordered.as_ref()?.plan)
     }
-    async fn peer_ip(&self, host: &str, v6: bool, strict: bool) -> anyhow::Result<Option<net::IpAddr>> {
-        if !strict && matches!((self.native(),v6), (1,true) | (2,false)) {
-            return Ok(None);
+    async fn family_ips(&self, host: &str, v6: bool, strict: bool) -> anyhow::Result<Vec<net::IpAddr>> {
+        if !strict && (matches!((self.native(),v6), (1,true) | (2,false))
+            || (v6 && !self.node_layer && !self.ipv6())) {
+            return Ok(Vec::new());
         }
-        if let Some(ips) = self.hosts_entry(host) {
-            return Ok(ips.iter().copied().find(|ip|ip.is_ipv6()==v6));
-        }
-        let ty = if v6 {rr::RecordType::AAAA} else {rr::RecordType::A};
-        let ips = self.lookup_ip(host,ty).await?;
-        Ok(ips.into_iter().filter(|ip|ip.is_ipv6()==v6).choose(&mut rand::rng()))
+        let mut ips = if let Some(ips) = self.hosts_entry(host) {
+            ips.iter().copied().filter(|ip| ip.is_ipv6() == v6).collect()
+        } else {
+            let ty = if v6 {rr::RecordType::AAAA} else {rr::RecordType::A};
+            self.lookup_ip(host,ty).await?
+        };
+        let mut unique = std::collections::HashSet::new();
+        ips.retain(|ip| unique.insert(*ip));
+        Ok(ips)
     }
     async fn route_lookup(&self, host: &str, r: &crate::dns::sb::Resolve) -> Option<net::IpAddr> {
         let o = self.ordered.as_ref()?;
         let mut types = match r.strategy.as_str() {
             "ipv4_only" => vec![rr::RecordType::A],
             "ipv6_only" => vec![rr::RecordType::AAAA],
-            "prefer_ipv6" => vec![rr::RecordType::AAAA, rr::RecordType::A],
-            _ => vec![rr::RecordType::A, rr::RecordType::AAAA],
+            "prefer_ipv4" => vec![rr::RecordType::A, rr::RecordType::AAAA],
+            _ => vec![rr::RecordType::AAAA, rr::RecordType::A],
         };
         types.retain(|ty| {
             matches!(r.strategy.as_str(),"ipv4_only"|"ipv6_only") || !matches!(
@@ -552,61 +556,25 @@ impl ClashResolver for EnhancedResolver {
                 .await
                 .map(|v| v.map(net::IpAddr::from));
         }
-        if self.native() == 1 || self.preference == "ipv4_only" {
+        if self.native() == 1 || self.preference == "ipv4_only" || !self.ipv6() {
             return self
                 .resolve_v4(host, enhanced)
                 .await
                 .map(|v| v.map(net::IpAddr::from));
         }
-        if self.ipv6() && matches!(self.preference.as_str(), "prefer_ipv4" | "prefer_ipv6") {
-            let lookup = |v6: bool| async move {
-                if v6 {
-                    self.resolve_v6(host, enhanced)
-                        .await
-                        .map(|v| v.map(net::IpAddr::from))
-                } else {
-                    self.resolve_v4(host, enhanced)
-                        .await
-                        .map(|v| v.map(net::IpAddr::from))
-                }
-            };
-            let v6 = self.preference == "prefer_ipv6";
-            let first = lookup(v6);
-            tokio::pin!(first);
-            match tokio::time::timeout(Duration::from_millis(250), &mut first).await {
-                Ok(Ok(Some(a))) => return Ok(Some(a)),
-                Ok(_) => return lookup(!v6).await,
-                Err(_) => {
-                    let second = lookup(!v6);
-                    tokio::pin!(second);
-                    return tokio::select! {
-                        r=&mut first=>match r{Ok(Some(a))=>Ok(Some(a)),_=>second.await},
-                        r=&mut second=>match r{Ok(Some(a))=>Ok(Some(a)),_=>first.await}
-                    };
-                }
+        // The DNS backend already has a bounded deadline. A slow AAAA
+        // answer must not lose to a speculative A query.
+        let lookup = |v6: bool| async move {
+            if v6 {
+                self.resolve_v6(host, enhanced).await.map(|v| v.map(net::IpAddr::from))
+            } else {
+                self.resolve_v4(host, enhanced).await.map(|v| v.map(net::IpAddr::from))
             }
-        }
-        match self.ipv6.load(Relaxed) {
-            true => {
-                let fut1 = self
-                    .resolve_v6(host, enhanced)
-                    .map(|x| x.map(|v6| v6.map(net::IpAddr::from)));
-                let fut2 = self
-                    .resolve_v4(host, enhanced)
-                    .map(|x| x.map(|v4| v4.map(net::IpAddr::from)));
-
-                let futs = vec![fut1.boxed(), fut2.boxed()];
-                let r = futures::future::select_ok(futs).await?;
-                if r.0.is_some() || r.1.is_empty() {
-                    return Ok(r.0);
-                }
-                let r = futures::future::select_all(r.1).await;
-                r.0
-            }
-            false => self
-                .resolve_v4(host, enhanced)
-                .await
-                .map(|ip| ip.map(net::IpAddr::from)),
+        };
+        let first_v6 = self.preference != "prefer_ipv4";
+        match lookup(first_v6).await {
+            Ok(Some(ip)) => Ok(Some(ip)),
+            _ => lookup(!first_v6).await,
         }
     }
 

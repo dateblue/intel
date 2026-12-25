@@ -11,7 +11,7 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::trace;
 
-use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
+use super::{new_tcp_stream_ordered, new_udp_socket};
 use crate::{
     app::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
@@ -97,7 +97,7 @@ impl RemoteConnector for DirectConnector {
             }
         };
 
-        new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
+        new_tcp_stream_ordered(&addrs, iface, so_mark)
             .await
             .map(|x| Connected::direct(Box::new(x) as _))
     }

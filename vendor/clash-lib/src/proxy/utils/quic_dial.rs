@@ -18,6 +18,6 @@ pub(crate) async fn dial<T, F, Fut>(
 ) -> Result<(T,SocketAddr)>
 where F:Fn(SocketAddr)->Fut + Sync, Fut:Future<Output=Result<T>> {
     timeout(Duration::from_secs(14), super::peer::dial(
-        resolver,tag,host,port,Duration::from_millis(250),None,connect,
+        resolver,tag,host,port,connect,
     )).await.context("QUIC handshake deadline")?
 }

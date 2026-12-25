@@ -9,7 +9,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
         datagram::PacketDatagram,
         direct::datagram::DirectUdpIo,
-        utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
+        utils::{new_dual_stack_udp_socket, new_tcp_stream_ordered},
     },
     session::Session,
 };
@@ -65,34 +65,29 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<ConnectedStream> {
         let port = sess.destination.port();
         if sess.destination.ip().is_none() && let Some(plan)=resolver.sb_plan() {
-            use crate::proxy::utils::{family_race::race,new_tcp_stream};
+            use crate::proxy::utils::{family_race::sequential,new_tcp_stream};
             let host=sess.destination.host();
+            let strict=matches!(plan.strategy.as_str(),"ipv4_only"|"ipv6_only");
             let open=|v6:bool| {
                 let host=&host;
                 let resolver=&resolver;
                 async move {
-                    let ip=if v6 {
-                        std::net::IpAddr::V6(resolver.resolve_v6(host.as_str(),false).await?
-                            .ok_or_else(||anyhow::anyhow!("DIRECT has no AAAA"))?)
-                    } else {
-                        std::net::IpAddr::V4(resolver.resolve_v4(host.as_str(),false).await?
-                            .ok_or_else(||anyhow::anyhow!("DIRECT has no A"))?)
-                    };
+                    let ips=resolver.family_ips(host.as_str(),v6,strict).await?;
                     #[cfg(target_os="android")]
-                    if crate::hotspot::shared(sess) && !crate::hotspot::internet_address(ip) {
+                    if crate::hotspot::shared(sess) && ips.iter().any(|ip|!crate::hotspot::internet_address(*ip)) {
                         anyhow::bail!("local network target not available through hotspot");
                     }
-                    Ok::<_,anyhow::Error>(new_tcp_stream((ip,port).into(),sess.iface.as_ref(),sess.so_mark).await?)
+                    let mut last=anyhow::anyhow!(if v6 {"DIRECT has no AAAA"} else {"DIRECT has no A"});
+                    for ip in ips {
+                        match new_tcp_stream((ip,port).into(),sess.iface.as_ref(),sess.so_mark).await {
+                            Ok(stream)=>return Ok(stream),
+                            Err(error)=>last=error.into(),
+                        }
+                    }
+                    Err(last)
                 }
             };
-            let stream=match plan.strategy.as_str() {
-                "ipv4_only"=>open(false).await,
-                "ipv6_only"=>open(true).await,
-                _=>{
-                    let first=plan.strategy=="prefer_ipv6";
-                    race(open(first),open(!first),std::time::Duration::from_millis(200)).await
-                }
-            }.map_err(map_io_error)?;
+            let stream=sequential(&plan.strategy,open).await.map_err(map_io_error)?;
             return Ok(Connected::new(Box::new(stream),self.name()));
         }
         let addrs: Vec<std::net::SocketAddr> =
@@ -123,7 +118,7 @@ impl OutboundHandler for Handler {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let s =
-            new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
+            new_tcp_stream_ordered(&addrs, sess.iface.as_ref(), sess.so_mark)
                 .await?;
 
         Ok(Connected::new(Box::new(s), self.name()))

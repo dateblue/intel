@@ -1,32 +1,43 @@
-//! Exercise the same race and framing logic used by the runtime.
+//! Exercise the same sequential family policy used by the runtime.
 #[path="../vendor/clash-lib/src/proxy/utils/family_race.rs"]
 mod family_race;
 use sb_rust::config::translate;
 use serde_json::{Value,json};
-use std::{sync::atomic::{AtomicBool,Ordering},time::Duration};
+use std::time::Duration;
 
 #[tokio::test]
-async fn successful_first_candidate_does_not_start_second() {
-    let started=AtomicBool::new(false);
-    let result=family_race::race(async{Ok(6)},async{
-        started.store(true,Ordering::Relaxed);
-        Ok(4)
-    },Duration::from_millis(200)).await.unwrap();
-    assert_eq!(result,6);
-    assert!(!started.load(Ordering::Relaxed));
+async fn slow_ipv6_success_never_constructs_ipv4() {
+    for policy in ["prefer_ipv6", "auto"] {
+        let mut seen = Vec::new();
+        let result = family_race::sequential(policy, |v6| {
+            seen.push(v6);
+            async move {
+                if v6 {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                Ok(v6)
+            }
+        }).await.unwrap();
+        assert!(result);
+        assert_eq!(seen, [true]);
+    }
 }
 
 #[tokio::test]
-async fn loser_is_dropped_before_return() {
-    struct Lease<'a>(&'a AtomicBool);
-    impl Drop for Lease<'_> {fn drop(&mut self){ self.0.store(true,Ordering::Relaxed); }}
-    let stopped=AtomicBool::new(false);
-    let result=family_race::race(async {
-        let _keep=Lease(&stopped);
-        std::future::pending::<anyhow::Result<u8>>().await
-    },async{Ok(4)},Duration::ZERO).await.unwrap();
-    assert_eq!(result,4);
-    assert!(stopped.load(Ordering::Relaxed));
+async fn missing_aaaa_falls_back_immediately_and_does_not_stick() {
+    let mut seen = Vec::new();
+    for up in [false, true] {
+        let chosen = tokio::time::timeout(Duration::from_secs(1),
+            family_race::sequential("prefer_ipv6", |v6| {
+                seen.push(v6);
+                async move {
+                    anyhow::ensure!(!v6 || up, "no AAAA");
+                    Ok(v6)
+                }
+            })).await.unwrap().unwrap();
+        assert_eq!(chosen, up);
+    }
+    assert_eq!(seen, [true, false, true]);
 }
 
 #[test]

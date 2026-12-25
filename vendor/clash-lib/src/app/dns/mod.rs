@@ -67,11 +67,15 @@ pub trait ClashResolver: Sync + Send {
     fn sb_plan(&self) -> Option<&sb::Plan> {
         None
     }
-    // Resolve a server address using its real, non-proxied upstream.
-    // Strict per-peer choices may differ from the client-facing DNS policy.
-    async fn peer_ip(&self, host: &str, v6: bool, _strict: bool) -> anyhow::Result<Option<std::net::IpAddr>> {
-        if v6 { Ok(self.resolve_v6(host, false).await?.map(std::net::IpAddr::V6)) }
-        else { Ok(self.resolve_v4(host, false).await?.map(std::net::IpAddr::V4)) }
+    // Return real records of one family only. Node-specific strict policies
+    // can override the detected network family. No FakeIP is synthesized.
+    async fn family_ips(&self, host: &str, v6: bool, _strict: bool) -> anyhow::Result<Vec<std::net::IpAddr>> {
+        let answer = if v6 {
+            self.resolve_v6(host, false).await?.map(std::net::IpAddr::V6)
+        } else {
+            self.resolve_v4(host, false).await?.map(std::net::IpAddr::V4)
+        };
+        Ok(answer.into_iter().collect())
     }
     async fn route_lookup(&self, _host: &str, _r: &sb::Resolve) -> Option<std::net::IpAddr> {
         None
@@ -100,8 +104,7 @@ pub trait ClashResolver: Sync + Send {
         enhanced: bool,
     ) -> anyhow::Result<Option<std::net::Ipv6Addr>>;
 
-    /// Resolve all IPv4 and IPv6 addresses for Happy Eyeballs dual-stack racing
-    /// (RFC 8305).
+    /// Explicit full-list lookup. Normal SB dials use family_ips lazily.
     async fn resolve_all(
         &self,
         host: &str,
@@ -111,10 +114,8 @@ pub trait ClashResolver: Sync + Send {
             return Ok(vec![ip]);
         }
         if self.ipv6() {
-            let (v6, v4) = tokio::join!(
-                self.resolve_v6(host, enhanced),
-                self.resolve_v4(host, enhanced),
-            );
+            let v6 = self.resolve_v6(host, enhanced).await;
+            let v4 = self.resolve_v4(host, enhanced).await;
             // Preserve a failed dual-stack lookup. Returning an empty success
             // makes DIRECT issue the same two timed-out questions again.
             let (v6, v4) = match (v6, v4) {

@@ -1,4 +1,4 @@
-# R2.6.2 的 DNS、TUN 与路由
+# R2.6.5 的 DNS、TUN 与路由
 
 Linux 旁路由上要接管发往网关本地地址的 DNS，请按 [LAN DNS 说明](LAN_DNS.md) 启用 auto_redirect。
 
@@ -19,7 +19,7 @@ TUN 客户端用 TCP 查询时，内核只响应有效的 EDNS TCP Keepalive 请
 | 物理出口 | 内核拨号解析 | 应用查询 |
 |---|---|---|
 | 确认只有 IPv4 | 自动和优先策略选择 IPv4 | 最终命中直连 dns_direct、正常且仅含公网 IPv6 地址的 AAAA 响应返回 NOERROR 空应答。A 查询继续正常工作 |
-| 双栈 | 按 prefer_ipv6 或 prefer_ipv4 选择，首选族迟迟无结果时允许另一族参与解析 | 按规则返回真实结果或 FakeIP |
+| 双栈 | prefer_ipv6 和 auto 先尝试 IPv6，prefer_ipv4 顺序相反。首选族无可用地址、建连失败或超时后才尝试另一族 | 按规则返回真实结果或 FakeIP |
 | 确认只有 IPv6 | 自动和优先策略选择 IPv6 | 不全局屏蔽 A，保留 FakeIP 和代理使用域名的能力。没有内置 DNS64 或 NAT64 |
 | 不能确认 | 沿用配置允许的协议族 | 不做直连 AAAA 抑制 |
 
@@ -27,7 +27,7 @@ TUN 客户端用 TCP 查询时，内核只响应有效的 EDNS TCP Keepalive 请
 - 显式 ipv4_only 或 ipv6_only 会限制全局查询类型。纯 IPv6 接入也保留虚拟 IPv4 TUN 地址。上游和节点必须有可达地址，单靠策略无法使纯 IPv6 网络访问仅提供 IPv4 的服务器。接口检测无法识别已分配公网 IPv6 地址但实际丢包的链路。
 - 仅在 Windows 或 Linux 上用 SOCKS 而不启用 TUN 时，桌面网络变化监听不会启动。Android 的默认网络变化经 JNI 发送给 Rust。模拟网络状态验证了接收和刷新路径，实机事件还需验证。
 
-节点的 domain_resolver.strategy 按出站标签保存。相同域名可以有不同地址偏好，仍须指向同一个真实 DNS 上游。显式单族策略不跨族尝试。详见 [R2.5](R2.5.md)。
+节点的 domain_resolver.strategy 按出站标签保存。相同域名可以有不同地址偏好，仍须指向同一个真实 DNS 上游。显式单族策略不跨族尝试。详见 [R2.6.5](R2.6.5.md)。
 
 ## 有序 DNS
 

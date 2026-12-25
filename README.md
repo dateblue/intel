@@ -1,10 +1,14 @@
-# sb-rust R2.6.4 · HTTP 代理与 Android 热点诊断
+# sb-rust R2.6.5 · 优先使用 IPv6，失败后再用 IPv4
 
-更新手机端即可。R2.6.4 沿用 R2.6.3-fix2 的热点设置、个人 JSON、签名流程和服务端协议。手机上的「热点共享」支持 HTTP、HTTPS CONNECT 和 SOCKS5。打开页面即可按设备查看连接、失败原因和传输量，能清零统计后单独复测。
+双栈下，`prefer_ipv6` 和 `auto` 依次尝试 IPv6、IPv4。IPv6 仍在解析、建连或握手时，客户端不会同时发起 IPv4 连接。只有首选地址不可用、连接失败或超时才会回退。已确认的 IPv4 单栈网络直接用 IPv4。
+
+更新客户端即可。保留现有 JSON、Android 包名、签名方式、热点设置和服务端协议。具体条件、超时及验证方法见 [R2.6.5 说明](docs/R2.6.5.md)。
+
+## 沿用的热点共享功能
 
 - HTTP CONNECT 等待路由和出站建连结果，区分 400、403、502、504。连接以域名为目标时沿用域名规则。只有真实 IP 时按 IP 分流，CONNECT 成功后才发送的 TLS 域名无法参与这次选路。
 - 普通 Android 应用没有通用的免 ROOT 热点透明转发接口。电视需要使用显式代理。若应用自行直连，请保留已验证的电脑 TUN 共享方案。
-- [本版设置、诊断、无 ROOT 调研和测试](docs/R2.6.4.md) · [热点网关与设备名单](docs/R2.6.3.md) · [Windows 对照测试](scripts/Test-Hotspot.ps1)
+- [热点设置、诊断、无 ROOT 调研和测试](docs/R2.6.4.md) · [热点网关与设备名单](docs/R2.6.3.md) · [Windows 对照测试](scripts/Test-Hotspot.ps1)
 - 本次无需部署服务端，下文的服务器配置仅供新建环境时参考。
 
 ## 沿用的 [R2.6.2](docs/R2.6.2.md) 功能
@@ -23,9 +27,9 @@
 ## 沿用的 R2.3 功能
 
 - Android 以底层网络的地址和默认路由共同判断可用地址族，单独显示识别结果。识别信息不足时保留尝试其他地址族的能力。
-- 使用 R2 DNS 的 HY2、TUIC 和 CDN H3 对节点域名独立解析 A 与 AAAA。在首选尝试等待 250 毫秒后允许另一族参与建连，先失败时直接开始另一次尝试。字面 IP 和显式单族策略不做双族竞争。网络事件使旧 QUIC 缓存失效，新建连接不再复用旧网络的缓存。
+- HY2、TUIC 和 CDN H3 沿用网络切换时的连接失效处理。双栈新建连接遵循 [R2.6.5 顺序策略](docs/R2.6.5.md)。
 - 可选的 SB-XHTTP CDN 使用单独的 ENC 密钥和标准 HTTPS。默认 H2，支持主动选 H3 或在 ENC 开始前从 H3 回退到 H2。上传有限重试，源站提交前排序、去重。下载有保活和超时，尚不支持断点恢复。
-- 新增配置生成工具、配置拒绝测试、链路竞争测试、ENC 错误密钥及分包测试，扩展双进程回环检查。测试安排见 [验证记录](docs/VALIDATION.md)。旧版结果只适用于对应旧版。
+- 新增配置生成工具、配置拒绝测试、双栈顺序测试、ENC 错误密钥及分包测试，扩展双进程回环检查。测试安排见 [验证记录](docs/VALIDATION.md)。旧版结果只适用于对应旧版。
 
 ## Linux 旁路由
 
@@ -51,7 +55,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R264-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R265-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
