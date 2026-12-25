@@ -7,7 +7,7 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb")
 IFS=. read -r major minor patch <<< "$version"
 display="R$major.$minor"
 if [[ $patch != 0 ]]; then display+=".$patch"; fi
-if [[ $display == R2.6.3 ]]; then display+="-fix1"; fi
+if [[ $display == R2.6.3 ]]; then display+="-fix2"; fi
 run=${GITHUB_RUN_NUMBER:-1}
 [[ $run =~ ^[1-9][0-9]{0,7}$ ]]
 code=$((1000000 + run))

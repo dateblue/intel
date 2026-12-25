@@ -29,10 +29,10 @@ public final class HotspotPolicyTest {
         check(auto.select(List.of(wan,sta,vpn),Set.of("wlan1"),null,"").link==null);
         check(auto.command(phone).equals("10.23.45.240/24 7890 44 *"));
         HotspotPolicy two=new HotspotPolicy(true,true,8899,"10.23.45.240","10.23.45.5， 10.23.45.57");
-        check(two.select(all,Set.of(),null,"").link.ip.equals(phone.ip));
+        check(two.manual(phone,false,false).link.ip.equals(phone.ip));
         check(two.command(phone).equals("10.23.45.240/24 8899 44 10.23.45.5,10.23.45.57"));
         check(two.command(sta).equals("-"));
-        check(two.select(List.of(sta),Set.of(),null,"").link.restricted);
+        check(two.manual(null,false,false).link.restricted);
         check(auto.select(List.of(link("ap0","192.168.43.1")),Set.of(),null,"").link!=null);
         check(auto.select(List.of(link("apn0","10.0.0.5")),Set.of(),null,"").link==null);
         check(auto.select(List.of(link("ap_br_wlan2","192.168.12.1")),Set.of(),null,"").link!=null);
@@ -55,13 +55,23 @@ public final class HotspotPolicyTest {
         HotspotPolicy pin=new HotspotPolicy(true,true,7890,gw,peers);
         HotspotPolicy byList=new HotspotPolicy(true,true,7890,"",peers);
         HotspotPolicy noList=new HotspotPolicy(true,true,7890,gw,"");
-        HotspotPolicy.Link hidden=pin.select(List.of(),Set.of(),Set.of(),"").link;
+        HotspotPolicy.Link hidden=pin.manual(null,false,false).link;
         check(hidden!=null && hidden.restricted);
         check(pin.command(hidden).equals(gw+"/24 7890 2147483647 "+peers));
         check(auto.command(hidden).equals("-"));
         check(noList.select(List.of(),Set.of(),Set.of(),"").link==null);
-        check(pin.select(List.of(),Set.of(),null,"").link.restricted); // legacy, no NIC list
-        check(pin.select(List.of(),Set.of(gw),null,"").link==null);
+        check(pin.manual(sta,false,false).link==null); // different IP
+        check(noList.manual(phone,false,false).link==null);
+        check(byList.manual(phone,false,false).link==null);
+        check(pin.manual(phone,false,true).link==null); // active IPv4 default route
+        check(pin.manual(phone,true,false).link==null); // explicit VPN address
+        check(!HotspotPolicy.isPrivate("100.64.0.1"));
+        check(pin.manual(new HotspotPolicy.Link("oem0",0,gw,32),false,false).link.restricted);
+        check(pin.manual(phone,false,false).link.ip.equals(gw));
+        check(pin.command(pin.manual(phone,false,false).link).equals(gw+"/24 7890 44 "+peers));
+        check(!pin.command(hidden).contains("*"));
+        check(new HotspotPolicy(false,true,7890,gw,peers).manual(phone,false,false).link==null);
+        check(pin.manual(null,true,false).link==null);
         check(byList.select(List.of(),Set.of(),Set.of(),gw).link.restricted);
         check(byList.select(List.of(),Set.of(gw),Set.of(),gw).link==null);
         check(byList.select(List.of(),Set.of(),Set.of(),"").link==null);
@@ -92,27 +102,27 @@ public final class HotspotPolicyTest {
         check(byList.select(List.of(phone,sta),Set.of(),null,"").link==phone);
         for(String name:List.of("br0","bridge0","ap_bridge1","wlan0_ap","vendor_hotspot")){
             HotspotPolicy.Link unusual=link(name,gw);
-            check(pin.select(List.of(unusual),Set.of(),Set.of(),"").link!=null);
+            check(pin.manual(unusual,false,false).link!=null);
             check(byList.select(List.of(unusual),Set.of(),Set.of(),gw).link!=null);
-            check(pin.select(List.of(unusual),Set.of(name),null,"").link==null);
+            check(pin.manual(unusual,false,true).link==null);
         }
         for(String name:List.of("rmnet_data0","tun0","ccmni1","wlan0_sta","p2p0","eth0","rndis0","apn0")){
             HotspotPolicy.Link blocked=link(name,gw);
-            check(pin.select(List.of(blocked),Set.of(),null,"").link==null);
+            check(pin.manual(blocked,false,false).link==null);
             check(byList.select(List.of(blocked),Set.of(),Set.of(),gw).link==null);
         }
         for(int prefix:List.of(0,24,32)){
             HotspotPolicy.Link partial=new HotspotPolicy.Link("wlan0",0,gw,prefix);
-            check(pin.select(List.of(partial),Set.of(),Set.of(),"").link.restricted);
+            check(pin.manual(partial,false,false).link.restricted);
             check(auto.select(List.of(partial),Set.of(),null,"").link==null);
         }
-        check(pin.select(List.of(new HotspotPolicy.Link("wlan0",9,gw,27)),Set.of(),Set.of(),"").link==null);
+        check(pin.manual(new HotspotPolicy.Link("wlan0",9,gw,27),false,false).link==null);
         for(String ip:List.of("10.23.45.0","10.23.45.255","10.23.45.240","10.23.46.57")){
             HotspotPolicy bad=new HotspotPolicy(true,true,7890,gw,ip);
-            check(bad.select(List.of(),Set.of(),Set.of(),"").link==null);
+            check(bad.manual(null,false,false).link==null);
         }
         check(!HotspotProbe.local("0.0.0.0") && !HotspotProbe.local("127.0.0.1"));
         check(HotspotProbe.routeTo("example.com").isEmpty());
-        System.out.println("PASS hotspot selection, hidden interfaces, empty AP reports, local bind checks, ACL, uplink isolation and IP changes");
+        System.out.println("PASS exact gateway independent of discovery, uplink and VPN guards, hidden interfaces, empty AP reports, local bind checks, ACL, uplink isolation and IP changes");
     }
 }

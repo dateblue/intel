@@ -116,18 +116,33 @@ final class HotspotPolicy {
     // here is an extra proximity limit on an explicit list, not a subnet grant.
     private Link limited(Link found,String ip){
         int prefix=found==null?0:found.prefix;
-        if(prefix<=0 || (prefix==32 && found.wifiLike()))prefix=24;
+        if(prefix<=0 || (prefix==32 && (direct() || found.wifiLike())))prefix=24;
         return new Link(found==null?"IPv4":found.name,
             found==null || found.index<=0?ADDRESS_ONLY:found.index,ip,prefix,true);
     }
 
-    // null means pre-36. An empty or unavailable Android report never permits
-    // subnet-wide access. A typed IP is handled separately from auto discovery.
+    // The operator supplied both the concrete gateway and a nonempty client
+    // list. An unclassified Android Network is NOT evidence of an uplink.
+    // Only accept the pinned IP. Never derive a listener from a different IP.
+    Selection manual(Link found,boolean vpnAddress,boolean activeUplink){
+        if(!direct())return new Selection(null,"手动绑定需要热点网关和允许的设备 IPv4");
+        if(vpnAddress)return new Selection(null,"该地址是本应用 VPN 的隧道地址，请检查热点网关");
+        if(activeUplink)return new Selection(null,"该地址是当前上网接口的 IPv4，请检查热点网关");
+        if(found!=null){
+            if(!pinned.equals(found.ip))return new Selection(null,"本机接口地址已变化，请核对热点网关");
+            if(found.blockedType())return new Selection(null,"该地址对应非热点接口 "+found.name+"，请核对热点网关");
+        }
+        return check(limited(found,pinned));
+    }
+
+    // Auto discovery and pins without an explicit device list retain strict
+    // interface checks. Only manual() accepts an unclassified address with ACL.
     Selection select(Collection<Link> links, Set<String> excluded, Set<String> tethered,
                      String routed){
         if(!sharing)return new Selection(null,"共享已关闭");
+        if(direct())throw new IllegalStateException("manual binding must not run auto discovery");
         if(!pinned.isEmpty()){
-            if(excluded.contains(pinned))return new Selection(null,"指定地址属于上行网络或 VPN，请填写热点网关");
+            if(excluded.contains(pinned))return new Selection(null,"系统未确认这个热点。核对网关后，请同时填写允许的设备 IPv4");
             Link match=null;
             for(Link link:links)if(pinned.equals(link.ip)){
                 if(excluded.contains(link.name) || link.blockedType())
@@ -135,7 +150,6 @@ final class HotspotPolicy {
                 if(match!=null)return new Selection(null,"指定地址出现在多个接口，已暂停共享");
                 match=link;
             }
-            if(direct())return check(limited(match,pinned));
             if(match!=null && match.usable() &&
                     (tethered!=null?tethered.contains(match.name):match.wifiLike()))
                 return check(match);

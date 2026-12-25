@@ -211,8 +211,7 @@ public final class Vpn extends VpnService {
                 network=view;
             });
             upstream.start();
-            hotspot=new HotspotMonitor(this,callbacks);
-            hotspot.start();
+            java.util.Set<String> vpnAddresses=new java.util.HashSet<>();
             boolean v6=!"ipv4_only".equals(root.getJSONObject("dns").optString("strategy"));
             JSONArray addrs=list(tun,"address");boolean has6=false;
             JSONArray dns=list(tun,"dns_address");boolean derive=dns.length()==0;
@@ -222,6 +221,7 @@ public final class Vpn extends VpnService {
                 boolean ipv6=parts[0].contains(":");
                 if(ipv6&&!v6)continue;
                 b.addAddress(parts[0],Integer.parseInt(parts[1]));has6|=ipv6;
+                if(!ipv6)vpnAddresses.add(InetAddress.getByName(parts[0]).getHostAddress());
                 if(derive){
                     if(!parts[0].matches("[0-9a-fA-F.:]+"))throw new IOException("invalid numeric address");
                     byte[] raw=InetAddress.getByName(parts[0]).getAddress();
@@ -229,6 +229,8 @@ public final class Vpn extends VpnService {
                     dns.put(InetAddress.getByAddress(raw).getHostAddress());
                 }
             }
+            hotspot=new HotspotMonitor(this,callbacks,vpnAddresses);
+            hotspot.start();
             routes(b,tun,has6);
             for(int i=0;i<dns.length();i++){
                 String ip=dns.getString(i);

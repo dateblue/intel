@@ -29,6 +29,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     private final Handler handler;
     private final HotspotPrefs settings;
     private final ConnectivityManager cm;
+    private final Set<String> vpnAddresses;
     private final Runnable scan=this::tick;
     private boolean closed;
     private Runnable unregister;
@@ -39,7 +40,8 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     private boolean reportFailed;
     private int registration;
 
-    HotspotMonitor(Vpn service,Handler handler){
+    HotspotMonitor(Vpn service,Handler handler,Set<String> vpnAddresses){
+        this.vpnAddresses=new HashSet<>(vpnAddresses);
         this.service=service;
         this.handler=handler;
         settings=new HotspotPrefs(service);
@@ -109,17 +111,22 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
     // On API 35+ Android can expose an address-providing network in getAllNetworks.
     // Keep normal Wi-Fi clients, cellular, P2P, Ethernet and the VPN excluded.
     private static boolean downstream(NetworkCapabilities caps,LinkProperties lp,boolean reported){
-        if(caps==null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-            || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        if(caps==null || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
             || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             || caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
-            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_WIFI_P2P)
-            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))return false;
-        for(RouteInfo route:lp.getRoutes())if(route.isDefaultRoute())return false;
-        return reported || (Build.VERSION.SDK_INT>=35 &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK));
+            || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_WIFI_P2P))return false;
+        for(RouteInfo route:lp.getRoutes()){
+            InetAddress gw=route.getGateway();
+            if(route.isDefaultRoute() && gw instanceof Inet4Address && !gw.isAnyLocalAddress())return false;
+        }
+        // TetheringManager explicitly identified this interface as a Wi-Fi AP.
+        // A generic Internet flag alone must not cancel that positive signal.
+        if(reported)return true;
+        return Build.VERSION.SDK_INT>=35 && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK)
+            && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     private static void record(LinkedHashMap<String,HotspotPolicy.Link> links,
@@ -159,9 +166,39 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
         }
     }
 
+    // A true uplink here needs both the exact local address and a different
+    // IPv4 next hop on the active network. Internet flags, managed-network
+    // membership and IPv6 default routes alone do not establish that.
+    private boolean activeUplink(String ip){
+        Network active=cm.getActiveNetwork();
+        if(active==null)return false;
+        LinkProperties lp=cm.getLinkProperties(active);
+        if(lp==null)return false;
+        boolean owns=false;
+        for(LinkAddress addr:lp.getLinkAddresses())
+            if(ip.equals(addr.getAddress().getHostAddress())){owns=true;break;}
+        if(!owns)return false;
+        for(RouteInfo route:lp.getRoutes()){
+            InetAddress next=route.getGateway();
+            if(route.isDefaultRoute() && next instanceof Inet4Address &&
+                !next.isAnyLocalAddress() && !ip.equals(next.getHostAddress()))return true;
+        }
+        return false;
+    }
+    private HotspotPolicy.Selection manual(HotspotPolicy p){
+        HotspotPolicy.Link info=HotspotProbe.interfaceAt(p.pinned);
+        boolean vpn=vpnAddresses.contains(p.pinned);
+        HotspotPolicy.Selection result=p.manual(info,vpn,!vpn && activeUplink(p.pinned));
+        String label=info==null?"网卡信息不可见":info.name;
+        String scope=result.link==null?"":"/"+result.link.prefix;
+        Vpn.shareDiagnostics="Android API "+Build.VERSION.SDK_INT+"  /  手动绑定"+
+            "\n"+label+"  "+p.pinned+scope+"  ·  名单 "+p.clients.size()+" 台";
+        return result;
+    }
+
     @SuppressWarnings("deprecation")
     private HotspotPolicy.Selection discover(HotspotPolicy policy){
-        HashSet<String> used=new HashSet<>();
+        HashSet<String> used=new HashSet<>(vpnAddresses);
         HashSet<String> localWifi=new HashSet<>();
         LinkedHashMap<String,HotspotPolicy.Link> links=new LinkedHashMap<>();
         for(Network n:cm.getAllNetworks()){
@@ -193,8 +230,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
 
         // Diagnostics stay on this page. No SSID, public IP, credentials or profile.
         StringBuilder diag=new StringBuilder("Android API ").append(Build.VERSION.SDK_INT).append("  /  ");
-        if(policy.direct())diag.append("手动指定网关");
-        else if(confirmed==null)diag.append("网卡识别");
+        if(confirmed==null)diag.append("网卡识别");
         else if(!confirmed.isEmpty())diag.append("系统接口 ").append(String.join(", ",confirmed));
         else if(reportFailed)diag.append("系统接口查询受限");
         else if(wifiAP==null)diag.append("系统暂未报告接口");
@@ -237,7 +273,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
                 try{unregister=Api36.register(this,++registration);}
                 catch(RuntimeException | LinkageError ex){reportFailed=true;}
             }
-            HotspotPolicy.Selection chosen=discover(policy);
+            HotspotPolicy.Selection chosen=policy.direct()?manual(policy):discover(policy);
             if(chosen.link==null){
                 lastCandidate="";
                 disable(chosen.message);
@@ -258,7 +294,7 @@ final class HotspotMonitor implements SharedPreferences.OnSharedPreferenceChange
                     case -1: Vpn.shareStatus="共享参数无效，请重新保存";break;
                     case -2: Vpn.shareStatus="端口 "+policy.port+" 已占用，请改端口";break;
                     case -3: Vpn.shareStatus="手机无法绑定 "+endpoint+"，请核对热点网关";break;
-                    case -4: Vpn.shareStatus="系统拒绝监听，请检查本地网络权限";break;
+                    case -4: Vpn.shareStatus="系统拒绝监听 "+endpoint+"，请检查本地网络权限";break;
                     default: Vpn.shareStatus="无法监听 "+endpoint+"，正在重试";
                 }
             }
