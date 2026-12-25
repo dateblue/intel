@@ -170,6 +170,15 @@ fn query_timeout(value: &J) -> Result<Option<std::time::Duration>> {
     Ok((ms != 0).then(|| std::time::Duration::from_millis(ms)))
 }
 
+fn check_listen_address(value: &J) -> Result<()> {
+    let addr = value.as_str().context("expected DNS listen address")?.parse::<SocketAddr>()?;
+    ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "DNS listen must use loopback and a nonzero port"
+    );
+    Ok(())
+}
+
 pub(super) fn compile(
     root: &J,
     rt: &mut J,
@@ -457,13 +466,19 @@ pub(super) fn compile(
     } else {
         d["bootstrap"].clone()
     };
-    if !d["listen"].is_null() {
-        let addr = string(d, "listen")?.parse::<SocketAddr>()?;
-        ensure!(
-            addr.ip().is_loopback() && addr.port() != 0,
-            "DNS listen must use loopback and a nonzero port"
-        );
-        cfg["listen"] = d["listen"].clone()
+    let listen = &d["listen"];
+    if !listen.is_null() {
+        // Preserve the legacy UDP-only string. TCP must be explicitly enabled.
+        if let Some(endpoints) = listen.as_object() {
+            only(listen, "udp tcp")?;
+            ensure!(!endpoints.is_empty(), "empty dns.listen");
+            for (protocol, value) in endpoints {
+                check_listen_address(value).with_context(|| format!("dns.listen.{protocol}"))?;
+            }
+        } else {
+            check_listen_address(listen)?;
+        }
+        cfg["listen"] = listen.clone();
     }
     cfg["fake-ip-filter"] = json!(strings(&d["fake_ip_filter"])?);
     rt["dns"] = cfg;

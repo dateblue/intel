@@ -98,6 +98,37 @@ fn lan_controller_is_opt_in_and_sets_the_origin() {
 }
 
 #[test]
+fn local_dns_listeners_are_explicit_and_loopback_only() {
+    let v4 = "127.0.0.1:15353";
+    let v6 = "[::1]:15354";
+    let mut cfg = profile();
+    for (value, udp, tcp) in [
+        (Value::Null, None, None),
+        (json!(v4), Some(v4), None),
+        (json!({"udp": v6}), Some(v6), None),
+        (json!({"tcp": v6}), None, Some(v6)),
+        (json!({"udp": v4, "tcp": v4}), Some(v4), Some(v4)),
+        (json!({"udp": v4, "tcp": v6}), Some(v4), Some(v6)),
+    ] {
+        cfg["dns"]["listen"] = value;
+        let plan = translate(&cfg, None, true).unwrap();
+        let yaml = serde_yaml::to_string(&plan.runtime).unwrap();
+        let runtime = clash_lib::Config::Str(yaml).try_parse().unwrap();
+        let listen = &runtime.dns.listen;
+        assert_eq!(listen.udp, udp.map(|s| s.parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(listen.tcp, tcp.map(|s| s.parse::<std::net::SocketAddr>().unwrap()));
+    }
+    for invalid in [
+        json!({}), json!("0.0.0.0:53"), json!({"udp": v4, "tcp": "[::]:53"}),
+        json!({"udp": "192.168.1.1:53", "tcp": v6}), json!({"tcp": "127.0.0.1:0"}),
+        json!({"udp": null}), json!({"tcp": 53}), json!({"udp": v4, "dot": v6}),
+    ] {
+        cfg["dns"]["listen"] = invalid;
+        assert!(translate(&cfg, None, true).is_err(), "{}", cfg["dns"]["listen"]);
+    }
+}
+
+#[test]
 fn lan_dns_is_explicit_and_router_only() {
     let mut profile: Value =
         serde_json::from_str(include_str!("../examples/linux-lan-dns-test.json")).unwrap();

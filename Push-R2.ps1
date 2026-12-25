@@ -42,6 +42,6 @@ Invoke-PreviewGit diff --cached --stat
 & git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'sb-rust R2.6.2: fix Linux service replies, bound DNS and relay waits, trim TUN and HY2 overhead'
+Invoke-PreviewGit commit -m 'sb-rust R2.6.2: support explicit loopback TCP DNS and verify UDP and TCP deadline recovery'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'
