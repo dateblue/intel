@@ -1,8 +1,11 @@
-# sb-rust R2.6.3-fix2 · Android 热点共享
+# sb-rust R2.6.4 · HTTP 代理与 Android 热点诊断
 
-手机端在「热点共享」里打开两个开关。若系统已经开启热点但应用未识别，请同时填写手机热点网关和允许的设备 IPv4，点「保存并应用」。手动模式独立于自动识别，只尝试绑定你填写的具体地址，限制访问来源为设备名单。状态显示「已监听」后再连接，默认混合端口为 7890。电视仍需设置 HTTP 代理，忽略系统代理的应用不会被自动接管。详见 [设置、限制与验证](docs/R2.6.3.md)。
+更新手机端即可。R2.6.4 沿用 R2.6.3-fix2 的热点设置、个人 JSON、签名流程和服务端协议。手机上的「热点共享」支持 HTTP、HTTPS CONNECT 和 SOCKS5。打开页面即可按设备查看连接、失败原因和传输量，能清零统计后单独复测。
 
-沿用 R2.6.2 DNS-fix1 的 JSON、路由、DNS 修复、服务器协议和签名流程。无需修改服务器。新增功能默认关闭。
+- HTTP CONNECT 等待路由和出站建连结果，区分 400、403、502、504。连接以域名为目标时沿用域名规则。只有真实 IP 时按 IP 分流，CONNECT 成功后才发送的 TLS 域名无法参与这次选路。
+- 普通 Android 应用没有通用的免 ROOT 热点透明转发接口。电视需要使用显式代理。若应用自行直连，请保留已验证的电脑 TUN 共享方案。
+- [本版设置、诊断、无 ROOT 调研和测试](docs/R2.6.4.md) · [热点网关与设备名单](docs/R2.6.3.md) · [Windows 对照测试](scripts/Test-Hotspot.ps1)
+- 本次无需部署服务端，下文的服务器配置仅供新建环境时参考。
 
 ## 沿用的 [R2.6.2](docs/R2.6.2.md) 功能
 
@@ -48,7 +51,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R263-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R264-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

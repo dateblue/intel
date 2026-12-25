@@ -8,8 +8,12 @@ use crate::{
 };
 #[path = "hotspot_policy.rs"]
 mod policy;
+#[path = "hotspot_stats.rs"]
+mod stats;
 use policy::Binding;
 pub(crate) use policy::internet_address;
+pub(crate) use stats::Device;
+use stats::Metrics;
 
 use std::{
     io,
@@ -37,6 +41,7 @@ struct Control {
     server: Option<Server>,
 }
 struct Server {
+    metrics: Arc<Metrics>,
     policy: Binding,
     task: JoinHandle<()>,
     stop: CancellationToken,
@@ -103,20 +108,51 @@ pub fn configure(command: &str) -> i32 {
     };
     let stop = active.stop.child_token();
     let renewed = Arc::new(Mutex::new(Instant::now()));
+    let metrics = Arc::new(Metrics::new(&policy.clients));
     let task = active.runtime.spawn(accept_loop(
         listener,
         policy.clone(),
         active.components.clone(),
         stop.clone(),
         renewed.clone(),
+        metrics.clone(),
     ));
     active.server = Some(Server {
+        metrics,
         policy,
         task,
         stop,
         renewed,
     });
     1
+}
+
+// Never hold the runtime control lock while formatting UI output.
+pub fn snapshot(reset: bool) -> Option<String> {
+    let metrics = {
+        let slot = LIVE.try_lock().ok()?;
+        let server = slot.as_ref()?.server.as_ref()?;
+        if server.stop.is_cancelled() {
+            return None;
+        }
+        server.metrics.clone()
+    };
+    Some(metrics.snapshot(reset))
+}
+
+pub(crate) fn device(ip: IpAddr) -> Option<Arc<Device>> {
+    if ip.is_loopback() {
+        return None;
+    }
+    let metrics = {
+        let slot = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+        let server = slot.as_ref()?.server.as_ref()?;
+        if !server.policy.allows(ip) || server.stop.is_cancelled() {
+            return None;
+        }
+        server.metrics.clone()
+    };
+    metrics.device(ip)
 }
 
 fn bind(policy: &Binding) -> io::Result<TcpListener> {
@@ -135,6 +171,7 @@ async fn accept_loop(
     components: Components,
     stop: CancellationToken,
     renewed: Arc<Mutex<Instant>>,
+    metrics: Arc<Metrics>,
 ) {
     let _end = stop.clone().drop_guard();
     let slots = Arc::new(Semaphore::new(128));
@@ -164,9 +201,11 @@ async fn accept_loop(
             Err(_) => return,
         };
         if !policy.allows(peer.ip()) {
+            metrics.blocked();
             continue;
         }
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            metrics.busy();
             continue;
         };
         let dispatcher = match components.read() {
@@ -175,6 +214,7 @@ async fn accept_loop(
         };
         let auth = auth.clone();
         let token = stop.clone();
+        let device = metrics.accept(peer.ip());
         tokio::spawn(async move {
             let _ = socket.set_nodelay(true);
             let mut first = [0; 1];
@@ -184,6 +224,9 @@ async fn accept_loop(
                     Ok(Ok(1))
                 ) {
                     return;
+                }
+                if first[0] == 5 {
+                    device.socks();
                 }
                 let lease = token.clone();
                 dispatch_mixed(first[0], socket, peer, dispatcher, auth, None, move |tcp| {

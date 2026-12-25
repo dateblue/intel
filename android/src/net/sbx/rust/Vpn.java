@@ -48,6 +48,7 @@ public final class Vpn extends VpnService {
     static volatile String shareDiagnostics="";
     static volatile String shareStatus="等待热点";
     static native int updateHotspot(byte[] command);
+    static native String hotspotStats(boolean reset);
     static volatile String applied="";
     static volatile String activeController;
     static String controller(JSONObject config){

@@ -8,9 +8,9 @@ use std::{
 use bytes::Bytes;
 use futures::{TryFutureExt, future::BoxFuture};
 
-use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, combinators::BoxBody};
 use hyper::{
-    Method, Request, Response, Uri,
+    Method, Request, Response, StatusCode, Uri,
     body::Incoming,
     server::conn::http1,
     upgrade::{OnUpgrade, Upgraded},
@@ -26,9 +26,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::{
     app::dispatcher::{Dispatcher, relay::copy_buf_bidirectional_with_timeout},
-    common::{
-        auth::ThreadSafeAuthenticator, errors::map_io_error, io::join_prefixed,
-    },
+    common::{auth::ThreadSafeAuthenticator, errors::map_io_error, io::join_prefixed},
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},
 };
@@ -36,14 +34,14 @@ use crate::{
 use super::{auth::authenticate_req, connector::Connector};
 
 pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
-    let port = r.port_u16().unwrap_or(
-        match r.scheme().map(|s| s.as_str()).unwrap_or("http") {
+    let port = r
+        .port_u16()
+        .unwrap_or(match r.scheme().map(|s| s.as_str()).unwrap_or("http") {
             "http" => 80 as _,
             s if s.eq_ignore_ascii_case("ws") => 80 as _,
             "https" => 443 as _,
             _ => return None,
-        },
-    );
+        });
 
     r.host().map(|x| {
         // An IPv6 host keeps its brackets.
@@ -53,6 +51,89 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
             SocksAddr::Domain(x.to_string(), port)
         }
     })
+}
+
+// RFC 9110 §9.3.6 requires an explicit host and port. Do not apply
+// ordinary HTTP's port 80 default to a malformed tunnel request.
+fn connect_target(uri: &Uri) -> Option<SocksAddr> {
+    let authority = uri.authority()?;
+    if uri.scheme().is_some()
+        || uri.path_and_query().is_some()
+        || authority.as_str().contains('@')
+        || authority.host().is_empty()
+        || authority.port_u16()? == 0
+    {
+        return None;
+    }
+    maybe_socks_addr(uri)
+}
+
+fn connect_response(status: StatusCode) -> Response<BoxBody<Bytes, std::io::Error>> {
+    let mut response = Response::new(Empty::new().map_err(map_io_error).boxed());
+    *response.status_mut() = status;
+    // Discard any speculative TLS bytes on failure, never parse them as HTTP.
+    if !status.is_success() {
+        response.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
+    response
+}
+
+async fn connect(
+    mut req: Request<Incoming>,
+    src: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    fw_mark: Option<SocketMark>,
+) -> StatusCode {
+    use std::io::ErrorKind;
+    use tokio::time::timeout;
+    let Some(destination) = connect_target(req.uri()) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if req.headers().contains_key(hyper::header::TRANSFER_ENCODING)
+        || req
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .is_some_and(|v| v != "0")
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+    let session = Session {
+        network: Network::Tcp,
+        typ: Type::HttpConnect,
+        source: src,
+        destination,
+        so_mark: fw_mark,
+        ..Default::default()
+    };
+    // Keep the dial inline: a dropped request cancels it. No probe connection,
+    // second DNS lookup or separate routing path for the subsequent relay.
+    let prepared = match timeout(
+        Duration::from_secs(20),
+        dispatcher.prepare_http_connect(session),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(ErrorKind::PermissionDenied)) => return StatusCode::FORBIDDEN,
+        Err(_) | Ok(Err(ErrorKind::TimedOut)) => return StatusCode::GATEWAY_TIMEOUT,
+        Ok(Err(_)) => return StatusCode::BAD_GATEWAY,
+    };
+    // Hyper only completes OnUpgrade after we return 200 to the client.
+    let upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        match timeout(Duration::from_secs(10), upgrade).await {
+            Ok(Ok(upgraded)) => match into_stream(upgraded) {
+                Some(stream) => prepared.relay(stream).await,
+                None => warn!("HTTP CONNECT on an unknown stream"),
+            },
+            Ok(Err(e)) => debug!("HTTP CONNECT upgrade failed: {e}"),
+            Err(_) => debug!("HTTP CONNECT upgrade timed out"),
+        }
+    });
+    StatusCode::OK
 }
 
 /// Takes the client's stream back from hyper, which may have read ahead.
@@ -76,46 +157,27 @@ async fn proxy(
         return Ok(res);
     }
 
+    #[cfg(target_os = "android")]
+    let stats = crate::hotspot::device(src.ip());
     if req.method() == Method::CONNECT {
-        match maybe_socks_addr(req.uri()) {
-            Some(addr) => {
-                tokio::task::spawn(async move {
-                    match hyper::upgrade::on(req).await {
-                        Ok(upgraded) => {
-                            let Some(stream) = into_stream(upgraded) else {
-                                warn!("HTTP CONNECT on an unknown stream");
-                                return;
-                            };
-                            let sess = Session {
-                                network: Network::Tcp,
-                                typ: Type::HttpConnect,
-                                source: src,
-                                destination: addr,
-                                so_mark: fw_mark,
-
-                                ..Default::default()
-                            };
-
-                            dispatcher.dispatch_stream(sess, stream).await
-                        }
-                        Err(e) => warn!("HTTP handshake failure, {}", e),
-                    }
-                });
-
-                Ok(Response::new(Empty::new().map_err(map_io_error).boxed()))
-            }
-            _ => Ok(Response::builder()
-                .status(hyper::StatusCode::BAD_REQUEST)
-                .body(
-                    Full::new(format!("invalid request uri: {}", req.uri()).into())
-                        .map_err(map_io_error)
-                        .boxed(),
-                )
-                .unwrap()),
+        #[cfg(target_os = "android")]
+        if let Some(d) = &stats {
+            d.connect_start();
         }
+        let status = connect(req, src, dispatcher, fw_mark).await;
+        #[cfg(target_os = "android")]
+        if let Some(d) = stats {
+            d.connect_result(status.as_u16());
+        }
+        Ok(connect_response(status))
     } else {
+        #[cfg(target_os = "android")]
+        if let Some(d) = stats {
+            d.http();
+        }
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
+        req.headers_mut().remove("proxy-connection");
         let downstream = hyper::upgrade::on(&mut req);
         match client
             .request(req)
@@ -145,10 +207,7 @@ async fn proxy(
 }
 
 /// Relays an upgraded connection, such as a WebSocket.
-async fn tunnel(
-    downstream: OnUpgrade,
-    upstream: OnUpgrade,
-) -> Result<(), ProxyError> {
+async fn tunnel(downstream: OnUpgrade, upstream: OnUpgrade) -> Result<(), ProxyError> {
     const TIMEOUT: Duration = Duration::from_secs(10);
     let upgraded = futures::future::try_join(downstream, upstream);
     let (downstream, upstream) = tokio::time::timeout(TIMEOUT, upgraded)
@@ -209,6 +268,8 @@ pub async fn handle(
         .build(Connector::new(src, dispatcher.clone(), fw_mark));
 
     let result = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(15))
         .preserve_header_case(true)
         .title_case_headers(true)
         .serve_connection(
@@ -233,10 +294,32 @@ pub async fn handle(
 mod tests {
     use super::*;
 
+    #[test]
+    fn connect_requires_an_authority_with_an_explicit_port() {
+        for bad in [
+            "a.test",
+            "a.test:0",
+            "a.test:65536",
+            "user@a.test:443",
+            "http://a.test:443/",
+            "/path",
+        ] {
+            assert!(
+                bad.parse::<Uri>()
+                    .ok()
+                    .and_then(|uri| connect_target(&uri))
+                    .is_none(),
+                "{bad}"
+            );
+        }
+        for ok in ["a.test:443", "127.0.0.1:8443", "[::1]:443"] {
+            assert!(connect_target(&ok.parse().unwrap()).is_some());
+        }
+    }
+
     /// The client may send data right behind its CONNECT request.
     #[tokio::test]
-    async fn connect_returns_the_client_stream_and_early_data() -> anyhow::Result<()>
-    {
+    async fn connect_returns_the_client_stream_and_early_data() -> anyhow::Result<()> {
         use anyhow::Context;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -252,10 +335,9 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = tx.send(hyper::upgrade::on(req).await).await;
                 });
-                std::future::ready(Ok::<_, std::io::Error>(Response::new(Empty::<
-                    Bytes,
-                >::new(
-                ))))
+                std::future::ready(Ok::<_, std::io::Error>(
+                    Response::new(Empty::<Bytes>::new()),
+                ))
             });
             http1::Builder::new()
                 .serve_connection(TokioIo::new(server), service)

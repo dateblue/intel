@@ -77,3 +77,68 @@ fn shared_direct_does_not_reach_phone_or_lan() {
         assert!(internet_address(s.parse().unwrap()), "{s}");
     }
 }
+
+#[path = "../vendor/clash-lib/src/hotspot_stats.rs"]
+mod stats;
+
+#[test]
+fn hotspot_counts_are_scoped_to_allowed_devices_and_one_listener() {
+    let clients = [
+        "10.23.45.5".parse().unwrap(),
+        "10.23.45.57".parse().unwrap(),
+    ];
+    let m = stats::Metrics::new(&clients);
+    let tv = clients[1].into();
+    let laptop = clients[0].into();
+    assert!(m.device("10.23.45.80".parse().unwrap()).is_none());
+    m.blocked();
+    m.busy();
+    let t = m.accept(tv);
+    for code in [200, 400, 403, 502, 504] {
+        t.connect_start();
+        t.connect_result(code);
+    }
+    t.upload(1024);
+    t.download(2048);
+    let pc = m.accept(laptop);
+    pc.http();
+    pc.socks();
+    let report = m.snapshot(false);
+    assert!(report.contains("来源被拒 1    并发已满 1"));
+    let (pc_report, tv_report) = report.split_once("10.23.45.57").unwrap();
+    assert!(pc_report.contains("HTTP 1    SOCKS5 1"));
+    assert!(pc_report.contains("CONNECT 请求 0    成功 0"));
+    for field in [
+        "TCP 1",
+        "CONNECT 请求 5    成功 1",
+        "400 格式错误  1",
+        "403 拒绝  1",
+        "502 连接失败  1",
+        "504 超时  1",
+        "上传 1.0 KiB    下载 2.0 KiB",
+    ] {
+        assert!(tv_report.contains(field), "{tv_report}");
+    }
+    assert_eq!(
+        m.snapshot(true),
+        stats::Metrics::new(&clients).snapshot(false)
+    );
+    t.download(7);
+    assert!(m.snapshot(false).contains("下载 7 B"));
+    assert!(
+        !stats::Metrics::new(&clients)
+            .snapshot(false)
+            .contains("下载 7 B")
+    );
+}
+
+#[test]
+fn hotspot_metrics_never_grow_beyond_their_bound() {
+    let m = stats::Metrics::default();
+    for i in 1..=64 {
+        m.accept(format!("10.23.45.{i}").parse().unwrap());
+    }
+    let report = m.snapshot(false);
+    assert_eq!(report.matches("10.23.45.").count(), 32);
+    assert!(report.contains("其他设备    TCP 32"));
+}

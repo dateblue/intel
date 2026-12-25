@@ -9,6 +9,8 @@ use super::statistics_manager::{Manager, TrackerInfo};
 
 /// Counts one connection's traffic and lists it in the manager until dropped.
 pub struct Tracker {
+    #[cfg(target_os = "android")]
+    device: Option<Arc<crate::hotspot::Device>>,
     manager: Arc<Manager>,
     info: Arc<TrackerInfo>,
 }
@@ -32,7 +34,21 @@ impl Tracker {
             ..Default::default()
         });
         manager.track(info.clone(), close);
-        (Self { manager, info }, closed)
+        #[cfg(target_os = "android")]
+        let device = if crate::hotspot::shared(&info.session_holder) {
+            crate::hotspot::device(info.session_holder.source.ip())
+        } else {
+            None
+        };
+        (
+            Self {
+                manager,
+                info,
+                #[cfg(target_os = "android")]
+                device,
+            },
+            closed,
+        )
     }
 
     #[cfg(test)]
@@ -42,11 +58,19 @@ impl Tracker {
 
     /// Bytes the outbound accepted.
     pub fn upload(&self, n: usize) {
+        #[cfg(target_os = "android")]
+        if let Some(device) = &self.device {
+            device.upload(n);
+        }
         self.info.account_upload(&self.manager, n);
     }
 
     /// Bytes received from the outbound.
     pub fn download(&self, n: usize) {
+        #[cfg(target_os = "android")]
+        if let Some(device) = &self.device {
+            device.download(n);
+        }
         self.info.account_download(&self.manager, n);
     }
 }

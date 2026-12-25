@@ -90,7 +90,22 @@ pub extern "system" fn Java_net_sbx_rust_Vpn_networkChanged(_: *mut JNIEnv, _: j
 pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_panelStatus(
     env:*mut JNIEnv, _:jclass,
 ) -> jni_sys::jstring {
-    let peer=clash_lib::sb_dns::panel_status();
+    unsafe { ui_string(env, &clash_lib::sb_dns::panel_status()) }
+}
+
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_net_sbx_rust_Vpn_hotspotStats(
+    env: *mut JNIEnv, _: jclass, reset: jboolean,
+) -> jni_sys::jstring {
+    let Some(text) = clash_lib::hotspot::snapshot(reset == jni_sys::JNI_TRUE) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { ui_string(env, &text) }
+}
+
+#[cfg(target_os="android")]
+unsafe fn ui_string(env: *mut JNIEnv, peer: &str) -> jni_sys::jstring {
     if env.is_null() || peer.is_empty() {return std::ptr::null_mut();}
     let data:Vec<u16>=peer.encode_utf16().collect();
     // SAFETY: Called by the JVM on the invoking thread. NewString copies

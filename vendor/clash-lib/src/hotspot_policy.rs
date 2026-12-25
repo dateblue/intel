@@ -8,7 +8,7 @@ pub struct Binding {
     pub net: Ipv4Net,
     pub port: u16,
     pub index: u32,
-    clients: Vec<Ipv4Addr>,
+    pub(crate) clients: Vec<Ipv4Addr>,
 }
 
 impl Binding {

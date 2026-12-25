@@ -7,7 +7,6 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb")
 IFS=. read -r major minor patch <<< "$version"
 display="R$major.$minor"
 if [[ $patch != 0 ]]; then display+=".$patch"; fi
-if [[ $display == R2.6.3 ]]; then display+="-fix2"; fi
 run=${GITHUB_RUN_NUMBER:-1}
 [[ $run =~ ^[1-9][0-9]{0,7}$ ]]
 code=$((1000000 + run))
@@ -48,7 +47,7 @@ javac --release 11 -encoding UTF-8 -classpath "$jar" -d "$out/classes" "$out"/ge
 cargo build -p sb-rust --locked --release --lib --target aarch64-linux-android
 cp target/aarch64-linux-android/release/libsb_rust.so "$out/lib/arm64-v8a/"
 "$llvm/llvm-readelf" -Ws "$out/lib/arm64-v8a/libsb_rust.so" > "$out/symbols"
-for method in prepareCore runCore stopCore networkChanged panelStatus coreReady checkCore updateHotspot; do grep -q "Java_net_sbx_rust_Vpn_$method" "$out/symbols"; done
+for method in prepareCore runCore stopCore networkChanged panelStatus coreReady checkCore updateHotspot hotspotStats; do grep -q "Java_net_sbx_rust_Vpn_$method" "$out/symbols"; done
 cp "$out/dex/classes.dex" "$out/"
 (cd "$out" && zip -q -0 unsigned.apk classes.dex lib/arm64-v8a/libsb_rust.so)
 "$bt/zipalign" -P 16 -f 4 "$out/unsigned.apk" "$out/aligned.apk"

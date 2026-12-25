@@ -79,6 +79,98 @@ fn panel_mode(mode:RunMode) {
     });
 }
 
+/// A single routed, connected outbound. Dropping it before Hyper upgrades
+/// also releases its tracker and any Android accounting guard.
+pub(crate) struct PreparedStream {
+    sess: Session,
+    outbound_name: String,
+    rhs: AnyStream,
+    tracker: Tracker,
+    closed: tokio::sync::oneshot::Receiver<()>,
+    buffer_size: usize,
+    #[cfg(target_os = "android")]
+    _usage: Option<crate::dashboard::Usage>,
+}
+
+impl PreparedStream {
+    pub(crate) async fn relay(self, lhs: AnyStream) {
+        let Self {
+            sess, outbound_name, rhs, tracker, closed, buffer_size,
+            #[cfg(target_os = "android")]
+            _usage,
+        } = self;
+        match copy_bidirectional(
+            lhs,
+            rhs,
+            tracker,
+            closed,
+            buffer_size,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )
+        .instrument(info_span!(
+            "copy_bidirectional",
+            outbound_name = outbound_name,
+        ))
+        .await
+        {
+            Ok((up, down)) => {
+                debug!(
+                    "connection {} closed with {} bytes up, {} bytes down",
+                    sess, up, down
+                );
+            }
+            Err(err) => match err {
+                crate::app::dispatcher::relay::CopyBidirectionalError::LeftClosed(err) => {
+                    match err.kind() {
+                        std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe => {
+                            debug!(
+                                "connection {} closed with error {} by local",
+                                sess, err
+                            );
+                        }
+                        _ => {
+                            warn!("connection {} closed with error {} by local", sess, err);
+                        }
+                    }
+                }
+                crate::app::dispatcher::relay::CopyBidirectionalError::RightClosed(err) => {
+                    match err.kind() {
+                        std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe => {
+                            debug!(
+                                "connection {} closed with error {} by remote",
+                                sess, err
+                            );
+                        }
+                        _ => {
+                            warn!(
+                                "connection {} closed with error {} by remote",
+                                sess, err
+                            );
+                        }
+                    }
+                }
+                crate::app::dispatcher::relay::CopyBidirectionalError::Other(err) => {
+                    match err.kind() {
+                        std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe => {
+                            debug!("connection {} closed with error {}", sess, err);
+                        }
+                        _ => {
+                            warn!("connection {} closed with error {}", sess, err);
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
 impl Dispatcher {
     pub fn new(
         outbound_manager: ThreadSafeOutboundManager,
@@ -161,27 +253,58 @@ impl Dispatcher {
 
     pub(crate) async fn dispatch_stream_to(
         &self,
-        mut sess: Session,
-        mut lhs: AnyStream,
+        sess: Session,
+        lhs: AnyStream,
         proxy: Option<&str>,
     ) {
+        let mut input = Some(lhs);
+        let result = self.prepare_stream(sess, &mut input, proxy).await;
+        if let Some(mut stream) = input {
+            match result {
+                Ok(prepared) => prepared.relay(stream).await,
+                Err(_) => {
+                    let _ = stream.shutdown().await;
+                }
+            }
+        }
+    }
+
+    /// CONNECT callers wait for 2xx before writing TLS. Only their authority
+    /// (or the existing FakeIP mapping) is available for route selection.
+    /// Do not wait for SNI or for Hyper's upgrade during this phase.
+    pub(crate) async fn prepare_http_connect(
+        &self,
+        sess: Session,
+    ) -> Result<PreparedStream, std::io::ErrorKind> {
+        self.prepare_stream(sess, &mut None, None).await
+    }
+
+    async fn prepare_stream(
+        &self,
+        mut sess: Session,
+        lhs: &mut Option<AnyStream>,
+        proxy: Option<&str>,
+    ) -> Result<PreparedStream, std::io::ErrorKind> {
         let dest: SocksAddr = match reverse_lookup(&self.resolver, &sess.destination).await {
             Some(dest) => dest,
             None => {
                 debug!("failed to resolve destination {}", sess);
-                return;
+                return Err(std::io::ErrorKind::NotFound);
             }
         };
 
         #[cfg(target_os="android")]
-        if crate::hotspot::shared(&sess) && crate::hotspot::blocked(&dest) { return; }
+        if crate::hotspot::shared(&sess) && crate::hotspot::blocked(&dest) {
+            return Err(std::io::ErrorKind::PermissionDenied);
+        }
         sess.destination = dest.clone();
         let original_ip = dest.ip();
         if let Some(ip) = original_ip
+            && lhs.is_some()
             && let Some(opt) = self.resolver.sb_plan().and_then(|p| p.sniff.as_ref())
         {
-            let (replayed, name) = sb_sniff::read(lhs, opt).await;
-            lhs = replayed;
+            let (replayed, name) = sb_sniff::read(lhs.take().unwrap(), opt).await;
+            *lhs = Some(replayed);
             if let Some(name) = name {
                 sess.destination = SocksAddr::Domain(name, dest.port());
                 sess.resolved_ip = Some(ip);
@@ -199,7 +322,7 @@ impl Dispatcher {
         )
         .await
         else {
-            return;
+            return Err(std::io::ErrorKind::NotConnected);
         };
 
         if original_ip.is_some() {
@@ -211,101 +334,40 @@ impl Dispatcher {
         let (result,sample) = crate::dashboard::measure(dial).await;
         #[cfg(not(target_os="android"))]
         let result = dial.await;
-        match result {
-            Ok(rhs) => {
-                #[cfg(target_os="android")]
-                let _usage = crate::dashboard::track(
-                    sess.typ == crate::session::Type::Tun,
-                    crate::proxy::utils::quic_dial::epoch(), &rhs.chain, sample);
-                debug!("remote connection established {}", sess);
-                let (tracker, closed) = Tracker::new(
-                    rhs.chain,
-                    self.manager.clone(),
-                    sess.clone(),
-                    rule.map(|r| r.matcher()),
-                );
-                match copy_bidirectional(
-                    lhs,
-                    rhs.io,
-                    tracker,
-                    closed,
-                    self.tcp_buffer_size,
-                    Duration::from_secs(10),
-                    Duration::from_secs(10),
-                )
-                .instrument(info_span!(
-                    "copy_bidirectional",
-                    outbound_name = outbound_name,
-                ))
-                .await
-                {
-                    Ok((up, down)) => {
-                        debug!(
-                            "connection {} closed with {} bytes up, {} bytes down",
-                            sess, up, down
-                        );
-                    }
-                    Err(err) => match err {
-                        crate::app::dispatcher::relay::CopyBidirectionalError::LeftClosed(err) => {
-                            match err.kind() {
-                                std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe => {
-                                    debug!(
-                                        "connection {} closed with error {} by local",
-                                        sess, err
-                                    );
-                                }
-                                _ => {
-                                    warn!("connection {} closed with error {} by local", sess, err);
-                                }
-                            }
-                        }
-                        crate::app::dispatcher::relay::CopyBidirectionalError::RightClosed(err) => {
-                            match err.kind() {
-                                std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe => {
-                                    debug!(
-                                        "connection {} closed with error {} by remote",
-                                        sess, err
-                                    );
-                                }
-                                _ => {
-                                    warn!(
-                                        "connection {} closed with error {} by remote",
-                                        sess, err
-                                    );
-                                }
-                            }
-                        }
-                        crate::app::dispatcher::relay::CopyBidirectionalError::Other(err) => {
-                            match err.kind() {
-                                std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe => {
-                                    debug!("connection {} closed with error {}", sess, err);
-                                }
-                                _ => {
-                                    warn!("connection {} closed with error {}", sess, err);
-                                }
-                            }
-                        }
-                    },
-                }
-            }
+        let rhs = match result {
+            Ok(rhs) => rhs,
             Err(err) => {
-                warn!(
-                    "failed to establish remote connection {}, error: {}",
-                    sess, err
-                );
+                warn!("failed to establish remote connection {}, error: {}", sess, err);
                 self.dial_failures
                     .record(&sess, &outbound_name, rule.map(|r| r.matcher()), &err);
-                if let Err(e) = lhs.shutdown().await {
-                    warn!("error closing local connection {}: {}", sess, e)
-                }
+                return Err(if matches!(handler.proto(), OutboundType::Reject) {
+                    std::io::ErrorKind::PermissionDenied
+                } else {
+                    err.kind()
+                });
             }
-        }
+        };
+        #[cfg(target_os = "android")]
+        let usage = crate::dashboard::track(
+            sess.typ == crate::session::Type::Tun,
+            crate::proxy::utils::quic_dial::epoch(), &rhs.chain, sample);
+        debug!("remote connection established {}", sess);
+        let (tracker, closed) = Tracker::new(
+            rhs.chain,
+            self.manager.clone(),
+            sess.clone(),
+            rule.map(|r| r.matcher()),
+        );
+        Ok(PreparedStream {
+            sess,
+            outbound_name,
+            rhs: rhs.io,
+            tracker,
+            closed,
+            buffer_size: self.tcp_buffer_size,
+            #[cfg(target_os = "android")]
+            _usage: usage,
+        })
     }
 
     /// Dispatch a UDP packet to outbound handler

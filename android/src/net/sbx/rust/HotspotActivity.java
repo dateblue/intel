@@ -13,7 +13,17 @@ public final class HotspotActivity extends Activity {
     private HotspotPrefs prefs;
     private Switch lan,hotspot;
     private EditText port,pinned,clients;
-    private TextView live,copy,tip,diagnostics;
+    private TextView live,copy,tip,diagnostics,usage;
+    private LinearLayout usageCard;
+    private void showUsage(boolean reset){
+        String text=Vpn.hotspotStats(reset);
+        if(text==null){
+            if(reset)Toast.makeText(this,"共享状态正在更新，请稍后重试",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if(!text.contentEquals(usage.getText()))usage.setText(text);
+        if(reset)Toast.makeText(this,"已清零，现有连接继续运行",Toast.LENGTH_SHORT).show();
+    }
     private final Runnable refresh=new Runnable(){
         public void run(){
             String now=prefs.summary();
@@ -23,6 +33,9 @@ public final class HotspotActivity extends Activity {
             diagnostics.setVisibility(details.isEmpty()?android.view.View.GONE:android.view.View.VISIBLE);
             boolean ready=now.contains("  ·  已监听  ·  ");
             copy.setVisibility(ready?android.view.View.VISIBLE:android.view.View.GONE);
+            usageCard.setVisibility(ready?android.view.View.VISIBLE:android.view.View.GONE);
+            if(ready)showUsage(false);
+            else if(usage.length()>0)usage.setText("");
             if(!isDestroyed() && !isFinishing())live.postDelayed(this,1000);
         }
     };
@@ -55,7 +68,7 @@ public final class HotspotActivity extends Activity {
         bar.addView(ui.button("返回",ui.tint,ui.accent,this::finish));
         LinearLayout content=ui.column();ui.pad(content,18,8);ui.item(body,content,0);
         LinearLayout hero=ui.column();hero.setBackground(ui.hero());ui.pad(hero,18,17);
-        ui.item(hero,ui.label("当前状态   /   HTTP + SOCKS5",13,Ui.GREEN,true),0);
+        ui.item(hero,ui.label("显式代理   /   HTTP + SOCKS5",13,Ui.GREEN,true),0);
         live=ui.label("",18,Ui.WHITE,true);live.setTextIsSelectable(true);ui.item(hero,live,8);
         copy=ui.button("复制代理地址",Ui.GREEN,Ui.NAVY,()->{
             String address=prefs.summary().split("  ·  ",2)[0];
@@ -66,6 +79,14 @@ public final class HotspotActivity extends Activity {
         ui.item(hero,copy,13);ui.item(content,hero,0);
         diagnostics=ui.label("",13,ui.sub,false);
         diagnostics.setTextIsSelectable(true);ui.item(content,diagnostics,8);
+        usageCard=ui.column();
+        usageCard.setBackground(ui.shape(ui.card,20));ui.pad(usageCard,16,14);
+        usageCard.setVisibility(android.view.View.GONE);
+        usage=ui.label("",14,ui.text,false);usage.setTextIsSelectable(true);
+        ui.item(usageCard,usage,0);
+        ui.item(usageCard,ui.label("仅统计经过本机代理的连接。可先清零，再打开电视应用，观察对应 IP 的请求和流量。",13,ui.sub,false),10);
+        ui.item(usageCard,ui.button("清零统计",ui.tint,ui.accent,()->showUsage(true)),10);
+        ui.item(content,usageCard,12);
         LinearLayout box=ui.column();box.setBackground(ui.shape(ui.card,20));ui.pad(box,16,12);
         ui.item(content,box,14);
         lan=toggle(box,"允许局域网连接",state==null?current.lan:state.getBoolean("lan"));
@@ -91,6 +112,7 @@ public final class HotspotActivity extends Activity {
             lan.setChecked(false);hotspot.setChecked(false);tip.setVisibility(android.view.View.GONE);
             live.setText(prefs.summary());copy.setVisibility(android.view.View.GONE);
             diagnostics.setVisibility(android.view.View.GONE);
+            usageCard.setVisibility(android.view.View.GONE);usage.setText("");
         }),10);
         ui.item(content,ui.label("在电视上选择手动 HTTP 代理，分别填写上方显示的地址和端口。仅支持使用代理的应用，连接热点本身不会自动代理所有流量。",13,ui.sub,false),12);
         ui.gap(content,22);

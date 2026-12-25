@@ -138,7 +138,8 @@ def run(exe,mode,skip_udp=False):
             client['dns']={'strategy':'prefer_ipv6','final':'dns_direct',
                  'servers':[{'type':'hosts','tag':'hosts','predefined':{'r23.test':['::1',H]}},
                             {'type':'udp','tag':'dns_direct','server':H,'server_port':9}]}
-        client['inbounds']=[dict(type='socks',listen=H,listen_port=local)]
+        check_connect = mode in ('sb', 'sb-vision', 'hy2', 'tuic', 'cdn')
+        client['inbounds']=[dict(type='mixed' if check_connect else 'socks',listen=H,listen_port=local)]
         client['outbounds']=[node,dict(type='selector',tag='PROXY',outbounds=['local',mode]),dict(type='direct',tag='local')]
         client['route']={'final':'PROXY'}
         token=secrets.token_hex(16)
@@ -163,6 +164,19 @@ def run(exe,mode,skip_udp=False):
                 data=os.urandom(192*1024)
                 s.sendall(data);assert read_exact(s,len(data))==data
         transfer()
+        if check_connect:
+            # A verified application exchange through the selected relay.
+            # Some tunnels defer target setup until the first payload.
+            target = serve(st, SecureEcho)
+            ctx = ssl.create_default_context(cafile='ca.pem')
+            with contextlib.closing(http.client.HTTPConnection(H, local, timeout=12)) as c:
+                c.set_tunnel(H, target)
+                c.connect()
+                with ctx.wrap_socket(c.sock, server_hostname='localhost') as inner:
+                    data = os.urandom(96 * 1024)
+                    inner.sendall(data)
+                    assert read_exact(inner, len(data)) == data
+            print('PASS mixed CONNECT + verified TLS 1.3 via', mode, flush=True)
         if mode=='sb-vision':
             import hashlib
             # This is an independent, verified TLS 1.3 connection INSIDE the
