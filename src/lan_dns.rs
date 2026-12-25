@@ -1,5 +1,5 @@
-//! Explicit Linux LAN DNS handoff. Only new flows to the router's own
-//! IPv4 address on port 53 enter this policy. IPv4 DNS carries A and AAAA.
+//! Linux auto_redirect. LAN DNS DNAT and local service replies have
+//! separate scopes and separate, expiring nftables tables.
 //! No shell, persistent firewall include, UCI writes, or DNS sidecar.
 use crate::config::{only, string};
 use anyhow::{Context, Result, ensure};
@@ -19,6 +19,10 @@ use std::{
 const LEASE_SECONDS: u64 = 120;
 const RENEW_SECONDS: u64 = 45;
 pub(crate) const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
+
+#[path = "local_reply.rs"]
+mod local_reply;
+use local_reply::ReplyRoute;
 
 #[derive(Clone, Debug)]
 struct Scope {
@@ -174,12 +178,12 @@ impl Policy {
         })
     }
 
-    pub(crate) fn install(&self) -> io::Result<Box<dyn Send>> {
+    pub(crate) fn install(&self, mark: Option<u32>) -> io::Result<Box<dyn Send>> {
         let scope = match &self.scope {
             Some(s) => s.clone(),
             None => Scope::detect(&NetworkInterface::show().map_err(io::Error::other)?)?,
         };
-        self.bind(&scope)?.install()
+        self.bind(&scope)?.install(mark)
     }
 
     #[cfg(test)]
@@ -264,16 +268,25 @@ impl Redirect {
         )
     }
 
-    fn install(&self) -> io::Result<Box<dyn Send>> {
+    fn install(&self, mark: Option<u32>) -> io::Result<Box<dyn Send>> {
         self.check_links()?;
         let nft = NFT_PATHS
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .ok_or_else(|| io::Error::other("lan_dns_redirect needs the nft executable"))?;
         let table = format!("sb_rust_dns_{}", uuid::Uuid::new_v4().simple());
-        let rules = self.create(&table);
+        let reply = mark.map(|m| ReplyRoute::new(&self.device, m)).transpose()?;
+        let mut rules = self.create(&table);
+        if let Some(r) = &reply {
+            rules.push_str(&r.create);
+        }
+        // One transaction. If either policy fails, the TUN runner rolls back.
         execute(nft, &rules)?;
-        let lease = Arc::new(Lease { nft, table });
+        let lease = Arc::new(Lease { nft, table, reply });
+        if let Some(r) = &lease.reply {
+            eprintln!("auto_redirect local replies active: {} -> main, mark {:#x}, table inet {}",
+                self.device, r.mark, r.table);
+        }
         eprintln!(
             "auto_redirect LAN DNS active: {} {} -> {}:53 -> {}:53 (UDP/TCP), table ip {}",
             self.interface, self.source, self.address, self.target, lease.table
@@ -288,14 +301,7 @@ impl Redirect {
                 let result = tokio::task::spawn_blocking(move || -> io::Result<()> {
                     if let Some(owner) = weak.upgrade() {
                         config.check_links()?;
-                        if let Err(e) = execute(owner.nft, &config.renew(&owner.table)) {
-                            // Reinstall after a ruleset reload. Exclusive creation
-                            // never replaces an existing table on an unrelated error.
-                            execute(owner.nft, &config.create(&owner.table)).map_err(|r| {
-                                io::Error::other(format!("{e}, restore failed: {r}"))
-                            })?;
-                            eprintln!("LAN DNS restored: {}", owner.table);
-                        }
+                        owner.refresh(&config)?;
                     }
                     Ok(())
                 })
@@ -362,10 +368,45 @@ pub(crate) fn execute(nft: &str, input: &str) -> io::Result<()> {
 struct Lease {
     nft: &'static str,
     table: String,
+    reply: Option<ReplyRoute>,
+}
+
+impl Lease {
+    fn refresh(&self, config: &Redirect) -> io::Result<()> {
+        let dns = config.renew(&self.table);
+        let mut both = dns.clone();
+        if let Some(r) = &self.reply {
+            both.push_str(&r.renew);
+        }
+        if execute(self.nft, &both).is_ok() {
+            return Ok(());
+        }
+        // A firewall reload can remove just one family. Renew both
+        // independently on this slow path, even if one cannot be restored.
+        let restore = |table: &str, renew: &str, create: &str| -> io::Result<()> {
+            if let Err(e) = execute(self.nft, renew) {
+                execute(self.nft, create).map_err(|r| {
+                    io::Error::other(format!("{table}: {e}, restore failed: {r}"))
+                })?;
+                eprintln!("auto_redirect table restored: {table}");
+            }
+            Ok(())
+        };
+        let dns_status = restore(&self.table, &dns, &config.create(&self.table));
+        if let Some(r) = &self.reply {
+            restore(&r.table, &r.renew, &r.create)?;
+        }
+        dns_status
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if let Some(r) = &self.reply {
+            if let Err(e) = execute(self.nft, &format!("delete table inet {}\n", r.table)) {
+                eprintln!("Local reply cleanup for {}: {e}. Matching expires within {LEASE_SECONDS}s.", r.table);
+            }
+        }
         if let Err(e) = execute(self.nft, &format!("delete table ip {}\n", self.table)) {
             eprintln!(
                 "LAN DNS cleanup for {}: {e}. New-flow matching expires within {LEASE_SECONDS}s.",

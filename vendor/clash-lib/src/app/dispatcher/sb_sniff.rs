@@ -59,8 +59,7 @@ mod sb_http_host;
 use sb_http_host::host_name;
 
 fn http_host(data: &[u8]) -> Option<String> {
-    let stop = data.windows(4).position(|b| b == b"\r\n\r\n")?;
-    let mut lines = std::str::from_utf8(&data[..stop]).ok()?.split("\r\n");
+    let mut lines = std::str::from_utf8(data).ok()?.split("\r\n");
     let first = lines.next()?;
     if !first.ends_with(" HTTP/1.1") && !first.ends_with(" HTTP/1.0") {
         return None;
@@ -77,7 +76,9 @@ fn http_host(data: &[u8]) -> Option<String> {
 pub(super) async fn read(mut stream: AnyStream, conf: &Sniff) -> (AnyStream, Option<String>) {
     let mut prefix = Vec::with_capacity(1024);
     let collect = async {
-        let mut acceptor = rustls::server::Acceptor::default();
+        // Retain one decoder across reads and record boundaries. Plain
+        // HTTP and unknown first bytes never allocate TLS parsing state.
+        let mut tls = None;
         let mut buf = [0u8; 2048];
         while prefix.len() < 16384 {
             let size = buf.len().min(16384 - prefix.len());
@@ -85,8 +86,10 @@ pub(super) async fn read(mut stream: AnyStream, conf: &Sniff) -> (AnyStream, Opt
             if n == 0 {
                 break;
             }
+            let before = prefix.len();
             prefix.extend_from_slice(&buf[..n]);
             if prefix[0] == 22 && conf.tls {
+                let acceptor = tls.get_or_insert_with(rustls::server::Acceptor::default);
                 let mut cursor = &buf[..n];
                 while !cursor.is_empty() {
                     if acceptor.read_tls(&mut cursor).ok()? == 0 {
@@ -97,8 +100,11 @@ pub(super) async fn read(mut stream: AnyStream, conf: &Sniff) -> (AnyStream, Opt
                     }
                 }
             } else if conf.http && prefix[0].is_ascii_uppercase() {
-                if prefix.windows(4).any(|b| b == b"\r\n\r\n") {
-                    return http_host(&prefix);
+                // Check only newly possible header boundaries, including
+                // terminators that straddle two reads. The body is opaque.
+                let start = before.saturating_sub(3);
+                if let Some(end) = prefix[start..].windows(4).position(|b| b == b"\r\n\r\n") {
+                    return http_host(&prefix[..start + end]);
                 }
             } else {
                 break;

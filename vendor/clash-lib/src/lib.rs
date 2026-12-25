@@ -654,4 +654,4 @@ pub use proxy::tun::sb_nettest::check_tun_packets;
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[doc(hidden)]
-pub use proxy::hysteria2::check_tcp_frames;
+pub use proxy::hysteria2::{check_tcp_frames, check_udp_frames};

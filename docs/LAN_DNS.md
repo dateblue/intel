@@ -1,4 +1,4 @@
-# SB-Rust R2.4 · ImmortalWrt
+# SB-Rust R2.6.2 · ImmortalWrt
 
 升级时沿用已验证的 R2.1 旁路由 JSON、文件名和 procd 服务参数，不需要重复挂载临时 DNS 转发脚本。重启服务后用全新域名测试，避免把旧连接或缓存命中误认为规则有效。
 
@@ -6,7 +6,7 @@
 
 Linux 的 TUN 已能处理流入虚拟网卡的 TCP 和 UDP 53。发给路由器自己 LAN 地址的查询通常会先进入本地路由表。启用本版 `auto_redirect` 后，内核通过系统 `nft` 向独立的 IPv4 NAT 表写入两条目的地址转换规则，将符合条件的 DNS 流量交给 TUN 的 IPv4 DNS 地址。客户端仍可通过这个入口请求 A 和 AAAA。
 
-此实现覆盖上述 LAN DNS 场景。普通连接仍由 R2 的 TUN 策略路由处理。没有移植 Go 版的通用 TCP 重定向、NFQUEUE 预匹配、fw4 放行规则或 IPv6 目的地址转换。发给其他 DNS 服务器、加密 DNS 和路由器本机发起的请求不匹配这两条新增规则。原有 TUN 路由和 DNS 分流仍生效。
+本版还通过独立的 inet 表处理本机服务的回程。适用条件及验证见 [本机回程说明](R2.6.2.md)。普通连接仍由 R2 的 TUN 策略路由处理。没有移植 Go 版的通用 TCP 重定向、NFQUEUE 预匹配、fw4 放行规则或 IPv6 目的地址转换。发给其他 DNS 服务器、加密 DNS 和路由器本机发起的请求不匹配这两条新增规则。原有 TUN 路由和 DNS 分流仍生效。
 
 ## 配置
 
@@ -38,28 +38,28 @@ Linux 的 TUN 已能处理流入虚拟网卡的 TCP 和 UDP 53。发给路由器
 
 ## 升级和验证
 
-1. 从 GitHub Actions 的 linux-amd64-musl 产物取出二进制。Yacd 已内置，外部面板目录可以保留。保留现有配置、规则缓存和旧内核用于回退。先把新版放到 /opt/sb-rust/sb-rust-r22，私有配置文件放在同一目录。以下沿用 sb-rust-wrt-r2.1.json 作为配置文件名示例，按实际路径替换。配置和证书、私钥都不要提交到 Git。
+1. 从 GitHub Actions 的 linux-amd64-musl 产物取出二进制。Yacd 已内置，外部面板目录可以保留。保留现有配置、规则缓存和旧内核用于回退。先把新版放到 /opt/sb-rust/sb-rust-r262，私有配置文件放在同一目录。以下沿用 sb-rust-wrt-r2.1.json 作为配置文件名示例，按实际路径替换。配置和证书、私钥都不要提交到 Git。
 2. 先执行检查。check 不创建 TUN 或向防火墙写规则。
 
 ```sh
 cd /opt/sb-rust
-chmod 755 sb-rust-r22
+chmod 755 sb-rust-r262
 chmod 600 sb-rust-wrt-r2.1.json
-./sb-rust-r22 version
-./sb-rust-r22 check -c sb-rust-wrt-r2.1.json
+./sb-rust-r262 version
+./sb-rust-r262 check -c sb-rust-wrt-r2.1.json
 ```
 
 3. 确认检查通过后，先结束临时 DNS 测试，再结束原客户端。确保旧客户端、socat 已从 9999 和同名 TUN 退出。保留本机控制台。直接启动新内核，无需再开测试脚本。
 
 ```sh
 cd /opt/sb-rust
-./sb-rust-r22 run -c sb-rust-wrt-r2.1.json
+./sb-rust-r262 run -c sb-rust-wrt-r2.1.json
 ```
 
-4. 日志应显示 `auto_redirect LAN DNS active`。在第二个路由器终端用 `nft list tables | grep sb_rust_dns_` 检查独立表。浏览器打开 http://192.168.10.2:9999/ui/#/proxies 。从 Windows 终端发起新查询，避免仅靠原有缓存判断。下面的测试要求使用本次配套的 DNS 分流配置。
+4. 日志应显示 `auto_redirect LAN DNS active`。全量路由另有 `auto_redirect local replies active`，可运行 `sh docs/check-reply.sh` 查看回程计数。在第二个路由器终端用 `nft list tables | grep sb_rust_dns_` 检查独立表。浏览器打开 http://192.168.10.2:9999/ui/#/proxies 。从 Windows 终端发起新查询，避免仅靠原有缓存判断。下面的测试要求使用本次配套的 DNS 分流配置。
 
 ```powershell
-$q = 'r22-' + [guid]::NewGuid().ToString('N') + '.google.com'
+$q = 'r262-' + [guid]::NewGuid().ToString('N') + '.google.com'
 nslookup -type=A $q 192.168.10.2
 nslookup -vc -type=A $q 192.168.10.2
 nslookup -type=AAAA www.google.com 192.168.10.2
@@ -72,4 +72,4 @@ curl.exe -q -4 --noproxy "*" -I --max-time 8 https://www.google.com/generate_204
 
 ## 验证范围
 
-本地对 Linux x86_64 GNU 版本执行离线 Rust 测试和独立双进程回环测试。GitHub Actions 中新增网络命名空间测试，在具备 TUN 权限的 Linux amd64 运行环境检查真实的 TCP、UDP 查询，删除独立表后检查恢复，再检查正常退出。若运行器没有所需权限，查看步骤是否明确显示跳过。本地验证不代替真实 ImmortalWrt 验收。
+[测试安排](VALIDATION.md) 包含独立的 Linux LAN DNS 和本机回复测试。运行环境缺少 TUN 或网络命名空间时，需核对 Actions 中的跳过提示。只有目标机器上的实测能确认公网可达性。

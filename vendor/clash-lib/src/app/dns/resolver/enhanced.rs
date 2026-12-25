@@ -111,12 +111,21 @@ impl EnhancedResolver {
         clients: &Vec<ThreadSafeDNSClient>,
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
+        Self::batch_with_limit(clients, message, None).await
+    }
+
+    async fn batch_with_limit(
+        clients: &[ThreadSafeDNSClient],
+        message: &op::Message,
+        configured: Option<Duration>,
+    ) -> anyhow::Result<op::Message> {
+        let budget = configured.unwrap_or(Duration::from_secs(10));
         if clients.is_empty() {
             return Err(Error::DNSError("no DNS clients available for query".into()).into());
         }
         // The common single-server case needs no FuturesUnordered allocation.
-        if let [client] = clients.as_slice() {
-            return tokio::time::timeout(Duration::from_secs(10), client.exchange(message))
+        if let [client] = clients {
+            return tokio::time::timeout(budget, client.exchange(message))
                 .await.map_err(|_| Error::DNSError("DNS query timeout".into()))?;
         }
         let mut queries: futures::stream::FuturesUnordered<_> = clients
@@ -155,7 +164,7 @@ impl EnhancedResolver {
             }
         };
 
-        let timeout = tokio::time::sleep(Duration::from_secs(10));
+        let timeout = tokio::time::sleep(budget);
 
         tokio::select! {
             result = race => result,

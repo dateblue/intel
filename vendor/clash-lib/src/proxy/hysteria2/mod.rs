@@ -70,3 +70,54 @@ pub fn check_tcp_frames() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[doc(hidden)]
+pub fn check_udp_frames() {
+    use self::codec::{Defragger, Fragments, HysUdpPacket};
+    use crate::session::SocksAddr;
+    use bytes::BytesMut;
+
+    let addr = SocksAddr::Ip(([192, 0, 2, 10], 443).into());
+    let mtu = addr.to_string().len() + 10;
+    let make = |n: usize, size: usize| Fragments::new(1, 7, addr.clone(), size, vec![0xabu8; n]);
+    assert_eq!(make(1, mtu - 1).count(), 0);
+    assert_eq!(make(256, mtu).count(), 0);
+    let mut parts = make(255, mtu);
+    assert_eq!(parts.len(), 255);
+    assert!(parts.next().is_some());
+    assert_eq!(parts.size_hint(), (254, Some(254)));
+    assert!(parts.all(|b| b.len() <= mtu));
+    let mut q = Defragger::default();
+    let mut small: Vec<_> = make(3, mtu).map(|wire| {
+        HysUdpPacket::decode(&mut BytesMut::from(&wire[..])).unwrap()
+    }).collect();
+    for (i, item) in small.iter_mut().enumerate() {
+        item.data[0] = i as u8;
+    }
+    assert!(q.feed(small[2].clone()).is_none());
+    let mut other = small[0].clone();
+    other.addr = SocksAddr::Domain("other.test".into(), 80);
+    assert!(q.feed(other).is_none());
+    let mut inconsistent = small[0].clone();
+    inconsistent.frag_count = 2;
+    assert!(q.feed(inconsistent).is_none());
+    assert!(q.feed(small[0].clone()).is_none());
+    assert!(q.feed(small[0].clone()).is_none());
+    assert_eq!(q.feed(small[1].clone()).unwrap().data, vec![0, 1, 2]);
+    let mut oversized = small[1].clone();
+    oversized.data.resize(65535, 1);
+    assert!(q.feed(oversized).is_none());
+    assert!(q.feed(small[0].clone()).is_none());
+    // The over-limit group was discarded. Subsequent fragments of the
+    // same id cannot complete without a fresh first fragment.
+    assert!(q.feed(small[2].clone()).is_none());
+    assert!(q.feed(small[1].clone()).is_none());
+    assert_eq!(q.feed(small[0].clone()).unwrap().data, vec![0, 1, 2]);
+    for (i, n) in [(0, 0), (1, 1), (2, 2)] {
+        let mut wire = BytesMut::from(&make(1, mtu).next().unwrap()[..]);
+        wire[6] = i;
+        wire[7] = n;
+        assert!(HysUdpPacket::decode(&mut wire).is_err());
+    }
+}

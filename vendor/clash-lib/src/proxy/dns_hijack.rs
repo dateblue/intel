@@ -94,7 +94,7 @@ impl DnsHijacker {
 
     /// Resolves `query` and hands the encoded reply to `reply`. Drops the
     /// query and returns false when too many queries are in flight.
-    pub(crate) fn spawn<F, Fut>(&mut self, query: Vec<u8>, reply: F) -> bool
+    pub(crate) fn spawn<F, Fut>(&mut self, query: impl Into<bytes::Bytes>, reply: F) -> bool
     where
         F: FnOnce(Vec<u8>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
@@ -111,6 +111,7 @@ impl DnsHijacker {
             return false;
         }
         self.saturated = false;
+        let query: bytes::Bytes = query.into();
         let resolver = self.resolver.clone();
         self.tasks.spawn(async move {
             match exchange(&resolver, &query, Protocol::Udp).await {

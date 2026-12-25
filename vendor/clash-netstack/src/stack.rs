@@ -163,8 +163,6 @@ impl futures::Sink<Packet> for StackSplitSink {
             return Ok(());
         }
 
-        trace_ip_packet("tun inbound packet", item.data());
-
         // One bad packet must not end the stream of good ones.
         let Ok(packet) = IpPacket::new_checked(item.data()) else {
             debug!("dropping invalid IP packet");
@@ -172,6 +170,15 @@ impl futures::Sink<Packet> for StackSplitSink {
         };
 
         let protocol = packet.protocol();
+        // Reject discovery traffic before queueing or allocating a transport
+        // session. Keep ICMPv6, including neighbor discovery, on its own path.
+        if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
+            let dst = packet.dst_addr();
+            if dst.is_multicast() || dst == std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST) {
+                return Ok(());
+            }
+        }
+        trace_ip_packet("tun inbound packet", item.data());
         if matches!(
             protocol,
             IpProtocol::Tcp
@@ -254,5 +261,56 @@ impl futures::Stream for StackSplitStream {
                 Ok(packet)
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+    use futures::SinkExt;
+    use std::net::IpAddr;
+
+    fn packet(dst: &str, protocol: u8) -> Packet {
+        let mut ip = match dst.parse::<IpAddr>().unwrap() {
+            IpAddr::V4(addr) => {
+                let mut bytes = vec![0u8; 28];
+                bytes[0] = 0x45;
+                bytes[3] = 28;
+                bytes[9] = protocol;
+                bytes[16..20].copy_from_slice(&addr.octets());
+                bytes
+            }
+            IpAddr::V6(addr) => {
+                let mut bytes = vec![0u8; 48];
+                bytes[0] = 0x60;
+                bytes[5] = 8;
+                bytes[6] = protocol;
+                bytes[24..40].copy_from_slice(&addr.octets());
+                bytes
+            }
+        };
+        let last = ip.len() - 1;
+        ip[last - 2] = 8;
+        Packet::new(ip)
+    }
+
+    #[tokio::test]
+    async fn skip_discovery_before_creating_tcp_or_udp_sessions() {
+        let (u, mut udp) = mpsc::unbounded_channel();
+        let (t, mut tcp) = mpsc::unbounded_channel();
+        let mut input = StackSplitSink::new(u, t);
+        for addr in ["224.0.0.251", "239.255.255.250", "255.255.255.255", "ff02::fb", "ff05::c"] {
+            for proto in [6, 17] {
+                input.send(packet(addr, proto)).await.unwrap();
+            }
+        }
+        assert!(tcp.try_recv().is_err() && udp.try_recv().is_err());
+        for addr in ["192.168.10.2", "28.0.0.48", "fd00::1", "2001:db8::2"] {
+            input.send(packet(addr, 17)).await.unwrap();
+            input.send(packet(addr, 6)).await.unwrap();
+            assert!(udp.try_recv().is_ok() && tcp.try_recv().is_ok());
+        }
+        input.send(packet("ff02::1", 58)).await.unwrap();
+        assert!(tcp.try_recv().is_ok());
     }
 }

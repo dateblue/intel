@@ -107,7 +107,7 @@ impl Ordered {
         let valid = cache && !self.plan.disable_cache
             && crate::app::dns::helper::shareable_address_query(q);
         if !valid {
-            return EnhancedResolver::batch_exchange(clients, q).await;
+            return EnhancedResolver::batch_with_limit(clients, q, self.plan.timeout).await;
         }
         let key = (
             n,
@@ -146,7 +146,7 @@ impl Ordered {
                         tokio::spawn(async move {
                             let _slot = slot;
                             let result =
-                                EnhancedResolver::batch_exchange(&this.upstreams[n], &q).await;
+                                EnhancedResolver::batch_with_limit(&this.upstreams[n], &q, this.plan.timeout).await;
                             let mut guard = this.cache.lock().unwrap();
                             if guard.epoch != epoch
                                 || !guard.items.peek(&key).is_some_and(|entry| entry.at == at)
@@ -173,7 +173,7 @@ impl Ordered {
         let mut out = self
             .pending
             .work((epoch, key.clone(), payload), || async {
-                match EnhancedResolver::batch_exchange(clients, q).await {
+                match EnhancedResolver::batch_with_limit(clients, q, self.plan.timeout).await {
                     Ok(out) => {
                         self.put(key, epoch, &out, None);
                         Ok(out)

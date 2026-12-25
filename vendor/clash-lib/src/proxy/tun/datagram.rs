@@ -73,7 +73,7 @@ pub(crate) async fn handle_inbound_datagram(
             if dns_hijack.matches(remote_addr, Network::Udp) {
                 trace!("tun dns hijack: {local_addr} -> {remote_addr}");
                 let mut dns_writer = dns_writer.clone();
-                dns.spawn(data.data().to_vec(), move |reply| async move {
+                dns.spawn(data.into_bytes(), move |reply| async move {
                     if let Err(e) = dns_writer
                         .send((reply, remote_addr, local_addr).into())
                         .await

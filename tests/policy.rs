@@ -108,3 +108,19 @@ fn nonfinal_rules_are_indexed_after_dns_hijack() {
     r["route"]["rules"][1]["sniffer"] = json!(["quic"]);
     assert!(translate(&r, None, true).is_err());
 }
+
+#[test]
+fn per_exchange_dns_timeout_is_optional_and_checked() {
+    let mut v = example();
+    for (value, ms) in [(Value::Null, None), (json!("0s"), None), (json!("3s"), Some(3000u64)),
+                        (json!("350ms"), Some(350)), (json!("60s"), Some(60_000))] {
+        v["dns"]["timeout"] = value;
+        let plan = translate(&v, None, true).unwrap().dns.unwrap();
+        assert_eq!(plan.timeout, ms.map(std::time::Duration::from_millis));
+    }
+    for bad in [json!(12), json!(""), json!("-3s"), json!("2ss"), json!("61s"),
+                json!("4m"), json!("18446744073709551615s")] {
+        v["dns"]["timeout"] = bad.clone();
+        assert!(translate(&v, None, true).is_err(), "{bad}");
+    }
+}

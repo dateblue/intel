@@ -331,6 +331,9 @@ impl HysUdpPacket {
         let pkt_id = buf.get_u16();
         let frag_id = buf.get_u8();
         let frag_count = buf.get_u8();
+        if frag_id >= frag_count {
+            return Err(anyhow!("hysteria2 udp packet: invalid fragment index or count"));
+        }
         let addr_len = VarInt::decode(buf).map_err(|_| anyhow!(""))?.into_inner();
         let addr_len = usize::try_from(addr_len).unwrap_or(usize::MAX);
         // `addr_len` is attacker-controlled; guard against an oversized value
@@ -340,14 +343,15 @@ impl HysUdpPacket {
                 "hysteria2 udp packet: address length out of bounds"
             ));
         }
-        let addr: Vec<u8> = buf.split_to(addr_len).into();
+        let addr = to_socksaddr(&buf[..addr_len])?;
+        buf.advance(addr_len);
         let data = buf.split().to_vec();
         Ok(Self {
             session_id,
             pkt_id,
             frag_id,
             frag_count,
-            addr: to_socksaddr(&addr)?,
+            addr,
             data,
         })
     }
@@ -395,7 +399,7 @@ pub struct Fragments<'a, P> {
     next_frag_start: usize,
     payload: P,
     // used for fragment, not a actual field of packet
-    max_pkt_size: usize,
+    max_data_size: usize,
     fixed_size: usize,
     _marker: std::marker::PhantomData<&'a P>,
 }
@@ -415,12 +419,14 @@ where
         let addr_var = VarInt::from_u32(addr.len() as u32);
 
         let fixed_size = 4 + 2 + 1 + 1 + addr.len() + var_size(addr_var);
-        // `max_pkt_size` comes from the peer-advertised max datagram size and
-        // `fixed_size` grows with the (attacker-influenced) address length.
-        // Clamp to at least 1 so the `div_ceil` below can neither underflow nor
-        // divide by zero when the header does not fit the advertised datagram.
-        let max_data_size = max_pkt_size.saturating_sub(fixed_size).max(1);
-        let frag_total = payload.as_ref().len().div_ceil(max_data_size);
+        // A header-only (or smaller) limit cannot hold even one data byte.
+        // Inventing one byte of capacity would exceed the negotiated limit.
+        let max_data_size = max_pkt_size.saturating_sub(fixed_size);
+        let frag_total = if max_data_size == 0 || payload.as_ref().len() > u16::MAX as usize {
+            0
+        } else {
+            payload.as_ref().len().div_ceil(max_data_size)
+        };
         // The fragment count is a u8 on the wire: drop the packet (yield no
         // fragments) rather than send a truncated count.
         let frag_total = u8::try_from(frag_total).unwrap_or_else(|_| {
@@ -441,7 +447,7 @@ where
             next_frag_id: 0,
             next_frag_start: 0,
             payload,
-            max_pkt_size,
+            max_data_size,
             fixed_size,
             _marker: std::marker::PhantomData,
         }
@@ -456,15 +462,12 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next_frag_id < self.frag_total {
-            let max_payload_size =
-                self.max_pkt_size.saturating_sub(self.fixed_size).max(1);
-            let next_frag_end = (self.next_frag_start + max_payload_size)
+            let next_frag_end = self.next_frag_start.saturating_add(self.max_data_size)
                 .min(self.payload.as_ref().len());
             let payload =
                 &self.payload.as_ref()[self.next_frag_start..next_frag_end];
 
-            let mut buf = BytesMut::new();
-            buf.reserve(self.fixed_size + payload.len());
+            let mut buf = BytesMut::with_capacity(self.fixed_size + payload.len());
 
             buf.put_u32(self.session_id);
             buf.put_u16(self.pkt_id);
@@ -483,6 +486,11 @@ where
             None
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = usize::from(self.frag_total - self.next_frag_id);
+        (left, Some(left))
+    }
 }
 
 impl<P> ExactSizeIterator for Fragments<'_, P>
@@ -490,58 +498,70 @@ where
     P: AsRef<[u8]>,
 {
     fn len(&self) -> usize {
-        self.frag_total as usize
+        usize::from(self.frag_total - self.next_frag_id)
     }
 }
 
 #[derive(Default)]
 pub struct Defragger {
-    pub pkt_id: u16,
-    pub frags: Vec<Option<HysUdpPacket>>,
-    pub cnt: u16,
+    pkt_id: u16,
+    frags: Vec<Option<HysUdpPacket>>,
+    cnt: u16,
+    anchor: usize,
+    payload_bytes: usize,
 }
 
 impl Defragger {
     pub fn feed(&mut self, pkt: HysUdpPacket) -> Option<HysUdpPacket> {
+        let limit = usize::from(u16::MAX);
+        if pkt.frag_id >= pkt.frag_count || pkt.data.len() > limit {
+            return None;
+        }
         if pkt.frag_count == 1 {
             return Some(pkt);
         }
-        if pkt.frag_count <= pkt.frag_id {
-            tracing::warn!(
-                "invalid frag, id, count: {}, {}",
-                pkt.frag_id,
-                pkt.frag_count
-            );
-            return None;
-        }
-        let frag_id = pkt.frag_id as usize;
-
-        if pkt.pkt_id != self.pkt_id || pkt.frag_count as usize != self.frags.len() {
-            // new packet, overwrite the old one
-            // if the new packet frags is 1, should already return
+        let id = usize::from(pkt.frag_id);
+        if self.frags.is_empty() || pkt.pkt_id != self.pkt_id {
             self.pkt_id = pkt.pkt_id;
             self.frags.clear();
-            self.frags.resize(pkt.frag_count as usize, None);
+            self.frags.resize_with(usize::from(pkt.frag_count), || None);
             self.cnt = 0;
-            self.frags[frag_id] = Some(pkt);
-            self.cnt += 1;
-        } else if frag_id < self.frags.len() && self.frags[frag_id].is_none() {
-            self.frags[frag_id] = Some(pkt);
-            self.cnt += 1;
-            if self.cnt as usize == self.frags.len() {
-                // now we have all fragments
-                let frags = std::mem::take(&mut self.frags);
-                let mut iters = frags.into_iter().map(|x| x.unwrap());
-                let mut pkt0 = iters.next().unwrap();
-                pkt0.frag_count = 1;
-                pkt0.frag_id = 0;
-                for pkt in iters {
-                    pkt0.data.extend_from_slice(&pkt.data);
-                }
-                return Some(pkt0);
+            self.anchor = id;
+            self.payload_bytes = 0;
+        } else {
+            // Never splice fragments with different endpoints or totals.
+            let first = self.frags.get(self.anchor)?.as_ref()?;
+            if first.session_id != pkt.session_id || first.addr != pkt.addr
+                || first.frag_count != pkt.frag_count || self.frags[id].is_some()
+            {
+                return None;
             }
         }
-        None
+        if pkt.data.len() > limit - self.payload_bytes {
+            self.frags.clear();
+            self.cnt = 0;
+            self.payload_bytes = 0;
+            return None;
+        }
+        self.payload_bytes += pkt.data.len();
+        self.frags[id] = Some(pkt);
+        self.cnt += 1;
+        if usize::from(self.cnt) != self.frags.len() {
+            return None;
+        }
+
+        // Allocate the final payload once. Keep the slot vector for reuse.
+        let total = std::mem::take(&mut self.payload_bytes);
+        self.cnt = 0;
+        let mut packets = self.frags.drain(..);
+        let mut first = packets.next()??;
+        first.data.reserve_exact(total - first.data.len());
+        for part in packets {
+            first.data.extend_from_slice(&part?.data);
+        }
+        first.frag_count = 1;
+        first.frag_id = 0;
+        Some(first)
     }
 }
 
@@ -575,13 +595,10 @@ fn test_decode_addr() {
 #[test]
 fn fragments_drop_packet_needing_over_255_fragments() {
     let addr = SocksAddr::Ip(([127, 0, 0, 1], 80).into());
-    // Header alone exceeds the max size, so each fragment carries one byte.
-    let frags = Fragments::new(1, 1, addr.clone(), 1, vec![0u8; 256]);
-    assert_eq!(frags.len(), 0);
-    assert_eq!(frags.count(), 0);
-
-    let frags = Fragments::new(1, 1, addr, 1, vec![0u8; 255]);
-    assert_eq!(frags.count(), 255);
+    let mtu = addr.to_string().len() + 10; // 8 fixed + 1 varint + 1 data
+    assert_eq!(Fragments::new(1, 1, addr.clone(), 1, vec![0u8; 1]).count(), 0);
+    assert_eq!(Fragments::new(1, 1, addr.clone(), mtu, vec![0u8; 256]).count(), 0);
+    assert_eq!(Fragments::new(1, 1, addr, mtu, vec![0u8; 255]).count(), 255);
 }
 
 #[test]

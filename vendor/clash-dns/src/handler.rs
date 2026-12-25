@@ -128,44 +128,48 @@ where
             self.exchanger.exchange(&m).await
         };
 
-        match answer {
-            Ok(mut m) => {
-                hop.finish(&mut m);
-                metadata.recursion_available = m.metadata.recursion_available;
-                metadata.response_code = m.metadata.response_code;
-                metadata.authoritative = m.metadata.authoritative;
-                metadata.truncation = m.metadata.truncation;
-                metadata.authentic_data = m.metadata.authentic_data;
-                metadata.checking_disabled = m.metadata.checking_disabled;
+        // RequestHandler's ResponseInfo is just accounting: returning a
+        // failure header there doesn't write a packet to the client. Keep
+        // valid queries on the normal wire response path even on timeout.
+        let mut m = answer.unwrap_or_else(|e| {
+            debug!("dns resolve error: {}", e);
+            let mut failure = Message::error_msg(
+                request.metadata.id, OpCode::Query, ResponseCode::ServFail,
+            );
+            failure.metadata.recursion_available = true;
+            failure.metadata.checking_disabled = request.metadata.checking_disabled;
+            failure
+        });
+        hop.finish(&mut m);
+        metadata.recursion_available = m.metadata.recursion_available;
+        metadata.response_code = m.metadata.response_code;
+        metadata.authoritative = m.metadata.authoritative;
+        metadata.truncation = m.metadata.truncation;
+        metadata.authentic_data = m.metadata.authentic_data;
+        metadata.checking_disabled = m.metadata.checking_disabled;
 
-                let rv = MessageResponseBuilder::new(
-                    &request.queries,
-                    m.edns.as_ref(),
-                )
-                .build(
-                    metadata,
-                    m.answers.iter(),
-                    m.authorities.iter(),
-                    std::iter::empty(),
-                    m.additionals.iter(),
-                );
+        let rv = MessageResponseBuilder::new(
+            &request.queries,
+            m.edns.as_ref(),
+        )
+        .build(
+            metadata,
+            m.answers.iter(),
+            m.authorities.iter(),
+            std::iter::empty(),
+            m.additionals.iter(),
+        );
 
-                debug!(
-                    "answering dns query {} with answer {:?}",
-                    query.name(),
-                    &m.answers,
-                );
+        debug!(
+            "answering dns query {} with answer {:?}",
+            query.name(),
+            &m.answers,
+        );
 
-                Ok(response_handle
-                    .send_response(rv)
-                    .await
-                    .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
-            }
-            Err(e) => {
-                debug!("dns resolve error: {}", e);
-                Err(DNSError::QueryFailed(e.to_string()))
-            }
-        }
+        Ok(response_handle
+            .send_response(rv)
+            .await
+            .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
     }
 }
 

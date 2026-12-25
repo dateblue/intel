@@ -1,4 +1,4 @@
-//! SB-Rust R2.6.1. The Android VpnService and the CLI use the same JSON loader.
+//! SB-Rust R2.6.2. The Android VpnService and the CLI use the same JSON loader.
 #[cfg(any(target_os = "android", test))]
 mod android;
 pub mod config;
@@ -93,7 +93,11 @@ pub fn launch(
     conf.tun.sb_dns_addresses = plan.tun_dns;
     #[cfg(target_os = "linux")]
     if let Some(redirect) = plan.lan_dns {
-        conf.tun.sb_lan_dns = Some(std::sync::Arc::new(move || redirect.install()));
+        // Only full policy routing has a dedicated bypass mark. Take it from
+        // the converted TUN config, exactly as routes/linux.rs does.
+        let mark = conf.tun.so_mark.map(u32::from)
+            .filter(|m| *m != 0 && conf.tun.auto_route && conf.tun.route_all);
+        conf.tun.sb_lan_dns = Some(std::sync::Arc::new(move || redirect.install(mark)));
     }
     if let Some(mut spec) = plan.dns {
         #[cfg(not(target_os = "android"))]

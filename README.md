@@ -1,6 +1,12 @@
-# sb-rust R2.6.1 · 直连窗口与 DNS 复用
+# sb-rust R2.6.2 · Linux 旁路由回程与传输稳定性
 
-内核 2.6.1，Android 显示 R2.6.1。支持沿用 R2.6 两端 JSON。请看 [本次变更及验收](docs/R2.6.1.md) 和 [R2.6 直连说明](docs/R2.6.md)。
+内核 2.6.2，Android 显示 R2.6.2。兼容 R2.6 和 R2.6.1 两端 JSON。详见 [本版变更、上游依据与验收](docs/R2.6.2.md) 及 [测试安排](docs/VALIDATION.md)。
+
+- Linux 全量 TUN 结合 auto_redirect 时，重新查找误入 TUN 的本机 TCP、UDP 回复包的出口。覆盖 IPv4 与 IPv6，保留已有数据包标记和管理监听策略。
+- 完善 SB-XHTTP 双向写入及关闭超时、CDN 重复 GET、HY2 分片和 TUN 收包路径。增加分段域名识别、DNS 上游超时与恢复测试。
+- 推送后优先检查 linux-amd64-musl 的 IPv4 和 IPv6 入站回程测试。未取得有效运行结果前保留旧程序和独立管理通道。
+
+## 沿用的 [R2.6.1](docs/R2.6.1.md) 功能
 
 - SB-XHTTP 保留单流直连。H2 本地接受扩窗后才更新提示，失败时立即退还本次额度。下载窗口采样与保活共用一次时钟读取。
 - 普通地址查询支持合并空 EDNS 请求。TCP 保活选项按连接处理。上游 TCP 或 DoT 复用连接中断时，合格的查询最多重试一次。
@@ -16,7 +22,7 @@
 
 ## Linux 旁路由
 
-启用方式见 [LAN DNS](docs/LAN_DNS.md)。旁路由未启用 auto_redirect 时不为 LAN DNS 运行 nft。启用后可用 lan_dns_redirect 指定接口、私网地址和来源网段。此功能只处理送往本机 LAN IPv4 的 DNS 查询，保留普通网站连接原有的 TUN 路由。
+启用方式见 [LAN DNS](docs/LAN_DNS.md)。旁路由未启用 auto_redirect 时不为 LAN DNS 运行 nft。启用后可用 lan_dns_redirect 指定接口、私网地址和来源网段。LAN DNS 只转换指定来源到本机 IPv4 的 DNS 查询。全量策略路由还会创建独立的 inet 回程表。普通网站连接保留原有 TUN 路由。
 
 ## 先选配置
 
@@ -38,7 +44,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R261-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R262-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

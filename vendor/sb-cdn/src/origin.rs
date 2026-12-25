@@ -61,10 +61,27 @@ impl Session {
 }
 type Table=Mutex<HashMap<String,Arc<Session>>>;
 struct Registration<'a> { id:String, table:&'a Table, session:Arc<Session> }
+impl<'a> Registration<'a> {
+    // The check and insertion have a single linearization point. Never
+    // send a response (which may wake h2 tasks) while holding this lock.
+    fn claim(table: &'a Table, id: &str) -> std::result::Result<Self, u16> {
+        let mut sessions = lock(table);
+        if sessions.contains_key(id) { return Err(409); }
+        if sessions.len() >= SESSIONS { return Err(429); }
+        let session = Arc::new(Session {
+            queue: Mutex::default(), wake: Notify::new(), readers: Semaphore::new(16),
+        });
+        sessions.insert(id.to_owned(), session.clone());
+        Ok(Self { id: id.to_owned(), table, session })
+    }
+}
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         lock(&self.session.queue).closed=true;
-        lock(self.table).remove(&self.id);
+        let mut sessions = lock(self.table);
+        if sessions.get(&self.id).is_some_and(|s| Arc::ptr_eq(s, &self.session)) {
+            sessions.remove(&self.id);
+        }
     }
 }
 pub struct Origin {
@@ -196,13 +213,9 @@ impl Origin {
         if req.method()!=http::Method::GET || action!="down" || parts.next().is_some() {
             return answer(res,404);
         }
-        let registration={
-            let mut sessions=lock(&self.table);
-            if sessions.contains_key(id){return answer(res,409)}
-            if sessions.len()>=SESSIONS{return answer(res,429)}
-            let session=Arc::new(Session{queue:Mutex::default(),wake:Notify::new(),readers:Semaphore::new(16)});
-            sessions.insert(id.to_string(),session.clone());
-            Registration{id:id.to_string(),table:&self.table,session}
+        let registration = match Registration::claim(&self.table, id) {
+            Ok(registration) => registration,
+            Err(code) => return answer(res, code),
         };
         let reply=headers(200).header("content-type",BINARY).header(HEADER,VERSION).body(())?;
         let mut tx=res.send_response(reply,false)?;
@@ -248,6 +261,22 @@ impl Origin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_get_leaves_active_stream_and_queued_upload_intact() {
+        let table = Table::default();
+        let id = "0123456789abcdef0123456789abcdef";
+        let live = Registration::claim(&table, id).unwrap();
+        assert_eq!(lock(&live.session.queue).push(0, Bytes::from_static(b"A")), 204);
+        assert!(matches!(Registration::claim(&table, id), Err(409)));
+        assert!(Arc::ptr_eq(lock(&table).get(id).unwrap(), &live.session));
+        assert_eq!(lock(&live.session.queue).pop(), Some(Bytes::from_static(b"A")));
+        let old = live.session.clone();
+        drop(live);
+        assert!(lock(&old.queue).closed && lock(&table).is_empty());
+        let new = Registration::claim(&table, id).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new.session));
+    }
+
     #[test]
     fn out_of_order_and_ack_loss(){
         let mut q=Queue::default();

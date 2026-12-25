@@ -150,6 +150,26 @@ fn parse_when(
     }
     Ok(m)
 }
+// Per-exchange budget across connection acquisition, retransmission and
+// transport fallback. Zero or an omitted timeout retains the 10s default.
+fn query_timeout(value: &J) -> Result<Option<std::time::Duration>> {
+    if value.is_null() { return Ok(None); }
+    let raw = value.as_str().context("dns.timeout must be a duration string")?;
+    let (digits, unit) = if let Some(ms) = raw.strip_suffix("ms") {
+        (ms, 1u64)
+    } else if let Some(secs) = raw.strip_suffix('s') {
+        (secs, 1000u64)
+    } else {
+        bail!("dns.timeout requires ms or s");
+    };
+    ensure!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        "dns.timeout requires an integer duration");
+    let ms = digits.parse::<u64>().context("invalid dns.timeout")?
+        .checked_mul(unit).context("dns.timeout overflow")?;
+    ensure!(ms <= 60_000, "dns.timeout exceeds 60s");
+    Ok((ms != 0).then(|| std::time::Duration::from_millis(ms)))
+}
+
 pub(super) fn compile(
     root: &J,
     rt: &mut J,
@@ -160,7 +180,7 @@ pub(super) fn compile(
     let d = &root["dns"];
     only(
         d,
-        "servers rules final strategy fake_ip_filter listen bootstrap optimistic reverse_mapping disable_cache cache_capacity independent_cache",
+        "servers rules final strategy fake_ip_filter listen bootstrap optimistic reverse_mapping disable_cache cache_capacity independent_cache timeout",
     )?;
     let strategy = d["strategy"].as_str().unwrap_or("auto").to_owned();
     let tun = items(&root["inbounds"])?
@@ -171,6 +191,7 @@ pub(super) fn compile(
         .unwrap_or("sb-rust")
         .to_owned();
     let mut plan = sb::Plan {
+        timeout: query_timeout(&d["timeout"])?,
         strategy,
         reverse: flag(d, "reverse_mapping", true)?,
         disable_cache: flag(d, "disable_cache", false)?,

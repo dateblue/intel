@@ -72,7 +72,7 @@ impl SplitRead {
     pub async fn recv(&mut self) -> Option<UdpPacket> {
         loop {
             let data = self.recv.recv().await?;
-            match parse_datagram(data.data()) {
+            match parse_datagram(data.into_bytes()) {
                 Ok(packet) => return Some(packet),
                 Err(e) => debug!("dropping UDP packet: {e}"),
             }
@@ -80,8 +80,8 @@ impl SplitRead {
     }
 }
 
-fn parse_datagram(data: &[u8]) -> Result<UdpPacket, &'static str> {
-    let ip = IpPacket::new_checked(data).map_err(|_| "invalid IP packet")?;
+fn parse_datagram(data: bytes::Bytes) -> Result<UdpPacket, &'static str> {
+    let ip = IpPacket::new_checked(&data[..]).map_err(|_| "invalid IP packet")?;
     // Fragments are not reassembled; only the first one has a UDP header.
     if ip.is_fragment() {
         return Err("IP fragment");
@@ -94,7 +94,9 @@ fn parse_datagram(data: &[u8]) -> Result<UdpPacket, &'static str> {
     trace!("created UDP socket for {local_addr} <-> {remote_addr}");
 
     Ok(UdpPacket {
-        data: Packet::new(udp.payload().to_vec()),
+        // Both checked parsers return subslices of this exact frame. Keep
+        // only the UDP range even when the IP frame contains padding.
+        data: Packet::new(data.slice_ref(udp.payload())),
         local_addr,
         remote_addr,
     })
@@ -142,6 +144,31 @@ impl SplitWrite {
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 Err(std::io::Error::other("packet outbound channel closed"))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use super::*;
+
+    #[test]
+    fn payload_shares_the_checked_frame_and_excludes_trailing_bytes() {
+        for ipv6 in [false, true] {
+            let mut buf = Vec::new();
+            let header = if ipv6 {
+                PacketBuilder::ipv6([1; 16], [2; 16], 64).udp(12345, 53)
+            } else {
+                PacketBuilder::ipv4([192, 0, 2, 1], [192, 0, 2, 2], 64).udp(12345, 53)
+            };
+            header.write(&mut buf, b"wire").unwrap();
+            let start = buf.len() - 4;
+            buf.extend_from_slice(b"padding");
+            let frame = bytes::Bytes::from(buf);
+            let packet = parse_datagram(frame.clone()).unwrap();
+            assert_eq!(packet.data(), b"wire");
+            assert_eq!(packet.data().as_ptr(), frame[start..].as_ptr());
+            assert!(parse_datagram(frame.slice(..start)).is_err());
         }
     }
 }

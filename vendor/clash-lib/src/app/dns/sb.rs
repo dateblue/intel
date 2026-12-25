@@ -151,6 +151,7 @@ impl Upstream {
 }
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
+    pub timeout: Option<std::time::Duration>,
     pub sniff: Option<Sniff>,
     pub resolve: HashMap<usize, Resolve>,
     pub events: Option<tokio::sync::watch::Receiver<u8>>,

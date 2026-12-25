@@ -1,4 +1,4 @@
-name: sb-rust R2.6.1
+name: sb-rust R2.6.2
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.6.1 dependencies once
+    name: Lock R2.6.2 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -33,7 +33,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R261-lock
+          name: sb-rust-R262-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -73,7 +73,7 @@ jobs:
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R261-lock
+          name: sb-rust-R262-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -89,6 +89,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
+          "$exe" version | grep -F "SB-Rust 2.6.2 ("
           "$exe" check -c examples/client.json
           "$exe" check -c examples/hy2-hop.json
           "$exe" check -c examples/vision-client.json
@@ -116,6 +117,8 @@ jobs:
           python3 -B scripts/dns_detour.py ./dist/sb-rust
           python3 -B scripts/dns_concurrent.py ./dist/sb-rust
           python3 -B scripts/dns_transport.py ./dist/sb-rust
+          python3 -B scripts/dns_deadline.py ./dist/sb-rust
+          python3 -B scripts/sniff_records.py ./dist/sb-rust
       - name: Vision on delayed local links, fixed and automatic H2
         if: matrix.name == 'linux-amd64-musl'
         timeout-minutes: 7
@@ -137,6 +140,18 @@ jobs:
           else
             echo "::warning::No TUN or network namespace support. LAN DNS live test skipped."
           fi
+      - name: Linux IPv4 and IPv6 inbound service replies over the main route
+        if: matrix.name == 'linux-amd64-musl'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [[ -c /dev/net/tun ]] && sudo unshare --net true; then
+            sudo unshare --net python3 -B scripts/linux_reply.py ./dist/sb-rust
+            echo 'Local TCP/UDP return paths, IPv4 and IPv6, reload and cleanup passed.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::No TUN or network namespace. Local return path is NOT verified."
+            echo 'SKIPPED local return path test. Verify the router before replacing a working installation.' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sb-rust-${{ matrix.name }}
@@ -153,11 +168,11 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R261-lock
+          name: sb-rust-R262-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
-      - run: cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust --lib --tests
+      - run: cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust -p watfaq-netstack --lib --tests
       - name: Compare H2 receive windows on a memory loopback
         run: cargo test --locked -p sb-h2 --lib compare_receive_windows -- --ignored --nocapture
   android:
@@ -175,7 +190,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R261-lock
+          name: sb-rust-R262-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

@@ -1,4 +1,4 @@
-//! Time out only a continuously blocked destination write. Use Tokio's
+//! Bound a blocked write, flush or shutdown on either side. Use Tokio's
 //! bidirectional copier so an upload FIN still permits a download response.
 use super::{AsyncRead, AsyncWrite, Context, Duration, Pin, Poll, ReadBuf, Sleep, io, sleep};
 use std::future::Future;
@@ -17,33 +17,44 @@ impl<T: AsyncRead + Unpin> AsyncRead for Destination<'_, T> {
     }
 }
 
+impl<T> Destination<'_, T> {
+    fn progress<R>(&mut self, cx: &mut Context<'_>, result: Poll<io::Result<R>>)
+        -> Poll<io::Result<R>>
+    {
+        if result.is_ready() {
+            self.timer = None;
+            return result;
+        }
+        let stall = self.stall;
+        let timer = self.timer.get_or_insert_with(|| Box::pin(sleep(stall)));
+        if timer.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut,
+            "SB-XHTTP relay write, flush or shutdown stalled")))
+    }
+}
+
 impl<T: AsyncWrite + Unpin> AsyncWrite for Destination<'_, T> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8])
         -> Poll<io::Result<usize>>
     {
-        let this = self.get_mut();
         if data.is_empty() { return Poll::Ready(Ok(0)); }
-        match Pin::new(&mut *this.inner).poll_write(cx, data) {
-            Poll::Ready(result) => {
-                this.timer = None;
-                Poll::Ready(result)
-            }
-            Poll::Pending => {
-                let stall = this.stall;
-                let timer = this.timer.get_or_insert_with(|| Box::pin(sleep(stall)));
-                if timer.as_mut().poll(cx).is_pending() { return Poll::Pending; }
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut,
-                    "SB-XHTTP destination write stalled")))
-            }
-        }
+        let this = self.get_mut();
+        let result = Pin::new(&mut *this.inner).poll_write(cx, data);
+        this.progress(cx, result)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        let result = Pin::new(&mut *this.inner).poll_flush(cx);
+        this.progress(cx, result)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        let result = Pin::new(&mut *this.inner).poll_shutdown(cx);
+        this.progress(cx, result)
     }
 }
 
@@ -51,7 +62,8 @@ pub async fn relay_guarded<S: AsyncRead + AsyncWrite + Unpin, T: AsyncRead + Asy
     stream: &mut S, target: &mut T, stall: Duration,
 ) -> io::Result<(u64, u64)> {
     let mut dest = Destination { inner: target, stall, timer: None };
-    tokio::io::copy_bidirectional_with_sizes(stream, &mut dest, 32768, 32768).await
+    let mut source = Destination { inner: stream, stall, timer: None };
+    tokio::io::copy_bidirectional_with_sizes(&mut source, &mut dest, 32768, 32768).await
 }
 
 #[cfg(test)]
@@ -65,6 +77,40 @@ mod tests {
         let (mut source, mut tunnel) = duplex(128);
         let (mut dest, _unread) = duplex(1);
         source.write_all(&[7; 64]).await.unwrap();
+        let err = timeout(Duration::from_secs(2),
+            relay_guarded(&mut tunnel, &mut dest, Duration::from_millis(30)))
+            .await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    struct NeverFinishes;
+    impl AsyncWrite for NeverFinishes {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8])
+            -> Poll<io::Result<usize>> { Poll::Ready(Ok(data.len())) }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>)
+            -> Poll<io::Result<()>> { Poll::Pending }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>)
+            -> Poll<io::Result<()>> { Poll::Pending }
+    }
+
+    #[tokio::test]
+    async fn stalled_flush_and_shutdown_are_bounded() {
+        let mut never = NeverFinishes;
+        let mut writer = Destination { inner: &mut never, stall: Duration::from_millis(20), timer: None };
+        for shutdown in [false, true] {
+            writer.write_all(b"active").await.unwrap();
+            let result = timeout(Duration::from_secs(2), async {
+                if shutdown { writer.shutdown().await } else { writer.flush().await }
+            }).await.unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_direction_also_has_a_write_deadline() {
+        let (mut tunnel, _stalled_client) = duplex(1);
+        let (mut dest, mut remote) = duplex(128);
+        remote.write_all(&[3; 64]).await.unwrap();
         let err = timeout(Duration::from_secs(2),
             relay_guarded(&mut tunnel, &mut dest, Duration::from_millis(30)))
             .await.unwrap().unwrap_err();

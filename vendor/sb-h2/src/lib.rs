@@ -213,7 +213,9 @@ async fn upload<W: AsyncWrite + Unpin>(
                 Some(Ok(b)) => *pending = b,
                 Some(Err(e)) => return Err(io::Error::other(e)),
                 None => {
-                    dst.shutdown().await?;
+                    timeout(stall, dst.shutdown()).await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
+                            "SB-XHTTP destination shutdown stalled"))??;
                     return Ok(total);
                 }
             }

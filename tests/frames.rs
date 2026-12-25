@@ -10,3 +10,8 @@ fn hy2_fragmented_handshakes_preserve_payload_and_replace_stale_bytes() {
 async fn vision_writes_the_declared_padding_inside_the_frame() {
     clash_lib::sb_vision::check_frame_padding();
 }
+
+#[test]
+fn hy2_datagram_limits_remaining_count_and_reassembly() {
+    clash_lib::check_udp_frames();
+}
