@@ -47,7 +47,20 @@ async fn trial(salted: bool, disabled: bool) {
     let mut transport = quinn_proto::TransportConfig::default();
     budget::configure(&mut transport, disabled, Some(cap));
     config.transport_config(Arc::new(transport));
-    let mut client = quinn::Endpoint::client(local).unwrap();
+    // Endpoint::client tries to enable dual-stack even on ::1. Use the
+    // same native loopback bind as Endpoint::server, keeping IPv6 coverage.
+    let socket = std::net::UdpSocket::bind(local)
+        .expect("bind the QUIC client to IPv6 loopback");
+    socket.set_nonblocking(true).expect("set the client socket nonblocking");
+    let mut client = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    ).expect("wrap the IPv6 client socket in Quinn");
+    let bound = client.local_addr().expect("read the bound client address");
+    assert_eq!(bound.ip(), local.ip());
+    assert_ne!(bound.port(), 0);
     client.set_default_client_config(config);
     let connect = client.connect(proxy, "localhost").unwrap();
     let (out, inbound) = tokio::join!(connect, async {
