@@ -28,6 +28,8 @@ pub(super) struct Lease {
     at: Instant,
     span: Duration,
     bytes: usize,
+    sample_bytes: usize,
+    sampled_at: Option<Instant>,
     next: Option<watch::Sender<Resize>>,
     automatic: bool,
     requested: bool,
@@ -107,7 +109,7 @@ impl Hint {
             if n > BASE && !self.claim(n - BASE) { n = BASE; }
         }
         Lease {
-            owner: self.clone(), n, at: Instant::now(), bytes: 0,
+            owner: self.clone(), n, at: Instant::now(), bytes: 0, sample_bytes: 0, sampled_at: None,
             span: Duration::from_secs(3), next: None,
             automatic: fixed == 0, requested: false, download: true, generation,
         }
@@ -116,7 +118,7 @@ impl Hint {
     pub(super) fn upload(&self) -> Lease {
         // Server SETTINGS always start at BASE, independently of clients.
         Lease {
-            owner: self.clone(), n: BASE, at: Instant::now(), bytes: 0,
+            owner: self.clone(), n: BASE, at: Instant::now(), bytes: 0, sample_bytes: 0, sampled_at: None,
             span: Duration::from_secs(4), next: None,
             automatic: true, requested: false, download: false, generation: generation(),
         }
@@ -144,6 +146,29 @@ impl Lease {
         self.span = self.at.elapsed().saturating_mul(4)
             .clamp(Duration::from_millis(600), Duration::from_secs(5));
         self.at = Instant::now();
+    }
+
+    /// Only active, automatically sized downloads request RTT observations.
+    /// A request consumes the byte allowance even if the driver is busy.
+    pub(super) fn observe(&mut self, len: usize, now: Instant, link: &super::Progress) {
+        if !self.download || !self.automatic || len == 0 { return; }
+        let growing = self.next.is_some() && self.n < MAX;
+        if !growing && !link.fast { return; }
+        if growing {
+            let ms = link.sample_ms.load(Ordering::Relaxed);
+            if ms != 0 {
+                self.span = Duration::from_millis((ms * 4).clamp(600, 5000) as u64);
+            }
+        }
+        self.sample_bytes = self.sample_bytes.saturating_add(len);
+        if self.sample_bytes < BASE / 2 { return; }
+        let spacing = Duration::from_secs(if growing { 3 } else { 15 });
+        if self.sampled_at.is_some_and(|t| now.saturating_duration_since(t) < spacing) {
+            return;
+        }
+        self.sample_bytes = 0;
+        self.sampled_at = Some(now);
+        link.measure.notify_one();
     }
 
     pub(super) fn account(&mut self, len: usize) {
@@ -197,6 +222,80 @@ mod tests {
         let n = tokio::time::timeout(Duration::from_secs(1), sizes.next()).await.unwrap();
         assert_eq!(n as usize, expected);
         n
+    }
+
+    #[tokio::test]
+    async fn delayed_path_resamples_without_granting_credit_for_delay_alone() {
+        let h = Hint::default();
+        let mut lease = h.reserve(0);
+        let mut updates = lease.updates();
+        let progress = super::super::Progress::new(false);
+        let t = Instant::now();
+        lease.start();
+        progress.sampled(Duration::from_millis(40));
+        lease.observe(BASE, t, &progress);
+        assert_eq!(lease.span, Duration::from_millis(600));
+        lease.account_at(BASE, Some(t));
+        assert_eq!(lease.sampled_at, Some(t));
+        let slow = t + Duration::from_millis(800);
+        progress.sampled(Duration::from_millis(800));
+        lease.observe(BASE, slow, &progress);
+        assert_eq!(lease.span, Duration::from_millis(3200));
+        assert_eq!(lease.sampled_at, Some(t));
+        assert!(!lease.requested);
+        lease.account_at(BASE, Some(slow));
+        let size = request(&mut updates, 2 * BASE).await;
+        assert!(updates.apply(size, |_| true));
+        assert_eq!(h.1.load(Ordering::Acquire), BASE);
+        progress.sampled(Duration::from_millis(20));
+        lease.observe(BASE, t + Duration::from_secs(4), &progress);
+        assert_eq!(lease.span, Duration::from_millis(1640));
+        progress.sampled(Duration::from_secs(10));
+        lease.observe(1, t + Duration::from_secs(5), &progress);
+        assert_eq!(lease.span, Duration::from_secs(5));
+        drop(lease);
+        assert_eq!(h.1.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn steady_small_flows_and_nonadaptive_windows_do_not_probe() {
+        let h = Hint::default();
+        let progress = super::super::Progress::new(false);
+        let now = Instant::now();
+        for mut l in [h.reserve(MIB), h.upload()] {
+            let _updates = l.updates();
+            let old = l.span;
+            progress.sampled(Duration::from_millis(900));
+            l.observe(8 * MIB, now, &progress);
+            assert_eq!(l.sampled_at, None);
+            assert_eq!(l.span, old);
+        }
+        let mut l = h.reserve(0);
+        let _updates = l.updates();
+        l.observe(MIB, now, &progress);
+        assert_eq!(l.sampled_at, None);
+    }
+
+    #[test]
+    fn fast_sampling_slows_at_the_window_ceiling() {
+        let h = Hint::default();
+        let now = Instant::now();
+        let fast = super::super::Progress::new(true);
+        let normal = super::super::Progress::new(false);
+        *h.0.lock().unwrap() = Some((MAX, now, generation()));
+        let mut l = h.reserve(0);
+        let _sizes = l.updates();
+        assert_eq!(l.n, MAX);
+        l.observe(BASE, now, &normal);
+        assert!(l.sampled_at.is_none());
+        l.observe(BASE, now, &fast);
+        l.observe(BASE, now + Duration::from_secs(14), &fast);
+        assert_eq!(l.sampled_at, Some(now));
+        let next = now + Duration::from_secs(15);
+        l.observe(BASE, next, &fast);
+        assert_eq!(l.sampled_at, Some(next));
+        drop(l);
+        assert_eq!(h.1.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]

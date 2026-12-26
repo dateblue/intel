@@ -69,20 +69,43 @@ use window::Lease;
 mod relay;
 pub use relay::relay_guarded;
 
-// A received DATA frame is already proof of progress. Do not spend a PING
-// on a busy download. Upload-only streams still get an independent probe.
+// Inbound DATA proves liveness. Measure H2 RTT with the existing single
+// PING driver. Only auto-sized downloads can request additional probes.
 struct Progress {
     start: Instant,
     last: AtomicUsize,
     expired: AtomicBool,
+    fast: bool,
+    measure: tokio::sync::Notify,
+    sample_ms: AtomicUsize,
 }
 impl Progress {
-    fn new() -> Self {
+    fn new(fast: bool) -> Self {
         Self {
             start: Instant::now(),
             last: AtomicUsize::new(0),
             expired: AtomicBool::new(false),
+            fast,
+            measure: tokio::sync::Notify::new(),
+            sample_ms: AtomicUsize::new(0),
         }
+    }
+    // Fast rise after an RTT step, damp the return so one quick reply
+    // cannot immediately erase a high-delay sample.
+    fn sampled(&self, elapsed: Duration) {
+        let ms = elapsed.as_millis().clamp(1, 1250) as usize;
+        let old = self.sample_ms.load(Ordering::Relaxed);
+        let next = if ms >= old { ms } else { (old + ms) / 2 };
+        self.sample_ms.store(next, Ordering::Relaxed);
+    }
+    // After an active sample, fast mode checks the first quiet gap sooner.
+    // An idle ACK always restores the normal keepalive cadence.
+    fn quiet_gap(&self, interval: Duration) -> Duration {
+        let ms = self.sample_ms.load(Ordering::Relaxed);
+        if !self.fast || ms == 0 {
+            return interval;
+        }
+        interval.min(Duration::from_millis((ms * 12).clamp(4000, 12000) as u64))
     }
     fn received(&self) -> Instant {
         let now = Instant::now();
@@ -324,7 +347,12 @@ impl AsyncRead for Stream {
             }
             // Share one clock sample between idle detection and auto-growth.
             let now = s.driver.as_ref().map(|d| d.progress.received());
-            if let Some(lease) = &mut s.lease { lease.account_at(n, now); }
+            if let Some(lease) = &mut s.lease {
+                if let (Some(driver), Some(at)) = (&s.driver, now) {
+                    lease.observe(n, at, &driver.progress);
+                }
+                lease.account_at(n, now);
+            }
             if s.pending.is_empty() {s.pending=Bytes::new();}
         }
         Poll::Ready(Ok(()))
@@ -432,22 +460,54 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .await
         .map_err(io::Error::other)?;
     let mut ping = conn.ping_pong().ok_or_else(|| invalid("no ping handle"))?;
-    let progress = Arc::new(Progress::new());
+    let progress = Arc::new(Progress::new(fast));
     let monitor = progress.clone();
     let task = tokio::spawn(async move {
         let keepalive = async move {
+            let mut gap = interval;
             loop {
-                let remaining = monitor.remaining(interval);
-                if !remaining.is_zero() {
-                    sleep(remaining).await;
-                    continue;
-                }
-                match timeout(deadline, ping.ping(h2::Ping::opaque())).await {
-                    Ok(Ok(_)) => { monitor.received(); }
-                    Ok(Err(_)) => break,
-                    Err(_) => {
-                        monitor.expired.store(true, Ordering::Release);
-                        break;
+                let remaining = monitor.remaining(gap);
+                let measuring = if remaining.is_zero() {
+                    false
+                } else {
+                    tokio::select! {
+                        _ = sleep(remaining) => continue,
+                        _ = monitor.measure.notified() => true,
+                    }
+                };
+                let sent = Instant::now();
+                let pong = ping.ping(h2::Ping::opaque());
+                tokio::pin!(pong);
+                // A sample is not a second failure detector. Keep the same
+                // outstanding PING if the stream is still delivering DATA.
+                let silence = gap.saturating_add(deadline);
+                let mut wait = monitor.remaining(silence).max(deadline);
+                loop {
+                    match timeout(wait, &mut pong).await {
+                        Ok(Ok(_)) => {
+                            // An ACK is fresh evidence even after a delayed sample.
+                            monitor.received();
+                            if measuring {
+                                monitor.sampled(sent.elapsed());
+                                gap = monitor.quiet_gap(interval);
+                                if std::env::var_os("SB_TEST_TRACE").is_some() {
+                                    eprintln!("SB-XHTTP active RTT {} ms, quiet gap {} ms",
+                                        monitor.sample_ms.load(Ordering::Relaxed), gap.as_millis());
+                                }
+                            } else {
+                                gap = interval;
+                            }
+                            break;
+                        }
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            // Only a full quiet gap AND a missed ACK can expire
+                            // the connection. DATA since the last poll buys time.
+                            wait = monitor.remaining(silence);
+                            if !wait.is_zero() { continue; }
+                            monitor.expired.store(true, Ordering::Release);
+                            return;
+                        }
                     }
                 }
             }
@@ -497,7 +557,7 @@ mod tests {
     use super::*;
     #[test]
     fn ping_tracks_inbound_activity_and_timeout() {
-        let mut p = Progress::new();
+        let mut p = Progress::new(false);
         p.start = Instant::now() - Duration::from_secs(50);
         let normal = Duration::from_secs(40);
         assert_eq!(p.remaining(normal), Duration::ZERO);
@@ -506,6 +566,32 @@ mod tests {
         p.expired.store(true, Ordering::Release);
         assert_eq!(p.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
+    #[test]
+    fn fast_probe_gap_is_bounded_and_tracks_path_delay() {
+        let fast = Progress::new(true);
+        let normal = Progress::new(false);
+        let base = Duration::from_secs(20);
+        assert_eq!(fast.quiet_gap(base), base);
+        for (rtt, gap) in [(40, 4000), (800, 9600), (1600, 12000)] {
+            fast.sampled(Duration::from_millis(rtt));
+            normal.sampled(Duration::from_millis(rtt));
+            assert_eq!(fast.quiet_gap(base), Duration::from_millis(gap));
+            assert_eq!(normal.quiet_gap(base), base);
+        }
+    }
+
+    #[test]
+    fn recent_data_extends_an_outstanding_ping_grace_period() {
+        let mut p = Progress::new(true);
+        p.sampled(Duration::from_millis(80));
+        let grace = p.quiet_gap(Duration::from_secs(20)) + Duration::from_secs(8);
+        assert_eq!(grace, Duration::from_secs(12));
+        p.start = Instant::now() - Duration::from_secs(13);
+        assert!(p.remaining(grace).is_zero());
+        p.received();
+        assert!(p.remaining(grace) > Duration::from_secs(11));
+    }
+
     #[test]
     fn bounded_hints() {
         let h = Hint::default();

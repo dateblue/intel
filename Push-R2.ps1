@@ -42,6 +42,6 @@ Invoke-PreviewGit diff --cached --stat
 & git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'sb-rust R2.6.5 - try IPv6 first and fall back only on failure'
+Invoke-PreviewGit commit -m 'sb-rust R2.6.6 - sample H2 RTT and limit HY2 Windows IPv6 probes'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'

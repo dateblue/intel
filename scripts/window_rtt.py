@@ -30,8 +30,16 @@ TAIL = b"end-of-payload!"
 SIZE = len(BLOCK) * COUNT + len(TAIL)
 
 
-def send_blob(sock):
-    for _ in range(COUNT):
+def send_blob(sock, step=None):
+    for i in range(COUNT):
+        if step is not None:
+            if i == 48:
+                # Let the first active PING complete after 3 MiB. The next
+                # burst crosses the byte budget on the changed path.
+                time.sleep(3.5)
+                step.set()
+            if i == 96:
+                time.sleep(1.3)
         sock.sendall(BLOCK)
     sock.sendall(TAIL)
 
@@ -54,10 +62,10 @@ class Data(socketserver.BaseRequestHandler):
         with self.server.ctx.wrap_socket(self.request, server_side=True) as s:
             assert s.version() == "TLSv1.3"
             s.sendall(digest(s))
-            send_blob(s)
+            send_blob(s, self.server.step)
 
 
-def delayed_pipe(reader, writer, seconds):
+def delayed_pipe(reader, writer, seconds, step=None):
     # One delay per direction, not one blocking sleep for every packet.
     # At most 16 MiB of staged data per leg. Backpressure propagates to TCP.
     pending = queue.Queue(256)
@@ -95,7 +103,8 @@ def delayed_pipe(reader, writer, seconds):
     try:
         while not done.is_set():
             data = reader.recv(65536)
-            offer((time.monotonic() + seconds, data))
+            delay = .2 if step is not None and step.is_set() else seconds
+            offer((time.monotonic() + delay, data))
             if not data:
                 break
     except OSError:
@@ -120,9 +129,9 @@ class Link(socketserver.BaseRequestHandler):
                 sock.settimeout(60)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             delay = self.server.rtt / 2000
-            up = threading.Thread(target=delayed_pipe, args=(self.request, target, delay), daemon=True)
+            up = threading.Thread(target=delayed_pipe, args=(self.request, target, delay, self.server.step), daemon=True)
             up.start()
-            delayed_pipe(target, self.request, delay)
+            delayed_pipe(target, self.request, delay, self.server.step)
             up.join(2)
 
 
@@ -136,15 +145,16 @@ def listener(stack, handler, **settings):
     return s.server_address[1]
 
 
-def trial(exe, rtt, window, expected):
+def trial(exe, rtt, window, expected, change=False):
+    step = threading.Event() if change else None
     with contextlib.ExitStack() as st:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_3
         tls.load_cert_chain("leaf.pem", "leaf.key")
-        target = listener(st, Data, ctx=tls)
+        target = listener(st, Data, ctx=tls, step=step)
         cover = lb.serve(st, lb.Cover)
         remote = lb.port()
-        link = listener(st, Link, rtt=rtt, remote=remote)
+        link = listener(st, Link, rtt=rtt, remote=remote, step=step)
         socks = lb.port()
         while socks == remote:
             socks = lb.port()
@@ -163,6 +173,8 @@ def trial(exe, rtt, window, expected):
         inbound["tls"]["reality"].update(private_key=keys["PrivateKey"],
             short_id=[short], handshake=dict(server=lb.H, server_port=cover))
         outbound["tls"]["reality"].update(public_key=keys["PublicKey"], short_id=short)
+        if change:
+            outbound["transport"]["recovery_profile"] = "fast"
         direct = dict(type="direct", tag="local")
         server = dict(inbounds=[inbound], outbounds=[direct], log=dict(level="info"))
         client = dict(inbounds=[dict(type="socks", listen=lb.H, listen_port=socks)],
@@ -198,10 +210,19 @@ def trial(exe, rtt, window, expected):
             assert "SB-XHTTP Vision DIRECT over h2" in log, name
             applied = [line.rsplit(" ", 1)[-1] for line in log.splitlines()
                        if "SB-XHTTP rx window " in line]
+            samples = [int(line.split("SB-XHTTP active RTT ", 1)[1].split()[0])
+                       for line in log.splitlines() if "SB-XHTTP active RTT " in line]
+            if window or name == "origin":
+                assert not samples, "unexpected active PING sampling"
+            if name == "client" and change:
+                print("Active H2 RTT samples in ms", samples, flush=True)
+                assert len(samples) >= 2, "no follow-up RTT sample after the path changed"
+                assert max(samples[1:]) >= 300, "delayed H2 response was not sampled"
             if window:
                 assert not applied, "fixed receive window changed"
             observed.append(",".join(applied) or "initial")
-        print(f"RTT={rtt}ms mode={'fixed4' if window else 'auto'} "
+        label = f"{rtt}->400" if change else str(rtt)
+        print(f"RTT={label}ms mode={'fixed4' if window else 'auto'} "
               f"up={8*SIZE/(ack-start)/1e6:.1f} down={8*SIZE/(finish-ack)/1e6:.1f} Mbps "
               f"applied bytes (server/client)={' / '.join(observed)} SHA256=OK", flush=True)
 
@@ -217,6 +238,7 @@ def main():
         for rtt in (50, 150, 300):
             for window in (4 * MIB, 0):
                 trial(exe, rtt, window, expected.digest())
+        trial(exe, 50, 0, expected.digest(), change=True)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
-# sb-rust R2.6.5 · 优先使用 IPv6，失败后再用 IPv4
+# sb-rust R2.6.6 · Windows IPv6 发包与 SB-XHTTP 动态窗口
+
+本版只需更新客户端，现有 JSON 和 VPS 可沿用。Windows 的 HY2 出站按地址族和封装开销限制 IPv6 探测包长。SB-XHTTP 直连在自动窗口模式下测量活跃下载的 H2 往返时间，使用 fast 时可提前检查下载后的首次停顿。保留单连接和现有传输格式。详见 [R2.6.6 说明及复测](docs/R2.6.6.md)。
+
+## 沿用的 [R2.6.5 双栈策略](docs/R2.6.5.md)
 
 双栈下，`prefer_ipv6` 和 `auto` 依次尝试 IPv6、IPv4。IPv6 仍在解析、建连或握手时，客户端不会同时发起 IPv4 连接。只有首选地址不可用、连接失败或超时才会回退。已确认的 IPv4 单栈网络直接用 IPv4。
-
-更新客户端即可。保留现有 JSON、Android 包名、签名方式、热点设置和服务端协议。具体条件、超时及验证方法见 [R2.6.5 说明](docs/R2.6.5.md)。
 
 ## 沿用的热点共享功能
 
@@ -55,7 +57,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R265-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R266-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

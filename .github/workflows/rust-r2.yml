@@ -1,4 +1,4 @@
-name: sb-rust R2.6.5
+name: sb-rust R2.6.6
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.6.5 dependencies once
+    name: Lock R2.6.6 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -33,7 +33,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R265-lock
+          name: sb-rust-R266-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -73,13 +73,16 @@ jobs:
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R265-lock
+          name: sb-rust-R266-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
       - run: python scripts/profile.py
       - name: Build CLI
         run: cargo build --release --locked --bin sb-rust --target ${{ matrix.target }}
+      - name: Exercise HY2 IPv6 datagram budgets on Windows loopback
+        if: runner.os == 'Windows'
+        run: cargo test --release --locked --target ${{ matrix.target }} -p clash-lib --features tun,tuic --test mtu_budget -- --nocapture
       - name: Validate and stage
         run: |
           set -euo pipefail
@@ -89,7 +92,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
-          "$exe" version | grep -F "SB-Rust 2.6.5 ("
+          "$exe" version | grep -F "SB-Rust 2.6.6 ("
           "$exe" check -c examples/client.json
           "$exe" check -c examples/hy2-hop.json
           "$exe" check -c examples/vision-client.json
@@ -169,11 +172,13 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R265-lock
+          name: sb-rust-R266-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
       - run: cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust -p watfaq-netstack --lib --tests
+      - name: Exercise Windows HY2 size policy on Linux IPv6 loopback
+        run: cargo test --locked -p clash-lib --features tun,tuic --test mtu_budget -- --nocapture
       - name: Compare H2 receive windows on a memory loopback
         run: cargo test --locked -p sb-h2 --lib compare_receive_windows -- --ignored --nocapture
   android:
@@ -191,7 +196,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R265-lock
+          name: sb-rust-R266-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

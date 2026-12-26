@@ -1,4 +1,5 @@
 // SB-Rust R1: custom CA.
+mod mtu_budget;
 use super::{
     codec::{self, Fragments, Hy2TcpCodec},
     congestion::{Brutal, DynCongestion, DynController},
@@ -133,6 +134,28 @@ impl Handler {
     const DEFAULT_MAX_IDLE_TIMEOUT: std::time::Duration =
         std::time::Duration::from_secs(300);
 
+    // Construct a separate profile for a constrained destination. Reusing or
+    // mutating the shared profile would also limit a later IPv4 fallback.
+    fn transport_for(opts: &HystOption, probe_cap: Option<u16>) -> Arc<TransportConfig> {
+        let mut transport = TransportConfig::default();
+        if opts.disable_mtu_discovery {
+            tracing::debug!("disable mtu discovery");
+        }
+        mtu_budget::configure(&mut transport, opts.disable_mtu_discovery, probe_cap);
+        transport.congestion_controller_factory(Arc::new(DynCongestion));
+        transport.max_idle_timeout(Some(
+            Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
+        ));
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
+        // at 50 ms RTT; match quic-go's larger windows.
+        transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+        transport.receive_window(quinn::VarInt::from_u32(20 * 1024 * 1024));
+        transport.send_window(20 * 1024 * 1024);
+
+        Arc::new(transport)
+    }
+
     pub fn new(opts: HystOption) -> std::io::Result<Self> {
         let verify:Arc<dyn rustls::client::danger::ServerCertVerifier>=if let Some(path)=&opts.ca {
             crate::common::tls::sb_ca(path)?
@@ -152,25 +175,9 @@ impl Handler {
             opts.alpn.iter().map(|x| x.as_bytes().to_vec()).collect()
         };
 
-        let mut transport = TransportConfig::default();
-        if opts.disable_mtu_discovery {
-            tracing::debug!("disable mtu discovery");
-            transport.mtu_discovery_config(None);
-        }
-        transport.congestion_controller_factory(Arc::new(DynCongestion));
-        transport.max_idle_timeout(Some(
-            Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
-        ));
-        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-        // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
-        // at 50 ms RTT; match quic-go's larger windows.
-        transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
-        transport.receive_window(quinn::VarInt::from_u32(20 * 1024 * 1024));
-        transport.send_window(20 * 1024 * 1024);
-
         let quic_config: Arc<QuicClientConfig> =
             Arc::new(tls_config.try_into().unwrap());
-        let transport = Arc::new(transport);
+        let transport = Self::transport_for(&opts, None);
         let mut ep_config = quinn::EndpointConfig::default();
         if matches!(opts.obfs.as_ref(), Some(Obfs::Gecko(_))) {
             ep_config.max_udp_payload_size(2048).map_err(std::io::Error::other)?;
@@ -247,6 +254,9 @@ impl Handler {
     async fn open_quic(
         &self, sess: &Session, server_socket_addr: SocketAddr,
     ) -> anyhow::Result<(Connection, PendingHop)> {
+        let probe_cap = mtu_budget::upper_bound(
+            cfg!(windows), server_socket_addr, self.opts.obfs.is_some(),
+        );
         let create_socket = || async {
             new_udp_socket(
                 None,
@@ -278,8 +288,13 @@ impl Handler {
             None => raw,
             Some(Obfs::Salamander(obfs)) =>
                 Arc::new(super::salamander::Salamander::from_abstract(raw, obfs.key.clone())),
-            Some(Obfs::Gecko(cfg)) =>
-                Arc::new(super::gecko::GeckoSocket::new(raw, hopping, cfg)?),
+            Some(Obfs::Gecko(cfg)) => {
+                let mut geo = cfg.clone();
+                (geo.min_packet_size, geo.max_packet_size) = mtu_budget::padding(
+                    geo.min_packet_size, geo.max_packet_size, probe_cap.is_some(),
+                );
+                Arc::new(super::gecko::GeckoSocket::new(raw, hopping, &geo)?)
+            }
         };
         // Sends and 1-RTT packet protection run on a dedicated thread, so the
         // connection driver only builds packets (see `quic_offload`).
@@ -296,7 +311,14 @@ impl Handler {
             inner: self.quic_config.clone(),
             deferral,
         }));
-        client_config.transport_config(self.transport.clone());
+        let transport = match probe_cap {
+            Some(bound) => {
+                tracing::debug!(bound = bound, "HY2 Windows IPv6 probe ceiling (pre-encapsulation)");
+                Self::transport_for(&self.opts, Some(bound))
+            }
+            None => self.transport.clone(),
+        };
+        client_config.transport_config(transport);
         ep.set_default_client_config(client_config);
 
         tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
