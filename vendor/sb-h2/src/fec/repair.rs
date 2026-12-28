@@ -18,7 +18,7 @@ use tokio::{
 
 const WINDOW: usize = 128;
 const MAX_BURST: usize = 256 * 1024;
-const TTL: Duration = Duration::from_millis(1500);
+pub(super) const TTL: Duration = Duration::from_millis(1500);
 const BACKOFF: Duration = Duration::from_millis(900);
 const BOOST: Duration = Duration::from_millis(500);
 pub(super) const GRACE: Duration = Duration::from_millis(18);
@@ -27,6 +27,7 @@ const COOL: u8 = 2;
 const SAVED: u8 = 3;
 const XOR: u8 = 4;
 const STEADY: u8 = 5;
+const PROFILE: u8 = 6;
 const PROBE_LIMIT: usize = 2;
 const AHEAD: usize = 192 * 1024;
 const FAILED_PROBE: Duration = Duration::from_millis(350);
@@ -43,6 +44,10 @@ struct History {
     frames: VecDeque<Saved>,
     highest: Option<u64>,
     boost: Option<Instant>,
+    // Sample only sparse probes after recovery. Credit from confirmed
+    // early deliveries expires even if the peer becomes silent.
+    credit: u8,
+    scored_at: Option<Instant>,
     cool: Option<Instant>,
     last_ask: Option<(u64, Instant)>,
     sent_until: Option<u64>,
@@ -81,11 +86,15 @@ impl History {
     }
     fn request(&mut self, kind: u8, seq: u64, now: Instant) -> Vec<Saved> {
         if kind == COOL {
+            self.credit = 0;
+            self.scored_at = Some(now);
             self.cool = Some(now + BACKOFF);
             self.boost = None;
             return Vec::new();
         }
         if kind == STEADY {
+            self.credit = self.credit.saturating_sub(1);
+            self.scored_at = Some(now);
             // Clear the temporary boost only. A simultaneous multi-lane
             // slowdown remains authoritative until its own cooldown ends.
             self.boost = None;
@@ -95,11 +104,19 @@ impl History {
             return Vec::new();
         }
         if kind == SAVED {
+            if self
+                .scored_at
+                .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(4))
+            {
+                self.credit = 1;
+            }
+            self.credit = (self.credit + 2).min(4);
+            self.scored_at = Some(now);
             self.boost = Some(now + BOOST);
             return Vec::new();
         }
         if self.last_ask.is_some_and(|(last, t)| {
-            seq <= last || now.saturating_duration_since(t) < Duration::from_millis(12)
+            seq < last || now.saturating_duration_since(t) < Duration::from_millis(12)
         }) || self.sent_until.is_some_and(|last| seq <= last)
         {
             return Vec::new();
@@ -144,7 +161,23 @@ impl History {
     }
 }
 
+// First activation only. A bounded suffix of the solo stream allows a
+// receiver stalled *before* promotion to fill the hole over lanes 1 and 2.
+// This is distinct from the systematic-pair repair buffer.
+pub(super) struct Solo {
+    pub(super) seq: u64,
+    pub(super) data: bytes::Bytes,
+    at: Instant,
+    _permit: SemaphorePermit<'static>,
+}
+static SOLO_BUDGET: Semaphore = Semaphore::const_new(16 * 1024 * 1024);
+#[derive(Default)]
+struct Suffix {
+    frames: VecDeque<Solo>,
+    bytes: usize,
+}
 struct Shared {
+    suffix: Mutex<Suffix>,
     history: Mutex<History>,
     local: Option<Arc<AtomicU8>>,
     // Ignore repairs outside a range that this receiver actually asked for.
@@ -154,6 +187,56 @@ struct Shared {
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Shared>);
 impl Handle {
+    pub(super) fn floor(&self) -> u64 {
+        self.0.floor.load(Ordering::Acquire)
+    }
+    pub(super) fn remember(&self, seq: u64, data: bytes::Bytes) {
+        let now = Instant::now();
+        let mut s = self.0.suffix.lock().unwrap();
+        while s.frames.len() >= 32
+            || s.bytes + data.len() > MAX_BURST
+            || s.frames
+                .front()
+                .is_some_and(|f| now.saturating_duration_since(f.at) > TTL)
+        {
+            let old = s.frames.pop_front().unwrap();
+            s.bytes -= old.data.len();
+        }
+        if let Ok(permit) = SOLO_BUDGET.try_acquire_many(data.len() as u32) {
+            s.bytes += data.len();
+            s.frames.push_back(Solo {
+                seq,
+                data,
+                at: now,
+                _permit: permit,
+            });
+        }
+    }
+    pub(super) fn suffix(&self, first: u64) -> Vec<Solo> {
+        let now = Instant::now();
+        let s = std::mem::take(&mut *self.0.suffix.lock().unwrap());
+        let mut next = first;
+        s.frames
+            .into_iter()
+            .skip_while(|f| f.seq < first)
+            .take_while(|f| {
+                if f.seq != next || now.saturating_duration_since(f.at) > TTL {
+                    return false;
+                }
+                next = next.saturating_add(1);
+                true
+            })
+            .collect()
+    }
+    pub(super) fn interval(&self, now: Instant) -> u64 {
+        let h = self.0.history.lock().unwrap();
+        if h.scored_at
+            .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(4))
+        {
+            return 16;
+        }
+        [32, 16, 8, 4, 2][usize::from(h.credit)]
+    }
     pub(super) fn mode(&self, now: Instant) -> u8 {
         let h = self.0.history.lock().unwrap();
         if live(h.cool, now) {
@@ -189,6 +272,7 @@ pub(super) struct Receiver {
     last: Option<Instant>,
     last_cool: Option<Instant>,
     asked: Option<u64>,
+    retries: u8,
     confirmed: Option<Instant>,
     settling: Option<u8>,
     originals: [Option<u64>; 2],
@@ -201,6 +285,7 @@ pub(super) struct Pump {
 pub(super) fn channel(mode: Option<Arc<AtomicU8>>) -> (Handle, Receiver, Pump) {
     let handle = Handle(Arc::new(Shared {
         history: Mutex::default(),
+        suffix: Mutex::default(),
         local: mode,
         requested: AtomicU64::new(u64::MAX),
         floor: AtomicU64::new(0),
@@ -216,6 +301,7 @@ pub(super) fn channel(mode: Option<Arc<AtomicU8>>) -> (Handle, Receiver, Pump) {
             pending: None,
             last: None,
             asked: None,
+            retries: 0,
             last_cool: None,
             confirmed: None,
             settling: None,
@@ -245,6 +331,10 @@ impl Receiver {
     }
     pub(super) fn progress(&mut self, seq: u64, both_originals: bool) {
         self.handle.0.floor.store(seq, Ordering::Relaxed);
+        if self.asked == seq.checked_sub(1) {
+            // A retry backoff belongs only to its gap, not the next sequence.
+            self.last = Some(Instant::now() + GRACE);
+        }
         let original_won = both_originals && self.asked == seq.checked_sub(1);
         if original_won {
             // The regular byte streams beat our on-demand XOR. Hold off
@@ -302,14 +392,19 @@ impl Receiver {
                     Some(p)=>self.pending=Some(p),
                     None=>return std::future::pending().await,
                 },
-                _=tokio::time::sleep_until(when), if self.asked!=Some(seq)=>{
+                // A request can race the producer's cache insertion, a
+                // full control queue, or a transient cooldown. Retry only
+                // the same live gap. sent_until prevents repeated payload.
+                _=tokio::time::sleep_until(when), if self.asked!=Some(seq) || self.retries < 5 =>{
+                    if self.asked!=Some(seq){self.retries=0;}
                     self.asked=Some(seq);
                     if !self.handle.conservative() {
                         self.handle.0.requested.store(seq,Ordering::Release);
                         let _=self.send.try_send(command(ASK,seq));
                         self.settling=Some(0);
-                        self.last=Some(Instant::now()+GRACE);
                     }
+                    self.last=Some(Instant::now()+Duration::from_millis([40,100,240,640,18][usize::from(self.retries)]));
+                    self.retries+=1;
                 }
             }
         }
@@ -317,6 +412,13 @@ impl Receiver {
 }
 impl Pump {
     pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(self, wire: S) -> io::Result<()> {
+        self.run_inner(wire, None).await
+    }
+    pub(super) async fn run_inner<S: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        wire: S,
+        profile: Option<(bool, Arc<AtomicU8>)>,
+    ) -> io::Result<()> {
         let Self {
             handle,
             mut outgoing,
@@ -339,6 +441,14 @@ impl Pump {
                     return Err(invalid("SB-FEC invalid feedback header"));
                 }
                 match h[1] {
+                    PROFILE if n == 0 && matches!(seq, 0 | 2 | 8 | 9) => {
+                        let Some((true, mode)) = &profile else {
+                            return Err(invalid("unexpected SB-FEC profile"));
+                        };
+                        let _ = mode.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                            Some((old & !11) | seq as u8)
+                        });
+                    }
                     ASK | COOL | SAVED | STEADY if n == 0 => {
                         if h[1] == ASK && (handle.conservative() || send.capacity() == 0) {
                             continue;
@@ -366,6 +476,8 @@ impl Pump {
                             && seq >= handle.0.floor.load(Ordering::Relaxed)
                         {
                             let _ = incoming.try_send(Piece {
+                                whole: false,
+                                catchup: false,
                                 seq,
                                 len: n,
                                 data,
@@ -381,10 +493,19 @@ impl Pump {
             // Local application EOF can precede the entire reverse transfer.
             // Keep answering remote requests after our receive half finishes.
             let mut requests_open = true;
+            let mut tick = tokio::time::interval(Duration::from_millis(125));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut previous = None;
             let mut queue = VecDeque::new();
             loop {
                 tokio::select! {
                     biased;
+                    _=tick.tick(), if matches!(profile,Some((false,_)))=>{
+                        let bits=profile.as_ref().unwrap().1.load(Ordering::Acquire) & 11;
+                        if previous==Some(bits){continue;}
+                        previous=Some(bits);
+                        timeout(STALL,tx.write_all(&command(PROFILE,bits.into()))).await.map_err(expired)??;
+                    }
                     msg=outgoing.recv(), if requests_open=>match msg{
                         Some(h)=>{timeout(STALL,tx.write_all(&h)).await.map_err(expired)??;}
                         None=>{requests_open=false;continue;},
@@ -396,6 +517,7 @@ impl Pump {
                     _=std::future::ready(()), if !queue.is_empty()=>{
                         let frame:Saved=queue.pop_front().unwrap();
                         timeout(STALL,tx.write_all(&frame.bytes)).await.map_err(expired)??;
+                        super::stats::reply(frame.bytes.len());
                     }
                 }
                 timeout(STALL, tx.flush()).await.map_err(expired)??;
@@ -409,6 +531,49 @@ impl Pump {
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[test]
+    fn suffix_is_contiguous_once_and_byte_bounded() {
+        let (handle, _rx, _pump) = channel(None);
+        for seq in 0..12 {
+            handle.remember(seq, bytes::Bytes::from(vec![0; STRIPE]));
+        }
+        let mut suffix = handle.suffix(4);
+        assert_eq!(suffix.len(), 8);
+        assert_eq!(suffix.pop().unwrap().seq, 11);
+        assert!(handle.suffix(5).is_empty());
+        handle.remember(50, bytes::Bytes::from_static(b"gap"));
+        assert!(handle.suffix(49).is_empty());
+        handle.remember(51, bytes::Bytes::from_static(b"too late"));
+        handle
+            .0
+            .suffix
+            .lock()
+            .unwrap()
+            .frames
+            .front_mut()
+            .unwrap()
+            .at -= TTL + Duration::from_secs(1);
+        assert!(handle.suffix(51).is_empty());
+    }
+
+    #[test]
+    fn probe_spacing_tracks_confirmed_delivery_and_cools() {
+        let (h, _rx, _pump) = channel(None);
+        let now = Instant::now();
+        assert_eq!(h.interval(now), 16);
+        h.save(4, b"pair");
+        let score = |kind| {
+            h.0.history.lock().unwrap().request(kind, 4, now);
+        };
+        score(SAVED);
+        assert_eq!(h.interval(now), 4);
+        score(STEADY);
+        assert_eq!(h.interval(now), 8);
+        score(COOL);
+        assert_eq!(h.interval(now), 32);
+        assert_eq!(h.interval(now + Duration::from_secs(5)), 16);
+    }
 
     #[test]
     fn exact_hit_only_bounded_stale_and_nonrepeating() {
@@ -430,6 +595,29 @@ mod tests {
         assert_eq!(a[0].bytes, expected);
         assert!(h.request(ASK, 80, now + GRACE).is_empty());
         assert!(h.request(ASK, 102, now + TTL).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missed_request_can_retry_but_never_replays_an_xor() {
+        let (h, mut rx, mut pump) = channel(None);
+        let now = Instant::now();
+        let missing = rx.recover(7, now);
+        tokio::pin!(missing);
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                _=&mut missing=>panic!("no data yet"),
+                command_bytes=pump.outgoing.recv()=>assert_eq!(command_bytes,Some(command(ASK,7))),
+                _=tokio::time::sleep(Duration::from_secs(1))=>panic!("missing ASK")
+            }
+        }
+        let mut history = h.0.history.lock().unwrap();
+        history.record(8, b"eight", now);
+        assert!(history.request(ASK, 7, now).is_empty());
+        let mut cache = History::default();
+        cache.record(7, b"seven", now);
+        assert_eq!(cache.request(ASK, 7, now + GRACE).len(), 1);
+        assert!(cache.request(ASK, 7, now + GRACE * 4).is_empty());
     }
 
     #[test]

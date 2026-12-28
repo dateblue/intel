@@ -1,4 +1,4 @@
-"""R2.7.2 loopback. Verify post-burst repair, optional v1 peers and UDP isolation."""
+"""R2.7.3 loopback. Verify post-burst repair, optional v1 peers and UDP isolation."""
 import argparse
 import contextlib
 import json

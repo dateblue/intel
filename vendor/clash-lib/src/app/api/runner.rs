@@ -134,6 +134,9 @@ impl Runner for ApiRunner {
                 .route("/", get(handlers::hello::handle))
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
+                .route("/sb/transport",get(||async{
+                    ([(header::CACHE_CONTROL,"no-store")],axum::Json(crate::app::dns::sb::transport_stats()))
+                }))
                 .route("/memory", get(handlers::memory::handle))
                 .route("/restart", post(handlers::restart::handle))
                 .route("/upgrade", post(handlers::upgrade::handle))

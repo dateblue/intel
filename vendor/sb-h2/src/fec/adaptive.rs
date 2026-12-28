@@ -29,7 +29,7 @@ const HOLD: Duration = Duration::from_millis(500);
 const LATE: Duration = Duration::from_millis(40);
 const PROBE_INTERVAL: u64 = 16;
 
-type Writers = [Sender<Vec<u8>>; 3];
+type Writers = [Sender<bytes::Bytes>; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Protection {
@@ -40,6 +40,7 @@ enum Protection {
 
 #[derive(Default)]
 pub(super) struct Policy {
+    pub(super) attached: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) repairs: Option<super::repair::Handle>,
     mode: Option<Arc<AtomicU8>>,
     last: Option<Instant>,
@@ -104,7 +105,11 @@ impl Policy {
         } else if short
             || self.hint() == PROTECT
             || self.isolate_until.is_some_and(|until| now < until)
-            || seq.is_multiple_of(PROBE_INTERVAL)
+            || seq.is_multiple_of(
+                self.repairs
+                    .as_ref()
+                    .map_or(PROBE_INTERVAL, |r| r.interval(now)),
+            )
         {
             Protection::Full
         } else {
@@ -121,6 +126,7 @@ impl Policy {
         let mut spare = Vec::new();
         let mut tail = None;
         let mut seq = 0;
+        let mut wide = false;
         loop {
             // Hold only the most recent unprotected pair. A pause, or EOF,
             // is the last chance to add parity before the lane sequence
@@ -131,7 +137,7 @@ impl Policy {
                     && !self.conserve(Instant::now())
                     && let Ok(slot) = tx[2].try_reserve()
                 {
-                    slot.send(encode_lane(previous, &spare[..len], 2));
+                    slot.send(encode_lane(previous, &spare[..len], 2).into());
                 }
                 match read {
                     Ok(n) => n?,
@@ -140,6 +146,48 @@ impl Policy {
             } else {
                 app.read(&mut data).await?
             };
+            if let Some(link) = &self.attached {
+                let now_wide = n != 0
+                    && link.load(Ordering::Acquire)
+                    && self
+                        .mode
+                        .as_ref()
+                        .is_some_and(|m| super::elastic::wide(m.load(Ordering::Acquire)));
+                if wide != now_wide && n != 0 {
+                    wide = now_wide;
+                    self.last = None;
+                    self.full_since = [None; 3];
+                    super::stats::shift(wide);
+                    if std::env::var_os("SB_TEST_TRACE").is_some() {
+                        eprintln!("SB-FEC live wide={wide}");
+                    }
+                }
+                if !now_wide {
+                    let mut frame = Vec::with_capacity(super::HEADER + n);
+                    frame.extend_from_slice(&[b'S', 0x10]);
+                    frame.extend_from_slice(&u64::to_be_bytes(seq));
+                    frame.extend_from_slice(&(n as u16).to_be_bytes());
+                    frame.extend_from_slice(&data[..n]);
+                    // Keep a slice of the exact queued frame. The first
+                    // upgrade cache adds no second payload copy.
+                    let frame = bytes::Bytes::from(frame);
+                    if n > 0
+                        && !link.load(Ordering::Acquire)
+                        && let Some(r) = &self.repairs
+                    {
+                        r.remember(seq, frame.slice(super::HEADER..));
+                    }
+                    timeout(STALL, tx[0].send(frame))
+                        .await
+                        .map_err(expired)?
+                        .map_err(|_| lost_writer())?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    seq = advance(seq)?;
+                    continue;
+                }
+            }
             if n == 0 {
                 return timeout(STALL, publish(&tx, seq, &[]))
                     .await
@@ -184,7 +232,7 @@ async fn dispatch(tx: &Writers, seq: u64, data: &[u8], plan: Protection) -> io::
     for (i, lane) in tx.iter().enumerate() {
         match lane.try_reserve() {
             Ok(slot) => {
-                slot.send(encode_lane(seq, data, i));
+                slot.send(encode_lane(seq, data, i).into());
                 sent |= 1 << i;
                 if sent == 3 && plan != Protection::Full {
                     return Ok(true);
@@ -203,13 +251,14 @@ async fn dispatch(tx: &Writers, seq: u64, data: &[u8], plan: Protection) -> io::
         };
         permit
             .map_err(|_| lost_writer())?
-            .send(encode_lane(seq, data, i));
+            .send(encode_lane(seq, data, i).into());
         sent |= 1 << i;
     }
     Ok(sent == 3)
 }
 
 pub(super) struct Feedback {
+    pub(super) elastic: bool,
     pub(super) confirmed: Option<u64>,
     recurring: bool,
     mode: Option<Arc<AtomicU8>>,
@@ -221,6 +270,7 @@ pub(super) struct Feedback {
 impl Feedback {
     pub(super) fn new(policy: Option<&Policy>) -> Self {
         Self {
+            elastic: policy.is_some_and(|p| p.attached.is_some()),
             confirmed: None,
             recurring: policy.is_some_and(|p| p.repairs.is_some()),
             mode: policy.and_then(|p| p.mode.clone()),
@@ -257,6 +307,7 @@ impl Feedback {
         {
             mode.fetch_or(LATE_REPAIR, Ordering::AcqRel);
             self.confirmed = Some(seq);
+            super::stats::early();
             if std::env::var_os("SB_TEST_TRACE").is_some() {
                 eprintln!("SB-FEC auto verified late piece");
             }
@@ -336,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn sparse_pair_can_still_bypass_a_full_data_lane() {
         let [(a, _qa), (b, mut qb), (c, mut qc)] = std::array::from_fn(|_| mpsc::channel(1));
-        a.try_send(vec![0]).unwrap();
+        a.try_send(bytes::Bytes::from_static(&[0])).unwrap();
         assert!(
             !dispatch(&[a, b, c], 5, b"abc", Protection::Pair)
                 .await
@@ -352,6 +403,8 @@ mod tests {
         let policy = Policy::new(Some(signal.clone()));
         let mut fb = Feedback::new(Some(&policy));
         let mut piece = Piece {
+            whole: false,
+            catchup: false,
             seq: 3,
             len: 3,
             data: vec![],

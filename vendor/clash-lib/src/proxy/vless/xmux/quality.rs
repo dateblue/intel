@@ -19,6 +19,36 @@ pub(super) struct Quality {
     protect: Option<Instant>,
 }
 
+// Kept only by groups with identical immutable endpoint, peer address,
+// binding, mark and uplink epoch. Never refresh a timer from a shared hint.
+#[derive(Default)]
+pub(super) struct Path {
+    until: Option<Instant>,
+    conserve: Option<Instant>,
+    protect: Option<Instant>,
+}
+impl Path {
+    pub(super) fn combine(&mut self, q: &Quality, now: Instant) -> (bool, u8) {
+        self.conserve = self.conserve.max(q.conserve);
+        if live(self.conserve, now) {
+            self.until = None;
+            self.protect = None;
+            return (false, 2);
+        }
+        let local = q.decision(now);
+        // A pre-cooldown observation must never resurrect after cooldown.
+        if local.0
+            && q.until.is_some_and(|end| {
+                self.conserve
+                    .is_none_or(|t| end >= t + Duration::from_secs(20))
+            })
+        {
+            self.until = self.until.max(q.until);
+            self.protect = self.protect.max(q.protect);
+        }
+        (live(self.until, now), u8::from(live(self.protect, now)))
+    }
+}
 fn live(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|v| now < v)
 }
@@ -121,6 +151,24 @@ impl Quality {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_signal_expires_without_amplification_and_respects_cooldown() {
+        let mut path = Path::default();
+        let mut old = Quality::default();
+        let cold = Quality::default();
+        let t = Instant::now();
+        old.repaired(t);
+        assert_eq!(path.combine(&old, t), (true, 1));
+        assert_eq!(path.combine(&cold, t + Duration::from_secs(4)), (true, 0));
+        assert_eq!(path.combine(&cold, t + Duration::from_secs(21)), (false, 0));
+        let mut path = Path::default();
+        let mut congested = Quality::default();
+        congested.observe(0, 10, t);
+        congested.observe(0, 520, t);
+        congested.observe(1, 520, t);
+        assert_eq!(path.combine(&congested, t), (false, 2));
+        assert_eq!(path.combine(&old, t + Duration::from_secs(16)), (false, 0));
+    }
     #[test]
     fn requires_distinct_observations_and_expires() {
         let now = Instant::now();

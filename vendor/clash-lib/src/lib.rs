@@ -40,6 +40,7 @@ pub use components::RuntimeComponents;
 pub use app::dns::sb as sb_dns;
 pub use proxy::converters::hy2_ports::PortGenerator as Hy2Ports;
 pub use proxy::vless::sb_vision;
+pub use proxy::utils::{new_tcp_stream_ordered as sb_connect_ordered, udp_route as sb_udp_route};
 use components::create_components;
 pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,

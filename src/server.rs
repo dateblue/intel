@@ -12,13 +12,15 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wind_base::direct::{DirectOutbound, DirectOutboundOpts};
+#[path = "egress.rs"]
+mod egress;
 use wind_core::{
     App, FlowContext, RouteAction, Router, StaticTuicAuth, SystemResolver, utils::StackPrefer,
 };
@@ -185,7 +187,7 @@ impl Server {
                         stream.write_all(&[0,0]).await?;
                         udp_relay(stream,&host,port).await
                     } else {
-                        let mut remote=timeout(sb_h2::DIAL,TcpStream::connect((host.as_str(),port))).await??;
+                        let mut remote=timeout(sb_h2::DIAL,egress::tcp(&host,port)).await??;
                         remote.set_nodelay(true)?;
                         stream.write_all(&[0,0]).await?;
                         sb_h2::relay_guarded(&mut stream, &mut remote, Duration::from_secs(75)).await?;
@@ -200,7 +202,7 @@ impl Server {
                     .add_outbound("uot", Arc::new(Uot))
                     .add_outbound(
                         "direct",
-                        Arc::new(DirectOutbound::new(
+                        Arc::new(egress::TuicDirect(DirectOutbound::new(
                             DirectOutboundOpts {
                                 bind_ipv4: None,
                                 bind_ipv6: None,
@@ -212,8 +214,8 @@ impl Server {
                                 tfo: false,
                                 mptcp: false,
                             },
-                            Arc::new(SystemResolver::new(StackPrefer::V4first)),
-                        )),
+                            Arc::new(egress::UdpResolver(SystemResolver::new(StackPrefer::V6first))),
+                        ))),
                     )
                     .add_inbound_with(move |hooks, ctx| {
                         TuicInbound::new(
@@ -366,7 +368,7 @@ async fn relay_vision(
         inner.flush().await?;
         return udp_relay(inner, &host, port).await;
     }
-    let mut remote = timeout(sb_h2::DIAL, TcpStream::connect((host.as_str(), port))).await??;
+    let mut remote = timeout(sb_h2::DIAL, egress::tcp(&host, port)).await??;
     remote.set_nodelay(true)?;
     inner.write_all(&[0, 0]).await?;
     inner.flush().await?;
@@ -383,7 +385,7 @@ async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>, groups: Option<&Gro
         return groups.join(user, host, port, io).await;
     }
     if !udp {
-        let mut remote = timeout(sb_h2::DIAL, TcpStream::connect((host.as_str(), port))).await??;
+        let mut remote = timeout(sb_h2::DIAL, egress::tcp(&host, port)).await??;
         remote.set_nodelay(true)?;
         io.write_all(&[0, 0]).await?;
         let (reader, writer) = remote.split();
@@ -395,12 +397,7 @@ async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>, groups: Option<&Gro
     Ok(())
 }
 async fn udp_relay<T: AsyncRead + AsyncWrite + Unpin>(io: T, host: &str, port: u16) -> Result<()> {
-    let dst = timeout(sb_h2::DIAL, tokio::net::lookup_host((host, port)))
-        .await??
-        .next()
-        .context("DNS")?;
-    let udp = UdpSocket::bind(if dst.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
-    udp.connect(dst).await?;
+    let udp = timeout(sb_h2::DIAL, egress::udp(host, port)).await??;
     let (mut rx, mut tx) = tokio::io::split(io);
     let upload = async {
         let mut b = vec![0; 65535];

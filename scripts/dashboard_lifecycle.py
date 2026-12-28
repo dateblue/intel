@@ -86,6 +86,11 @@ def run(exe):
         assert fetch(ctl, "/ui")[0] in (301, 302, 303, 307, 308)
         assert fetch(ctl, "/version")[0] == 401
         assert fetch(ctl, "/proxies", auth)[0] == 200
+        assert fetch(ctl, "/sb/transport")[0] == 401
+        status, payload, _ = fetch(ctl, "/sb/transport", auth)
+        assert status == 200 and json.loads(payload)["peers"] == []
+        assert "verified_40ms" in json.loads(payload)["fec"]
+        assert b"sb-transport.js" in body
         manifest = ROOT/"vendor/clash-lib/src/app/api/yacd-files.txt"
         for name in manifest.read_text().splitlines():
             code, data, encoding = fetch(ctl, "/ui/"+name, {"Accept-Encoding": "gzip"})
@@ -132,6 +137,28 @@ def run(exe):
 
     if os.name == "nt":
         return
+    # An old process still owns 9999 at restart. Force the overlap instead
+    # of relying on timing or TIME_WAIT. The same PID must recover on release.
+    with socket.socket() as held:
+        held.bind((H, 0))
+        held.listen(1)
+        ctl = held.getsockname()[1]
+        api.update(external_controller=f"[::]:{ctl}",external_ui="yacd")
+        with launch(exe, cfg) as p:
+            for _ in range(160):
+                assert p.poll() is None
+                if b"TCP API bind failed" in pathlib.Path("service.log").read_bytes():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("transient failure not recorded")
+            with socket.create_connection((H,local), timeout=3):
+                pass
+            held.close()
+            assert wait_ui(p,ctl)[0] == 200
+            assert fetch(ctl,"/version")[0] == 401 and fetch(ctl,"/version",auth)[0] == 200
+            assert p.poll() is None
+            print("PASS overlapping listener recovered in-process with auth intact",flush=True)
     # Simulate a rule server that accepts but never completes TLS. Cancellation
     # during bootstrap must finish without waiting for the provider timeout.
     with socket.socket() as server:

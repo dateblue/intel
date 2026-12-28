@@ -20,12 +20,55 @@ pub async fn serve_tcp(
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
 ) -> Result<(), crate::Error> {
+    let mut failure = 0u32;
+    loop {
+        match bind_controller(&bind_addr).await {
+            Ok(listener) => {
+                if failure > 0 {
+                    tracing::warn!(%bind_addr,failure,"TCP API listener recovered");
+                }
+                let result = run_listener(
+                    listener,
+                    router.clone(),
+                    auth_secret.clone(),
+                    cors_allow_origins.clone(),
+                    origin_policy.clone(),
+                )
+                .await?;
+                if result.is_ok() {
+                    return Ok(());
+                }
+                failure = 1;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse
+                        | std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                failure = failure.saturating_add(1);
+                if failure.is_power_of_two() || failure.is_multiple_of(12) {
+                    tracing::warn!(%bind_addr,%e,failure,"TCP API bind failed, retrying without restarting proxy");
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let delay = (250u64 << failure.saturating_sub(1).min(5)).min(5000);
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+}
+async fn bind_controller(bind_addr: &str) -> std::io::Result<tokio::net::TcpListener> {
     // Windows requires IPV6_V6ONLY to be cleared *before* bind. An explicit
     // wildcard never changes the default loopback configuration.
     let listener = match bind_addr.parse::<SocketAddr>() {
         Ok(SocketAddr::V6(addr)) if addr.ip().is_unspecified() => {
             match tokio::net::TcpSocket::new_v6() {
                 Ok(socket) => {
+                    #[cfg(target_os = "linux")]
+                    socket.set_reuseaddr(true)?;
                     socket2::SockRef::from(&socket).set_only_v6(false)?;
                     socket.bind(addr.into())?;
                     socket.listen(128)?
@@ -35,11 +78,23 @@ pub async fn serve_tcp(
                     tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()))
                         .await?
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         }
-        _ => tokio::net::TcpListener::bind(&bind_addr).await?,
+        _ => tokio::net::TcpListener::bind(bind_addr).await?,
     };
+    Ok(listener)
+}
+
+// Only transient I/O failures can reach the retry loop. Invalid CORS or
+// missing credentials on a non-loopback address stay hard errors.
+async fn run_listener(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    auth_secret: String,
+    cors_allow_origins: Option<Vec<String>>,
+    origin_policy: Arc<OriginPolicy>,
+) -> Result<std::io::Result<()>, crate::Error> {
     let local_addr = listener.local_addr()?;
     let is_loopback = local_addr.ip().is_loopback();
     info!("API server is listening on TCP address {}", local_addr);
@@ -81,15 +136,12 @@ pub async fn serve_tcp(
         app
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(app);
-    axum::serve(
+    Ok(axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
-    .map_err(|x| {
-        error!("TCP API server error: {}", x);
-        crate::Error::Operation(format!("API server error: {x}"))
-    })
+    .inspect_err(|x| error!("TCP API server error: {}", x)))
 }
 
 // The address comes from the TCP peer. Never trust a proxy-supplied forwarded

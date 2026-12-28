@@ -83,6 +83,8 @@ struct Group {
     changed: Arc<Notify>,
     lanes: [AsyncMutex<Option<Carrier>>; 3],
     feedback: Mutex<Feedback>,
+    path: Arc<Mutex<quality::Path>>,
+    activate: Arc<Notify>,
     auto: bool,
     // Last authenticated adaptive POST on this group. 0 unknown, 1 legacy,
     // 2 negotiated a duplex side stream on the existing parity carrier.
@@ -117,8 +119,18 @@ impl Drop for Lease {
 
 impl Group {
     fn new(scope: Scope, changed: Arc<Notify>, auto: bool) -> Arc<Self> {
+        Self::shared(scope, changed, auto, Default::default())
+    }
+    fn shared(
+        scope: Scope,
+        changed: Arc<Notify>,
+        auto: bool,
+        path: Arc<Mutex<quality::Path>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             scope,
+            path,
+            activate: Default::default(),
             active: AtomicUsize::new(0),
             changed,
             auto,
@@ -164,7 +176,7 @@ impl Group {
                 let weak = Arc::downgrade(self);
                 tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                         let Some(g) = weak.upgrade() else { break };
                         {
                             let mut f = g.feedback.lock().unwrap();
@@ -208,11 +220,14 @@ impl Group {
             }
             true
         });
-        let decision = quality.decision(now);
+        let decision = self.path.lock().unwrap().combine(quality, now);
         for mode in modes.iter().filter_map(Weak::upgrade) {
             let _ = mode.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                Some((old & !3) | decision.1)
+                Some((old & !11) | decision.1 | if decision.0 { sb_h2::fec::WIDE } else { 0 })
             });
+        }
+        if decision.0 {
+            self.activate.notify_waiters();
         }
         decision
     }
@@ -280,7 +295,12 @@ impl Pool {
                         groups.remove(i);
                     }
                     if groups.len() < MAX_GROUPS {
-                        let g = Group::new(scope, self.changed.clone(), auto);
+                        let path = groups
+                            .iter()
+                            .find(|g| g.scope == scope)
+                            .map(|g| g.path.clone())
+                            .unwrap_or_default();
+                        let g = Group::shared(scope, self.changed.clone(), auto, path);
                         let slot = g.reserve();
                         groups.push(g);
                         return Ok(slot);
@@ -322,6 +342,7 @@ struct Lane {
     io: AnyStream,
     chain: Vec<String>,
     feedback: bool,
+    elastic: bool,
 }
 struct Extra {
     b: AnyStream,
@@ -376,6 +397,7 @@ impl Handler {
             io: primary,
             chain,
             feedback,
+            elastic,
         } = first;
         let io: AnyStream = if coded {
             let Extra { b, c, control } = match extra {
@@ -393,6 +415,44 @@ impl Handler {
                 .capability
                 .store(if feedback { 2 } else { 1 }, Ordering::Release);
             fec::client_profile([primary, b, c], slot.flag.clone(), Some(slot), control).await?
+        } else if elastic {
+            let handler = Self::from_shared(self.opts.clone());
+            let session = sess.clone();
+            let resolver = resolver.clone();
+            let group = slot.group.clone();
+            let mode = slot
+                .flag
+                .clone()
+                .ok_or_else(|| io::Error::other("missing live state"))?;
+            let open = async move {
+                check_epoch(stamp)?;
+                let Some(TransportLayer::Xhttp(x)) = handler.opts.transport.as_ref() else {
+                    return Err(io::Error::other("live requires XHTTP"));
+                };
+                let d = &Dial {
+                    x,
+                    sess: &session,
+                    resolver: &resolver,
+                    connector: GLOBAL_DIRECT_CONNECTOR.as_ref(),
+                    stamp,
+                    udp: false,
+                };
+                let (b, c, ctrl) = tokio::try_join!(
+                    handler.lane(d, &group, 1, false, false, true),
+                    handler.lane(d, &group, 2, false, false, true),
+                    handler.lane(d, &group, 2, false, true, true)
+                )?;
+                check_epoch(stamp)?;
+                Ok([b.io, c.io, ctrl.io])
+            };
+            fec::elastic(
+                primary,
+                mode,
+                slot.group.activate.clone(),
+                slot,
+                Box::pin(open),
+            )
+            .await?
         } else {
             Box::new(Tracked {
                 inner: primary,
@@ -409,14 +469,14 @@ impl Handler {
         // receive window, so a future parity stripe cannot block a repair.
         let optional = async {
             if feedback {
-                Ok::<_, io::Error>(Some(self.lane(d, group, 2, true, true).await?))
+                Ok::<_, io::Error>(Some(self.lane(d, group, 2, true, true, false).await?))
             } else {
                 Ok(None)
             }
         };
         let (b, c, ctrl) = tokio::try_join!(
-            self.lane(d, group, 1, true, false),
-            self.lane(d, group, 2, true, false),
+            self.lane(d, group, 1, true, false, false),
+            self.lane(d, group, 2, true, false, false),
             optional
         )?;
         if b.feedback != feedback
@@ -460,8 +520,10 @@ impl Handler {
             false
         } else if d.x.fec_auto {
             let (coded, mode) = slot.group.update(None);
-            if coded {
-                let flag = Arc::new(AtomicU8::new(mode));
+            if coded || share {
+                let flag = Arc::new(AtomicU8::new(
+                    mode | if coded { sb_h2::fec::WIDE } else { 0 },
+                ));
                 slot.group
                     .feedback
                     .lock()
@@ -489,12 +551,23 @@ impl Handler {
         // No ticket or target bytes are sent while selecting a peer.
         let (first, extra) = if warm {
             let (a, other) = tokio::try_join!(
-                self.lane(d, &slot.group, 0, true, false),
+                self.lane(d, &slot.group, 0, true, false, false),
                 self.extras(d, &slot.group, cap == 2)
             )?;
             (a, Some(other))
         } else {
-            (self.lane(d, &slot.group, 0, coded, false).await?, None)
+            (
+                self.lane(
+                    d,
+                    &slot.group,
+                    0,
+                    coded,
+                    false,
+                    !coded && share && d.x.fec_auto && !d.udp,
+                )
+                .await?,
+                None,
+            )
         };
         Ok(Started {
             first,
@@ -514,12 +587,13 @@ impl Handler {
         index: usize,
         coded: bool,
         control: bool,
+        offer_live: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = io::Result<Lane>> + Send + 'a>> {
         Box::pin(async move {
             let x = d.x;
             let vision = self.opts.flow.as_deref() == Some(sb_vision::FLOW);
             let mut retry = true;
-            let (h2, cert, chain, feedback) = loop {
+            let (h2, cert, chain, feedback, elastic) = loop {
                 // Serialize only physical dials. Header, Vision and target work
                 // execute concurrently without the slot lock.
                 let carrier = {
@@ -558,10 +632,13 @@ impl Handler {
                 let auto = x.fec_auto && !d.udp;
                 match carrier
                     .conn
-                    .open_profile(vision, coded, auto, auto && coded)
+                    .open_extended(vision, coded, auto, auto && coded, offer_live)
                     .await
                 {
-                    Ok((h2, cert, feedback)) => {
+                    Ok((h2, cert, feedback, elastic)) => {
+                        if index != 0 && offer_live && !elastic {
+                            return Err(io::Error::other("live attachment unsupported"));
+                        }
                         let ms = start.elapsed().as_millis() as usize;
                         if group.auto && !control {
                             group.update(Some((index, ms)));
@@ -573,7 +650,7 @@ impl Handler {
                                 .quality
                                 .observe(0, ms, Instant::now());
                         }
-                        break (h2, cert, carrier.chain, feedback);
+                        break (h2, cert, carrier.chain, feedback, elastic);
                     }
                     Err(e)
                         if retry
@@ -601,6 +678,7 @@ impl Handler {
                 io,
                 chain,
                 feedback,
+                elastic,
             })
         })
     }

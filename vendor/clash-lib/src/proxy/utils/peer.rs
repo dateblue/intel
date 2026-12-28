@@ -138,7 +138,7 @@ where
     F: Fn(SocketAddr) -> Fut + Sync,
     Fut: Future<Output = Result<T>>,
 {
-    dial_inner(resolver, tag, host, port, None, connect).await
+    dial_inner(resolver, tag, host, port, None, false, connect).await
 }
 
 pub(crate) async fn dial_xhttp<T, F, Fut>(
@@ -156,16 +156,17 @@ where
     let stamp = quic_dial::epoch();
     on_link(
         &UPLINK, || stamp == quic_dial::epoch(),
-        dial_inner(resolver, tag, host, port, Some(peers), connect),
+        dial_inner(resolver, tag, host, port, Some(peers), false, connect),
     ).await
 }
 
-async fn dial_inner<T, F, Fut>(
+pub(super) async fn dial_inner<T, F, Fut>(
     resolver: &ThreadSafeDNSResolver,
     tag: &str,
     host: &str,
     port: u16,
     peers: Option<&DirectPeers>,
+    refresh_v6:bool,
     connect: F,
 ) -> Result<(T, SocketAddr)>
 where
@@ -214,7 +215,9 @@ where
                     .copied()
                     .filter(|ip| ip.is_ipv6() == v6)
                     .collect(),
-                None => node.family_ips(host, v6, strict).await?,
+                // A stale interface mask (RA arrived after startup) or the
+                // application's DNS preference must not suppress node AAAA.
+                None => node.family_ips(host, v6, strict || v6).await?,
             };
             if let Some(peers) = peers && ips.len() > 1 {
                 ensure!(ips.iter().all(|ip| ip.is_ipv6() == v6), "unexpected DNS family");
@@ -244,7 +247,10 @@ where
             Err(last)
         }
     };
-    let ready = sequential(policy, attempt).await?;
+    let ready = if refresh_v6 {
+        ensure!(matches!(policy,"prefer_ipv6"|"ipv6_only"|"auto"),"IPv6 is not preferred");
+        tokio::time::timeout(super::family_race::PREFERRED_TIMEOUT,attempt(true)).await??
+    }else{sequential(policy, attempt).await?};
     current()?;
     Ok(ready)
 }

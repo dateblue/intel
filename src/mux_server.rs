@@ -28,6 +28,7 @@ enum Repair {
     Fixed,
     Adaptive,
     Feedback,
+    Elastic,
 }
 
 pub(super) struct DirectProfile {
@@ -40,6 +41,7 @@ pub(super) struct DirectProfile {
     fixed: Option<Groups>,
     adaptive: Option<Groups>,
     feedback: Option<Groups>,
+    elastic: Option<Groups>,
     mux_slots: Option<Arc<Semaphore>>,
 }
 
@@ -65,6 +67,7 @@ impl DirectProfile {
             // token. A client cannot combine lanes using different codecs.
             adaptive: (fec && mux).then(Groups::adaptive),
             feedback: (fec && mux).then(Groups::feedback),
+            elastic: (fec && mux).then(Groups::elastic),
             mux_slots: mux.then(|| Arc::new(Semaphore::new(LISTENER_MUX_STREAMS))),
         }
     }
@@ -74,7 +77,10 @@ impl DirectProfile {
         let fec = h.contains_key(sb_h2::FEC_HEADER);
         let auto = h.contains_key(sb_h2::AUTO_HEADER);
         let gap = h.contains_key(sb_h2::GAP_HEADER);
-        if (gap && !(mux && fec && auto && self.feedback.is_some()))
+        let live = h.contains_key(sb_h2::ELASTIC_HEADER);
+        if !sb_h2::matches_elastic(h, live)
+            || (live && !(mux && auto && !fec && !gap && self.elastic.is_some()))
+            || (gap && !(mux && fec && auto && self.feedback.is_some()))
             || !sb_h2::matches_gap(h, gap)
             || (mux && self.mux_slots.is_none())
             || !sb_h2::matches_mux(h, mux)
@@ -94,7 +100,9 @@ impl DirectProfile {
         {
             return Err(StatusCode::NOT_FOUND);
         }
-        Ok(if gap {
+        Ok(if live {
+            Repair::Elastic
+        } else if gap {
             Repair::Feedback
         } else if auto && fec {
             Repair::Adaptive
@@ -121,7 +129,12 @@ impl DirectProfile {
         if mode == Repair::Feedback {
             h.insert(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
         }
-        if mode != Repair::Plain {
+        if mode == Repair::Elastic {
+            h.insert(
+                sb_h2::ELASTIC_HEADER,
+                HeaderValue::from_static(sb_h2::ELASTIC_MODE),
+            );
+        } else if mode != Repair::Plain {
             h.insert(sb_h2::FEC_HEADER, HeaderValue::from_static(sb_h2::FEC_MODE));
         }
         if req.headers().contains_key(sb_h2::AUTO_HEADER) {
@@ -140,6 +153,11 @@ impl DirectProfile {
     async fn transfer(&self, stream: sb_h2::Stream, mode: Repair) -> Result<()> {
         let groups = match mode {
             Repair::Plain => None,
+            Repair::Elastic => Some(
+                self.elastic
+                    .as_ref()
+                    .context("missing elastic FEC support")?,
+            ),
             Repair::Fixed => Some(self.fixed.as_ref().context("missing FEC support")?),
             Repair::Feedback => Some(self.feedback.as_ref().context("missing feedback support")?),
             Repair::Adaptive => Some(
@@ -349,6 +367,38 @@ mod tests {
             r = r.header(sb_h2::AUTO_HEADER, sb_h2::AUTO_MODE);
         }
         r.body(()).unwrap()
+    }
+
+    #[test]
+    fn elastic_requires_mux_auto_and_one_exact_offer() {
+        let server = profile(true, true);
+        let bad = Err(StatusCode::UPGRADE_REQUIRED);
+        for (mux, fec, auto) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut r = request(mux, fec, auto);
+            r.headers_mut().insert(
+                sb_h2::ELASTIC_HEADER,
+                HeaderValue::from_static(sb_h2::ELASTIC_MODE),
+            );
+            assert_eq!(
+                server.check(&r, mux),
+                if mux && !fec && auto {
+                    Ok(Repair::Elastic)
+                } else {
+                    bad
+                }
+            );
+            assert_eq!(profile(true, false).check(&r, mux), bad);
+            r.headers_mut().append(
+                sb_h2::ELASTIC_HEADER,
+                HeaderValue::from_static(sb_h2::ELASTIC_MODE),
+            );
+            assert_eq!(server.check(&r, mux), bad);
+        }
     }
 
     #[test]

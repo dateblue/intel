@@ -99,6 +99,28 @@ struct Connected {
 // Always stop a discarded candidate, including a completed handshake that
 // loses its network generation before it can enter the connection cache.
 struct WorkerLease(Arc<AppContext>);
+
+// A replaced IPv4 transport must remain alive until its last TCP or UDP
+// user closes. The lease cancels Wind tasks only after that point.
+struct LeasedStream(proxy::AnyStream,Arc<WorkerLease>);
+impl proxy::ProxyStream for LeasedStream {}
+impl tokio::io::AsyncRead for LeasedStream{
+    fn poll_read(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&mut tokio::io::ReadBuf<'_>)->std::task::Poll<std::io::Result<()>>{
+        let _keep=&self.1;
+        std::pin::Pin::new(&mut self.0).poll_read(cx,buf)
+    }
+}
+impl tokio::io::AsyncWrite for LeasedStream{
+    fn poll_write(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>,buf:&[u8])->std::task::Poll<std::io::Result<usize>>{
+        std::pin::Pin::new(&mut self.0).poll_write(cx,buf)
+    }
+    fn poll_flush(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<std::io::Result<()>>{
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<std::io::Result<()>>{
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 impl Drop for WorkerLease {
     fn drop(&mut self) { self.0.token.cancel(); }
 }
@@ -351,14 +373,16 @@ impl Handler {
         resolver: &ThreadSafeDNSResolver,
     ) -> Result<Connected> {
         self.outbound
-            .get_or_dial(
+            .get_or_prefer(
                 sess.iface.as_ref(),
-                |entry| !entry.lease.0.token.is_cancelled(),
+                |entry| !entry.lease.0.token.is_cancelled()
+                    && entry.outbound.connection.load_full().inner().close_reason().is_none(),
                 |retired| retired.lease.0.token.cancel(),
-                || async {
+                |c|c.peer.is_ipv4() && self.opts.ip.is_none() && self.opts.server.parse::<std::net::IpAddr>().is_err(),
+                |refresh| async move {
                     let host=self.opts.ip.as_deref().unwrap_or(&self.opts.server);
                     let stamp=crate::proxy::utils::quic_dial::epoch();
-                    let (connection,addr)=crate::proxy::utils::quic_dial::dial(resolver,&self.opts.name,host,self.opts.port,|peer| async move {
+                    let (connection,addr)=crate::proxy::utils::quic_dial::dial(resolver,&self.opts.name,host,self.opts.port,refresh,|peer| async move {
                         let ctx = Arc::new(AppContext {
                             tasks: Default::default(),
                             token: self.ctx.token.child_token(),
@@ -399,7 +423,7 @@ impl Handler {
         .map_err(|e| anyhow::anyhow!("TUIC stream connect: {e}"))?;
         anyhow::ensure!(active.stamp==crate::proxy::utils::quic_dial::epoch(),"uplink changed during TUIC dial");
         crate::app::dns::sb::peer_ready(active.stamp,&self.opts.name,active.peer);
-        Ok(proxy::Connected::new(Box::new(io), self.name()))
+        Ok(proxy::Connected::new(Box::new(LeasedStream(Box::new(io),active.lease)), self.name()))
     }
 
     async fn do_connect_datagram(
@@ -420,12 +444,10 @@ impl Handler {
             return Ok(proxy::Connected::new(Box::new(io),self.name()));
         }
         let active = self.get_outbound(sess, &resolver).await?;
-        #[cfg(target_os="android")]
         let peer = active.peer;
         let Connected { outbound, lease, stamp, .. } = active;
         anyhow::ensure!(stamp==crate::proxy::utils::quic_dial::epoch(),"TUIC association belongs to old network");
-        let quic_udp = datagram::new_datagram(outbound, lease.0.clone(), sess);
-        #[cfg(target_os="android")]
+        let quic_udp = datagram::new_datagram(outbound, lease, sess);
         crate::app::dns::sb::peer_ready(stamp,self.name(),peer);
         Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }

@@ -160,16 +160,31 @@ pub async fn new_tcp_stream_ordered(
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
-    let mut last = std::io::Error::other("no destination address provided");
-    for v6 in [true, false] {
+    let attempt = |v6: bool| async move {
+        let mut last = std::io::Error::other("no destination address provided");
         for &addr in endpoints.iter().filter(|addr| addr.is_ipv6() == v6) {
             match new_tcp_stream(addr, iface, so_mark).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last = error,
+                Ok(s) => return Ok(s),
+                Err(e) => last = e,
             }
         }
+        Err(last)
+    };
+    let v4 = endpoints.iter().any(SocketAddr::is_ipv4);
+    let v6 = endpoints.iter().any(SocketAddr::is_ipv6);
+    if v4 && v6 {
+        // Cancel the IPv6 socket before opening the first IPv4 one.
+        if let Ok(Ok(s)) = timeout(super::family_race::PREFERRED_TIMEOUT, attempt(true)).await {
+            return Ok(s);
+        }
     }
-    Err(last)
+    attempt(!v4).await
+}
+
+/// Ask the OS to select a source without sending a probe or replaying a datagram.
+pub fn udp_route(ip: std::net::IpAddr) -> bool {
+    let any = if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    std::net::UdpSocket::bind(any).and_then(|s| s.connect((ip, 443))).is_ok()
 }
 
 /// Synchronous core of [`new_udp_socket`], for callers that cannot await

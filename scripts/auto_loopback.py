@@ -120,18 +120,32 @@ def run(exe):
             actual = re.findall(r"SB-AUTO lanes=([13])\b", trace())
             assert actual == expected, ("auto lane decisions", actual, expected)
             assert len(target.accepted) == len(expected), ("target count", len(target.accepted))
+            if outer:
+                deadline = time.monotonic()+4
+                while len(link.accepted)<outer and time.monotonic()<deadline:
+                    time.sleep(.02)
             assert len(link.accepted) == (outer or int(max(expected))), ("outer TCP count", len(link.accepted))
             assert all(p.poll() is None for p in procs), "child exited"
             print(f"  flow {len(expected)}: lanes={lanes}, delayed TCP={delay}", flush=True)
             return sock
 
         warm = open_flow(1)
-        open_flow(1, delay=(0,))
+        open_flow(1, delay=(0,), outer=3)
+        # The ORIGINAL download, before a third flow is opened, must now
+        # survive a held primary. Challenge checks late-duplicate disposal.
+        for _ in range(150):
+            mux.roundtrip(warm, 101)
+            if "SB-FEC live wide=true" in trace():
+                break
+            time.sleep(.02)
+        assert "SB-FEC live wide=true" in trace(), trace()
+        challenge(warm, ctl)
+        assert len(target.accepted) == 2, "live promotion redialed the target"
         protected = open_flow(3)
-        challenge(protected, ctl)
         open_flow(3, delay=(0, 1, 2))
         open_flow(1)
         mux.roundtrip(warm, 32769)
+        assert "SB-FEC live wide=false" in trace(), "shared queue did not demote original flow"
         mux.roundtrip(protected, 32769)
         print("PASS auto promotion, XOR recovery, shared slowdown and live siblings", flush=True)
 

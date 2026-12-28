@@ -69,10 +69,15 @@ impl ClashResolver for SystemResolver {
                 }
             })
             .collect::<Vec<_>>();
-        if let Some(ip) = response.iter().copied().filter(IpAddr::is_ipv6).choose(&mut rand::rng()) {
-            return Ok(Some(ip));
+        for &ip in response.iter().filter(|ip| ip.is_ipv6()) {
+            if crate::proxy::utils::udp_route(ip) {
+                return Ok(Some(ip));
+            }
         }
-        Ok(response.into_iter().choose(&mut rand::rng()))
+        if response.iter().all(IpAddr::is_ipv6) {
+            return Ok(response.first().copied());
+        }
+        Ok(response.into_iter().find(IpAddr::is_ipv4))
     }
 
     async fn resolve_v4(

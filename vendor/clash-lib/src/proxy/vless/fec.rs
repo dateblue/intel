@@ -85,6 +85,67 @@ pub(super) async fn client_profile(
     }))
 }
 
+// Streaming upgrade. The auxiliary POSTs are created only on a fresh
+// path signal, and never before the primary has passed VLESS authentication.
+pub(super) async fn elastic<F>(
+    mut primary: AnyStream,
+    mode: Arc<AtomicU8>,
+    activate: Arc<tokio::sync::Notify>,
+    slot: super::xmux::Lease,
+    open: F,
+) -> io::Result<AnyStream>
+where
+    F: std::future::Future<Output = io::Result<[AnyStream; 3]>> + Send + 'static,
+{
+    let mut ticket = [0u8; 33];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut ticket[..32])
+        .map_err(|_| io::Error::other("SB-FEC session randomness unavailable"))?;
+    register(&mut primary, ticket, 0).await?;
+    let (local, mut bridge) = tokio::io::duplex(128 * 1024);
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
+    let worker = tokio::spawn(async move {
+        let _slot = slot;
+        let state = mode.clone();
+        let attach = async move {
+            loop {
+                let signal = activate.notified();
+                let current = state.load(Ordering::Acquire);
+                if current & sb_h2::fec::WIDE != 0 && current & 3 != 2 {
+                    break;
+                }
+                signal.await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut sides = open.await?;
+                let [b, c, ctrl] = &mut sides;
+                tokio::try_join!(
+                    register(b, ticket, 1),
+                    register(c, ticket, 2),
+                    register(ctrl, ticket, 3)
+                )?;
+                ctrl.write_u8(0x73).await?;
+                ctrl.flush().await?;
+                Ok::<_, io::Error>(sides)
+            })
+            .await?
+        };
+        if let Err(err) = sb_h2::fec::run_elastic(primary, &mut bridge, false, mode, attach).await {
+            flag.store(true, Ordering::Release);
+            tracing::debug!(%err,"live SB-FEC stopped");
+        }
+    });
+    Ok(Box::new(FecStream {
+        local,
+        worker,
+        failed,
+        read_fin: false,
+        write_fin: false,
+    }))
+}
+
 struct FecStream {
     local: DuplexStream,
     read_fin: bool,

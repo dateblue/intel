@@ -837,6 +837,13 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
     rt["listeners"] = json!(listeners);
     let steps = map_route(root, &mut rt, &aliases, has_tun)?;
     let mut dns = if root["dns"].is_null() {
+        // No DNS service: keep OS resolution, but do not let the Clash
+        // DNS defaults silently suppress AAAA on the VPS. A dual-stack
+        // result is ordered at connect time, including after a late RA.
+        if fd.is_none() && !has_tun {
+            rt["ipv6"] = json!(true);
+        }
+        rt["dns"] = json!({"enable":false,"ipv6":rt["ipv6"]});
         None
     } else {
         Some(dns::compile(root, &mut rt, &aliases, ipv6, available_v6)?)

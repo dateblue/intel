@@ -52,6 +52,7 @@ struct State {
     progress: Progress,
     // One window lease per physical connection, not per concurrent POST.
     lease: Mutex<Option<Lease>>,
+    elastic: std::sync::atomic::AtomicBool,
     ping_started: AtomicUsize,
     low_ms: AtomicUsize,
     bulk_tick: AtomicUsize,
@@ -247,7 +248,14 @@ impl State {
                 .store(*hist.iter().min().unwrap(), Ordering::Relaxed);
             progress.received();
             progress.sampled(elapsed);
-            earliest = Instant::now() + SAMPLE_INTERVAL;
+            // PINGs are activity-triggered, with one outstanding per TCP.
+            // Limit detection delay for an active elastic download.
+            earliest = Instant::now()
+                + if self.elastic.load(Ordering::Relaxed) {
+                    (elapsed * 3).clamp(Duration::from_millis(400), SAMPLE_INTERVAL)
+                } else {
+                    SAMPLE_INTERVAL
+                };
         }
     }
 }
@@ -295,6 +303,7 @@ impl MuxConn {
             changed: Notify::new(),
             lease: Mutex::new(Some(lease)),
             progress: Progress::new(fast),
+            elastic: Default::default(),
             ping_started: AtomicUsize::new(0),
             low_ms: AtomicUsize::new(0),
             bulk_tick: AtomicUsize::new(0),
@@ -386,7 +395,28 @@ impl MuxConn {
         auto: bool,
         offer: bool,
     ) -> io::Result<(Stream, Option<http::HeaderValue>, bool)> {
+        self.open_extended(vision, fec, auto, offer, false)
+            .await
+            .map(|(s, c, g, _)| (s, c, g))
+    }
+    pub async fn open_extended(
+        &self,
+        vision: bool,
+        fec: bool,
+        auto: bool,
+        offer: bool,
+        elastic: bool,
+    ) -> io::Result<(Stream, Option<http::HeaderValue>, bool, bool)> {
         let mut req = post(self.0.uri.clone(), vision, fec, true, auto)?;
+        if elastic {
+            if !auto || fec || offer {
+                return Err(invalid("invalid elastic offer"));
+            }
+            req.headers_mut().insert(
+                super::ELASTIC_HEADER,
+                http::HeaderValue::from_static(super::ELASTIC_MODE),
+            );
+        }
         if offer {
             if !auto || !fec {
                 return Err(invalid("feedback requires adaptive FEC"));
@@ -395,6 +425,9 @@ impl MuxConn {
                 super::GAP_HEADER,
                 http::HeaderValue::from_static(super::GAP_MODE),
             );
+        }
+        if elastic {
+            self.0.state.elastic.store(true, Ordering::Relaxed);
         }
         let (sender, permit) = self.0.state.begin()?;
         let mut ready = sender.ready().await.map_err(|e| {
@@ -413,10 +446,13 @@ impl MuxConn {
         if (r_gap && !offer) || !super::matches_gap(r.headers(), r_gap) {
             return Err(invalid("unexpected feedback capability"));
         }
+        let accepted = r.headers().contains_key(super::ELASTIC_HEADER);
+        if (accepted && !elastic) || !super::matches_elastic(r.headers(), accepted) {
+            return Err(invalid("unexpected elastic capability"));
+        }
         let mut stream = Stream::new(r.into_body(), tx, self.0.state.progress.fast);
         stream.pooled = Some(permit);
-        let gap = r_gap;
-        Ok((stream, cert, gap))
+        Ok((stream, cert, r_gap, accepted))
     }
 }
 

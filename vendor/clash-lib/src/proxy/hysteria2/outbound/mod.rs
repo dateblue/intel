@@ -199,6 +199,7 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
+        refresh_v6:bool,
     ) -> anyhow::Result<(Connection, H3ClientGuard)> {
         tracing::trace!(
             "hysteria2 new_authed_connection_inner: starting connection to {:?}",
@@ -212,7 +213,7 @@ impl Handler {
                 (value,ip)
             }
             SocksAddr::Domain(d, port) => {
-                crate::proxy::utils::quic_dial::dial(&resolver,&self.opts.name,&d,port,|addr| {
+                crate::proxy::utils::quic_dial::dial(&resolver,&self.opts.name,&d,port,refresh_v6,|addr| {
                     self.connect_peer(sess,addr)
                 }).await?
             }
@@ -450,7 +451,7 @@ impl Handler {
     ) -> std::io::Result<Arc<HysteriaConnection>> {
         let iface = sess.iface.as_ref();
         self.conn
-            .get_or_dial(
+            .get_or_prefer(
                 iface,
                 |c| match c.conn.close_reason() {
                     Some(reason) => {
@@ -462,9 +463,10 @@ impl Handler {
                 |retired| {
                     retired.conn.close(0u32.into(), b"outbound interface gone")
                 },
-                || async {
+                |c|matches!(self.opts.addr,SocksAddr::Domain(..)) && c.conn.remote_address().is_ipv4(),
+                |refresh| async move {
                     let (session, (driver, guard)) = self
-                        .new_authed_connection_inner(sess, resolver)
+                        .new_authed_connection_inner(sess, resolver,refresh)
                         .await
                         .map_err(|e| {
                             format!("connect to {} failed: {}", self.opts.addr, e)
@@ -521,13 +523,10 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
-        #[cfg(target_os="android")]
         let epoch = crate::proxy::utils::quic_dial::epoch();
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
-        #[cfg(target_os="android")]
         let actual_peer = authed_conn.conn.remote_address();
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        #[cfg(target_os="android")]
         crate::app::dns::sb::peer_ready(epoch,self.name(),actual_peer);
         Ok(Connected::new(hy_stream, self.name()))
     }
@@ -538,16 +537,13 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        #[cfg(target_os="android")]
         let epoch = crate::proxy::utils::quic_dial::epoch();
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
-        #[cfg(target_os="android")]
         let actual_peer = authed_conn.conn.remote_address();
         let next_session_id = self
             .next_session_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
-        #[cfg(target_os="android")]
         crate::app::dns::sb::peer_ready(epoch,self.name(),actual_peer);
         Ok(Connected::new(Box::new(hy_datagram), self.name()))
     }
@@ -1060,7 +1056,7 @@ mod resolve_tests {
             .returning(|_, _| Ok(None));
         resolver.expect_proxy_server_resolver().returning(|| None);
         let result = handler
-            .new_authed_connection_inner(&Session::default(), Arc::new(resolver))
+            .new_authed_connection_inner(&Session::default(), Arc::new(resolver),false)
             .await;
         assert!(result.is_err());
     }

@@ -41,6 +41,17 @@ async fn missing_aaaa_falls_back_immediately_and_does_not_stick() {
 }
 
 #[test]
+fn default_node_family_is_independent_of_application_dns() {
+    let mut cfg:Value=serde_json::from_str(include_str!("../examples/r52-tun.json")).unwrap();
+    cfg["dns"]["strategy"]=json!("prefer_ipv4");
+    for n in cfg["outbounds"].as_array_mut().unwrap(){n.as_object_mut().unwrap().remove("domain_resolver");}
+    cfg["route"].as_object_mut().unwrap().remove("default_domain_resolver");
+    let plan=translate(&cfg,None,true).unwrap().dns.unwrap();
+    assert_eq!(plan.strategy,"prefer_ipv4");
+    for node in ["SB","HY","TU"] {assert_eq!(plan.node_strategy(node),"prefer_ipv6");}
+}
+
+#[test]
 fn same_host_different_transports_have_distinct_preferences() {
     let mut cfg:Value=serde_json::from_str(include_str!("../examples/r52-tun.json")).unwrap();
     let host=cfg["outbounds"][0]["server"].clone();

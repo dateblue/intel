@@ -37,7 +37,7 @@ assert launcher.find('intent-filter/category').get(a+'name') == 'android.intent.
 assert launcher.get(a+'label') == app.get(a+'label') and launcher.get(a+'icon') == app.get(a+'icon')
 assert not any(x.get(a+'name')=='android.permission.QUERY_ALL_PACKAGES' for x in m.findall('uses-permission'))
 for x in (root/'android/res').rglob('*.xml'): ET.parse(x)
-assert '2.7.2' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
+assert '2.7.3' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
 templates=root/'docs'/'cdn'
 client=json.loads((templates/'client-outbound.template.json').read_text(encoding='utf8'))
 origin=json.loads((templates/'kr-inbound.template.json').read_text(encoding='utf8'))
@@ -50,7 +50,7 @@ assert client['tls']['enabled'] and not client['tls'].get('insecure')
 assert origin['tls']['enabled'] and origin['tls']['alpn']==['h2']
 assert (root/'vendor/sb-cdn/src/enc.rs').is_file()
 assert (root/'android/src/net/sbx/rust/LinkFamily.java').is_file()
-assert 'sb-rust R2.7.2' in (root/'Push-R2.ps1').read_text(encoding='utf8')
+assert 'sb-rust R2.7.3' in (root/'Push-R2.ps1').read_text(encoding='utf8')
 hop=json.loads((root/'examples/hy2-hop.json').read_text(encoding='utf8'))['outbounds'][1]
 assert hop['type']=='hysteria2' and 'server_port' not in hop
 assert hop['server_ports']==['30000:40000'] and hop['hop_interval']=='45s'
@@ -59,8 +59,8 @@ apk=(root/'scripts/android.sh').read_text(encoding='utf8')
 assert 'Cargo.toml' in apk and '--version-name "$display"' in apk and "versionName='$display'" in apk
 assert 'getPackageInfo(getPackageName(),0).versionName' in (root/'android/src/net/sbx/rust/Main.java').read_text('utf8')
 ci=(root/'.github/workflows/rust-r2.yml').read_text(encoding='utf8')
-assert ci.count('sb-rust-R272-lock')==4 and 'sb-rust-R270-lock' not in ci
-for script in ('mux_loopback.py','auto_loopback.py','repair_loopback.py','fec_loopback.py','hy2_hop.py','linux_hy2_nft.py','window_rtt.py','linux_lan_dns.py',
+assert ci.count('sb-rust-R273-lock')==4 and 'sb-rust-R270-lock' not in ci
+for script in ('node_ipv6.py','elastic_loopback.py','mux_loopback.py','auto_loopback.py','repair_loopback.py','fec_loopback.py','hy2_hop.py','linux_hy2_nft.py','window_rtt.py','linux_lan_dns.py',
                'dns_rules.py','dns_concurrent.py','dns_transport.py',
                'dns_deadline.py','linux_reply.py','sniff_records.py'):
     assert (root/'scripts'/script).is_file() and script in ci
@@ -88,7 +88,7 @@ assert 'NET_CAPABILITY_NOT_VPN' in (mobile/'Monitor.java').read_text(encoding='u
 families=(root/'vendor/clash-lib/src/proxy/utils/family_race.rs').read_text(encoding='utf-8')
 assert 'pub(crate) async fn sequential<' in families and 'tokio::select!' not in families
 assert (root/'tests/ipv6_order.rs').is_file() and (root/'docs/R2.6.4.md').is_file()
-assert any(p['name']=='sb-rust' and p['version']=='2.7.2'
+assert any(p['name']=='sb-rust' and p['version']=='2.7.3'
            for p in tomllib.loads((root/'Cargo.lock').read_text(encoding='utf8'))['package'])
 for file in ('relay.rs','window.rs'):
     assert (root/'vendor/sb-h2/src'/file).is_file()
@@ -100,7 +100,7 @@ for term in ('type route hook output', 'ct direction reply', 'oifname @active_tu
              'meta mark 0', 'meta mark set {mark:#x}', 'timeout {LEASE_SECONDS}'):
     assert term in reply, term
 assert all(term not in reply for term in ('ct mark set', 'dport ', 'sport ', 'hook input', 'hook forward'))
-assert '-p watfaq-netstack' in ci and 'SB-Rust 2.7.2 (' in ci
+assert '-p watfaq-netstack' in ci and 'SB-Rust 2.7.3 (' in ci
 assert 'conf.tun.so_mark.map(u32::from)' in (root/'src/lib.rs').read_text('utf8')
 assert 'sudo unshare --net python3 -B scripts/linux_reply.py' in ci
 assert 'platforms;android-36' in ci and 'platforms/android-36/android.jar' in apk
@@ -108,7 +108,7 @@ assert 'HotspotPolicyTest' in apk and 'updateHotspot' in exported
 assert 'scripts/mixed_smoke.py' in ci
 assert 'hotspotStats' in exported and (root/'scripts/Test-Hotspot.ps1').is_file()
 assert (root/'docs/R2.7.1.md').is_file()
-assert (root/'docs/R2.7.2.md').is_file()
+assert (root/'docs/R2.7.3.md').is_file()
 assert (root/'scripts/repair_compare.py').is_file()
 assert (root/'vendor/sb-h2/src/fec/repair.rs').is_file()
 assert ci.index('cargo check --locked --release --bin sb-rust') < ci.index('cargo build --release --locked --bin sb-rust')
@@ -136,4 +136,4 @@ for term in ('cfg!(windows), server_socket_addr', 'mtu_budget::configure(', 'mtu
 h2=(root/'vendor/sb-h2/src/lib.rs').read_text('utf8')
 assert 'lease.observe(' in h2 and 'monitor.quiet_gap(' in h2
 assert 'SB-XHTTP active RTT' in h2 and 'SB-XHTTP active RTT' in (root/'scripts/window_rtt.py').read_text('utf8')
-print('R2.7.2 source audit passed')
+print('R2.7.3 source audit passed')

@@ -42,3 +42,4 @@ sw.js
 yacd-128.png
 yacd-64.png
 yacd.ico
+sb-transport.js

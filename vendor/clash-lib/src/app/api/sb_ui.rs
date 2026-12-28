@@ -147,7 +147,7 @@ async fn serve(root: Option<&PathBuf>, name: &str, h: &HeaderMap) -> Response {
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
-    let body = if let Some(root) = root {
+    let body = if let Some(root) = root.filter(|_| name != "sb-transport.js") {
         let file = root.clone();
         let rel = name.to_owned();
         let Ok(Some(data)) = tokio::task::spawn_blocking(move || {
@@ -162,7 +162,27 @@ async fn serve(root: Option<&PathBuf>, name: &str, h: &HeaderMap) -> Response {
         else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        Body::from(data)
+        // A previously unpacked stock Yacd directory should also expose
+        // the built-in pane. Never rewrite arbitrary third-party dashboards.
+        if name == "index.html"
+            && let Ok(html) = std::str::from_utf8(&data)
+            && html.contains("assets/index.171f553a.js")
+            && !html.contains("sb-transport.js")
+        {
+            Body::from(html.replacen(
+                "</body>",
+                r#"<script defer src="./sb-transport.js"></script></body>"#,
+                1,
+            ))
+        } else if name == "sw.js"
+            && std::str::from_utf8(&data).is_ok_and(|s| {
+                s.contains(r#""9dd8ab0bc2fc2755808bb2b17df93ead","url":"index.html""#)
+            })
+        {
+            Body::from(&include_bytes!("../../../../../yacd/sw.js")[..])
+        } else {
+            Body::from(data)
+        }
     } else {
         let Some((compressed, n)) = embedded(name) else {
             return StatusCode::NOT_FOUND.into_response();

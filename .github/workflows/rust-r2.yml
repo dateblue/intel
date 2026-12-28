@@ -1,4 +1,4 @@
-name: sb-rust R2.7.2
+name: sb-rust R2.7.3
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.7.2 dependencies once
+    name: Lock R2.7.3 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -33,7 +33,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R272-lock
+          name: sb-rust-R273-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -73,7 +73,7 @@ jobs:
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R272-lock
+          name: sb-rust-R273-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -97,7 +97,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
-          "$exe" version | grep -F "SB-Rust 2.7.2 ("
+          "$exe" version | grep -F "SB-Rust 2.7.3 ("
           "$exe" check -c examples/client.json
           "$exe" check -c examples/hy2-hop.json
           "$exe" check -c examples/vision-client.json
@@ -126,6 +126,8 @@ jobs:
           python3 -B scripts/fec_loopback.py ./dist/sb-rust
           python3 -B scripts/mux_loopback.py ./dist/sb-rust
           python3 -B scripts/auto_loopback.py ./dist/sb-rust
+          python3 -B scripts/elastic_loopback.py ./dist/sb-rust
+          python3 -B scripts/node_ipv6.py ./dist/sb-rust --recover
           python3 -B scripts/repair_loopback.py ./dist/sb-rust
           python3 -B scripts/mixed_smoke.py ./dist/sb-rust
           python3 -B scripts/hy2_hop.py ./dist/sb-rust
@@ -185,7 +187,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R272-lock
+          name: sb-rust-R273-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -209,7 +211,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sb-rust-R272-lock
+          name: sb-rust-R273-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

@@ -33,6 +33,11 @@ pub fn matches_auto(headers: &HeaderMap, enabled: bool) -> bool {
     matches_mode(headers, AUTO_HEADER, AUTO_MODE, enabled)
 }
 
+pub const ELASTIC_HEADER:&str="x-sbxhttp-elastic";
+pub const ELASTIC_MODE:&str="xor-v1";
+pub fn matches_elastic(headers:&HeaderMap,enabled:bool)->bool{
+    matches_mode(headers,ELASTIC_HEADER,ELASTIC_MODE,enabled)
+}
 pub const GAP_HEADER: &str = "x-sbxhttp-gap";
 pub const GAP_MODE: &str = "feedback-v1";
 pub fn matches_gap(headers: &HeaderMap, enabled: bool) -> bool {

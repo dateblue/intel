@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tracing::debug;
 use wind_core::{
-    AppContext, FlowContext, Outbound,
+    FlowContext, Outbound,
     hooks::Protocol,
     rule::NetworkType,
     udp::{UdpPacket as WindUdpPacket, UdpStream as WindUdpStream},
@@ -19,7 +19,7 @@ use crate::{
 /// Clash-side handle for one Wind-owned TUIC UDP association.
 pub(super) fn new_datagram(
     outbound: Arc<TuicOutbound>,
-    ctx: Arc<AppContext>,
+    lease: Arc<super::WorkerLease>,
     sess: &Session,
 ) -> ChannelDatagram<WindUdpPacket, WindUdpPacket> {
     let (send_tx, send_rx) = tokio::sync::mpsc::channel(32);
@@ -39,7 +39,9 @@ pub(super) fn new_datagram(
         inbound_type: None,
     };
 
+    let ctx = lease.0.clone();
     ctx.tasks.spawn(async move {
+        let _lease = lease;
         if let Err(err) = outbound.handle_udp(flow, stream).await {
             debug!("TUIC UDP session ended: {err}");
         }

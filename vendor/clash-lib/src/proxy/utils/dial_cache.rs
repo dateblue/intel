@@ -25,7 +25,7 @@ fn binding_key(iface: Option<&OutboundInterface>) -> BindingKey {
 /// One connection per outbound interface. Callers that need the same one share
 /// a dial, and its failure. No lock is held while dialing.
 pub struct DialCache<T, E = String> {
-    conns: Mutex<PerBinding<(u64,T)>>,
+    conns: Mutex<PerBinding<(u64, T, tokio::time::Instant)>>,
     dials: SingleFlight<(u64, BindingKey), Result<T, E>>,
 }
 
@@ -39,15 +39,16 @@ impl<T, E> Default for DialCache<T, E> {
 }
 
 impl<T: Clone, E: Clone> DialCache<T, E> {
-    fn lock(&self) -> MutexGuard<'_, PerBinding<(u64,T)>> {
+    fn lock(&self) -> MutexGuard<'_, PerBinding<(u64, T, tokio::time::Instant)>> {
         self.conns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The last connection through `iface`, which may be dead by now.
     pub fn get(&self, iface: Option<&OutboundInterface>) -> Option<T> {
-        self.lock().get(iface)
-            .filter(|(epoch,_)| *epoch == super::quic_dial::epoch())
-            .map(|(_,value)| value.clone())
+        self.lock()
+            .get(iface)
+            .filter(|(epoch, _, _)| *epoch == super::quic_dial::epoch())
+            .map(|(_, value, _)| value.clone())
     }
 
     /// Returns the live connection through `iface`, or else joins the dial in
@@ -64,29 +65,68 @@ impl<T: Clone, E: Clone> DialCache<T, E> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
+        self.get_or_prefer(iface, is_alive, retire, |_| false, |_| dial())
+            .await
+    }
+
+    // A successful IPv4 fallback remains usable while existing streams drain.
+    // On the first new request after the cooldown recheck just IPv6, once per
+    // binding. No backup socket or background work during the cooldown.
+    pub(crate) async fn get_or_prefer<F, Fut>(
+        &self,
+        iface: Option<&OutboundInterface>,
+        is_alive: impl Fn(&T) -> bool,
+        retire: impl Fn(T),
+        fallback: impl Fn(&T) -> bool,
+        dial: F,
+    ) -> Result<T, E>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let stamp = super::quic_dial::epoch();
-        let live = || self.get(iface).filter(|c| is_alive(c));
-        if let Some(c) = live() {
+        let live = || {
+            let (generation, c, at) = self.lock().get(iface)?.clone();
+            if generation != stamp || !is_alive(&c) {
+                return None;
+            }
+            let due = at.elapsed() >= std::time::Duration::from_secs(60) && fallback(&c);
+            Some((c, due))
+        };
+        if let Some((c, false)) = live() {
             return Ok(c);
         }
         self.dials
             .work((stamp, binding_key(iface)), || async {
-                // A dial that finished just before this one started may have
-                // cached a connection already.
-                if let Some(c) = live() {
-                    return Ok(c);
-                }
-                let value = dial().await?;
+                let old = match live() {
+                    Some((c, false)) => return Ok(c),
+                    Some((c, true)) => Some(c),
+                    None => None,
+                };
+                let refresh = old.is_some();
+                let value = match dial(refresh).await {
+                    Ok(c) => c,
+                    Err(e) => match old {
+                        Some(c) if stamp == super::quic_dial::epoch() && is_alive(&c) => c,
+                        _ => return Err(e),
+                    },
+                };
                 let retired = {
                     let mut cache = self.lock();
                     if stamp == super::quic_dial::epoch() {
-                        cache.insert(iface.cloned(), (stamp,value.clone()))
+                        cache.insert(
+                            iface.cloned(),
+                            (stamp, value.clone(), tokio::time::Instant::now()),
+                        )
                     } else {
-                        // An old in-flight operation must not overwrite the new cache.
                         Vec::new()
                     }
                 };
-                for (_, old) in retired { retire(old); }
+                for (generation, c, _) in retired {
+                    if !refresh || generation != stamp {
+                        retire(c);
+                    }
+                }
                 Ok(value)
             })
             .await

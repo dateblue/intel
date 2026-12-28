@@ -175,8 +175,21 @@ pub struct Plan {
 }
 impl Plan {
     pub fn node_strategy(&self, tag: &str) -> &str {
-        self.node_strategies.get(tag).map(String::as_str).unwrap_or(&self.strategy)
+        self.node_strategies.get(tag).map(String::as_str).unwrap_or_else(||match self.strategy.as_str(){
+            "ipv4_only"|"ipv6_only"=>&self.strategy,
+            _=>"prefer_ipv6"
+        })
     }
+}
+type TransportLog=std::collections::BTreeMap<String,(u64,&'static str,std::time::Instant)>;
+static TRANSPORT:std::sync::Mutex<TransportLog>=std::sync::Mutex::new(TransportLog::new());
+
+pub(crate) fn transport_stats()->serde_json::Value{
+    let current=crate::proxy::utils::quic_dial::epoch();
+    let sessions:Vec<_>=TRANSPORT.lock().unwrap().iter().filter(|(_,v)|v.0==current)
+        .map(|(tag,(_,family,at))|serde_json::json!({"node":tag,"family":family,"age_s":at.elapsed().as_secs()})).collect();
+    let fec:std::collections::BTreeMap<_,_>=sb_h2::fec::stats::snapshot().into_iter().collect();
+    serde_json::json!({"peers":sessions,"fec":fec})
 }
 pub(crate) fn peer_ready(stamp:u64, tag:&str, addr:std::net::SocketAddr) {
     if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
@@ -184,8 +197,14 @@ pub(crate) fn peer_ready(stamp:u64, tag:&str, addr:std::net::SocketAddr) {
     tracing::debug!(family, "node transport ready");
     #[cfg(target_os="android")]
     crate::dashboard::transport(stamp,tag,addr);
-    #[cfg(not(target_os="android"))]
-    let _=tag;
+    let mut log=TRANSPORT.lock().unwrap();
+    if stamp!=crate::proxy::utils::quic_dial::epoch(){return;}
+    if let Some(value)=log.get_mut(tag){
+        *value=(stamp,family,std::time::Instant::now());
+    }else{
+        if log.len()>=256 && let Some(key)=log.iter().min_by_key(|(_,v)|v.2).map(|(k,_)|k.clone()){log.remove(&key);}
+        log.insert(tag.to_owned(),(stamp,family,std::time::Instant::now()));
+    }
 }
 
 #[cfg(target_os="android")]

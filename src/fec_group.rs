@@ -8,7 +8,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     sync::{Notify, watch},
     time::{Instant, timeout, timeout_at},
 };
@@ -35,7 +34,12 @@ struct Group {
 }
 
 #[derive(Default)]
-pub(super) struct Groups(Mutex<HashMap<Key, Group>>, bool, bool);
+pub(super) struct Groups(
+    Mutex<HashMap<Key, Group>>,
+    bool,
+    bool,
+    Option<Mutex<HashMap<Key, Elastic>>>,
+);
 
 // Only the first arrival removes the entry, including when the surrounding
 // HTTP/2 connection task is cancelled while awaiting a lane or the target.
@@ -55,10 +59,13 @@ enum Role {
 
 impl Groups {
     pub(super) fn adaptive() -> Self {
-        Self(Mutex::default(), true, false)
+        Self(Mutex::default(), true, false, None)
     }
     pub(super) fn feedback() -> Self {
-        Self(Mutex::default(), true, true)
+        Self(Mutex::default(), true, true, None)
+    }
+    pub(super) fn elastic() -> Self {
+        Self(Mutex::default(), true, true, Some(Mutex::default()))
     }
     fn count(&self) -> usize {
         if self.2 { 4 } else { 3 }
@@ -94,6 +101,9 @@ impl Groups {
     ) -> Result<()> {
         ensure!(index < self.count(), "invalid SB-FEC lane");
         ensure!(!host.is_empty() && port != 0, "invalid SB-FEC destination");
+        if let Some(entries) = &self.3 {
+            return elastic_join(entries, key, host, port, index, io).await;
+        }
         let role = {
             let mut groups = self.0.lock().unwrap();
             if let Some(group) = groups.get_mut(&key) {
@@ -163,7 +173,7 @@ impl Groups {
                 c.context("missing SB-FEC lane 2")?,
             ];
             let remote = timeout(sb_h2::DIAL, async {
-                let remote = TcpStream::connect((host.as_str(), port)).await?;
+                let remote = super::egress::tcp(&host, port).await?;
                 remote.set_nodelay(true)?;
                 let [a, b, c] = &mut lanes;
                 if let Some(ctrl) = control.as_mut() {
@@ -197,6 +207,101 @@ impl Groups {
     }
 }
 
+struct Elastic {
+    host: String,
+    port: u16,
+    lanes: [Option<Lane>; 3],
+    ready: Option<tokio::sync::oneshot::Sender<[Lane; 3]>>,
+    finished: watch::Receiver<()>,
+}
+struct LiveGuard<'a>(&'a Mutex<HashMap<Key, Elastic>>, Key);
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        let entry = self.0.lock().unwrap().remove(&self.1);
+        drop(entry);
+    }
+}
+// Only a registered primary may dial a target. Every secondary must match
+// its listener, user, ticket, exact target and one unused lane number.
+async fn elastic_join(
+    entries: &Mutex<HashMap<Key, Elastic>>,
+    key: Key,
+    host: String,
+    port: u16,
+    index: usize,
+    mut io: Lane,
+) -> Result<()> {
+    if index != 0 {
+        let mut finished = {
+            let mut entries = entries.lock().unwrap();
+            let g = entries.get_mut(&key).context("unknown live ticket")?;
+            ensure!(
+                host == g.host
+                    && port == g.port
+                    && g.ready.is_some()
+                    && g.lanes[index - 1].is_none(),
+                "invalid live attachment"
+            );
+            g.lanes[index - 1] = Some(io);
+            if g.lanes.iter().all(Option::is_some) {
+                let lanes = std::mem::take(&mut g.lanes).map(Option::unwrap);
+                ensure!(
+                    g.ready.take().unwrap().send(lanes).is_ok(),
+                    "live primary closed"
+                );
+            }
+            g.finished.clone()
+        };
+        return finished.changed().await.context("live primary stopped");
+    }
+    let (done, finished) = watch::channel(());
+    let (ready, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut map = entries.lock().unwrap();
+        ensure!(
+            map.len() < 1024 && !map.contains_key(&key),
+            "duplicate ticket or live session limit"
+        );
+        map.insert(
+            key,
+            Elastic {
+                host: host.clone(),
+                port,
+                ready: Some(ready),
+                finished,
+                lanes: Default::default(),
+            },
+        );
+    }
+    let _guard = LiveGuard(entries, key);
+    let remote = timeout(sb_h2::DIAL, async {
+        let stream = super::egress::tcp(&host, port).await?;
+        stream.set_nodelay(true)?;
+        ack(&mut io).await?;
+        Ok::<_, std::io::Error>(stream)
+    })
+    .await??;
+    let attach = async move {
+        let mut lanes = rx
+            .await
+            .map_err(|_| std::io::Error::other("live primary closed"))?;
+        timeout(JOIN_TIMEOUT, async {
+            let [b, c, control] = &mut lanes;
+            tokio::try_join!(ack(b), ack(c), ack(control))?;
+            if control.read_u8().await? != 0x73 {
+                return Err(std::io::Error::other("missing live commit"));
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        Ok(lanes)
+    };
+    let bits = Arc::new(std::sync::atomic::AtomicU8::new(sb_h2::fec::WIDE));
+    sb_h2::fec::run_elastic(io, remote, true, bits, attach).await?;
+    let _ = done.send(());
+    Ok(())
+}
+
 async fn ack(wire: &mut Lane) -> std::io::Result<()> {
     wire.write_all(&[0xa7]).await?;
     wire.flush().await
@@ -213,6 +318,32 @@ mod tests {
 
     const USER: Uuid = Uuid::from_u128(1);
     const HOST: &str = "127.0.0.1";
+
+    #[tokio::test]
+    async fn elastic_unknown_ticket_or_bad_lane_cannot_dial() {
+        let groups = Groups::elastic();
+        let target = TcpListener::bind((HOST, 0)).await.unwrap();
+        for i in [1, 2, 3, 4] {
+            let (_c, s) = pair(i).await;
+            assert!(
+                groups
+                    .join(
+                        USER,
+                        HOST.to_owned(),
+                        target.local_addr().unwrap().port(),
+                        s
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            timeout(Duration::from_millis(25), target.accept())
+                .await
+                .is_err()
+        );
+        assert!(groups.3.as_ref().unwrap().lock().unwrap().is_empty());
+    }
 
     async fn pair(index: u8) -> (DuplexStream, DuplexStream) {
         let (mut client, server) = duplex(1024);

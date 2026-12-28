@@ -1,16 +1,16 @@
-# sb-rust R2.7.2 · SB-XHTTP 自适应纠错与连接调度
+# sb-rust R2.7.3 · SB-XHTTP 已有连接动态纠错
 
-R2.7.2 在三路自适应模式中加入双向反馈和按需补发，复用已有的校验 TCP。连接池支持并行打开业务流、根据负载扩组、分开调度大流与短请求，并为 UDP 转发使用独立的连接池。HY2 和 TUIC 保持原实现。
+在 SB-XHTTP direct 双端的 `transport` 中保留 `"fec": "auto"` 即可。单路启动的 TCP 业务可以在传输中加路。辅助通道先补回短时停顿前尚未交付的数据，再为后续数据提供 2+1 纠错。链路恢复或出现共同排队时，后续数据可以退回主路，保留已建立的辅助通道。固定纠错和纯 XMUX 继续可用。
 
-在 SB-XHTTP direct 的客户端出站和服务端入站的 `transport` 中都设 `"fec": "auto"` 即启用复用与自适应纠错。先更新服务端。健康时一组最多 8 个业务共享一条 TCP，遇到明显的单路停顿，新业务可共用三条独立 TCP。已有业务的通道数不变。开启 `"xmux": true` 可以单独复用，也可和固定 `"fec": "xor-2+1"` 一起用。
+节点域名默认 IPv6 优先，HY2 和 TUIC 的 IPv4 回退连接支持按需复查 IPv6。Yacd 新增“链路 · FEC”，可区分客户端连节点的地址族和网站看到的出口。
 
-[R2.7.2 配置、验证和回退](docs/R2.7.2.md) · [R2.7.1 基础算法](docs/R2.7.1.md) · [客户端示例](examples/auto-client.json) · [服务端示例](examples/auto-server.json) · [原版固定纠错](docs/R2.7.0.md)
+[R2.7.3 机制、边界与实测](docs/R2.7.3.md) · [R2.7.2 配置、验证和回退](docs/R2.7.2.md) · [R2.7.1 基础算法](docs/R2.7.1.md) · [客户端示例](examples/auto-client.json) · [服务端示例](examples/auto-server.json) · [原版固定纠错](docs/R2.7.0.md)
 
 未启用新选项时保留原有连接方式。继续沿用 Windows IPv6 UDP 限长、IPv6 优先、HY2 拥塞控制和 TUN 的 DNS 保留队列。Linux 选默认出口时先排除本实例接收流量的 TUN，再按路由优先级选择。
 
 ## 沿用的 [R2.6.5 双栈策略](docs/R2.6.5.md)
 
-双栈下，`prefer_ipv6` 和 `auto` 依次尝试 IPv6、IPv4。IPv6 仍在解析、建连或握手时，客户端不会同时发起 IPv4 连接。只有首选地址不可用、连接失败或超时才会回退。已确认的 IPv4 单栈网络直接用 IPv4。
+双栈下，`prefer_ipv6` 和 `auto` 依次尝试 IPv6、IPv4。IPv6 仍在解析、建连或握手时，客户端不会同时发起 IPv4 连接。只有首选地址不可用、连接失败或超时才会回退。新建节点连接不会仅凭旧的接口状态跳过 AAAA。指定 IPv4 字面地址、`prefer_ipv4` 或单栈策略时遵循显式选择。
 
 ## 沿用的热点共享功能
 
@@ -63,7 +63,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R272-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R273-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

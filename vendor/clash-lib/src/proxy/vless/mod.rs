@@ -41,7 +41,7 @@ pub struct HandlerOptions {
 }
 
 pub struct Handler {
-    opts: HandlerOptions,
+    opts: Arc<HandlerOptions>,
     cdn: Option<Box<cdn::Route>>,
     direct_peers: crate::proxy::utils::peer::DirectPeers,
     mux: xmux::Pool,
@@ -118,6 +118,9 @@ impl Handler {
         connector.connect_stream(resolver.clone(),&ip,addr.port(),sess.iface.as_ref(),sess.so_mark).await
     }
     pub fn new(opts: HandlerOptions) -> Self {
+        Self::from_shared(Arc::new(opts))
+    }
+    fn from_shared(opts: Arc<HandlerOptions>)->Self {
         Self {
             opts,
             cdn: None,

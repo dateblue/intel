@@ -18,12 +18,7 @@ pub struct ServerAddr {
 }
 
 impl ServerAddr {
-    pub fn new(
-        domain: String,
-        port: u16,
-        ip: Option<IpAddr>,
-        sni: Option<String>,
-    ) -> Self {
+    pub fn new(domain: String, port: u16, ip: Option<IpAddr>, sni: Option<String>) -> Self {
         Self {
             domain,
             port,
@@ -36,23 +31,31 @@ impl ServerAddr {
         self.sni.as_deref().unwrap_or(&self.domain)
     }
 
-    pub async fn same_family(&self, resolver:&ThreadSafeDNSResolver, peer:SocketAddr) -> Result<SocketAddr> {
-        if self.ip.is_some() || self.domain.trim_matches(&['[',']'][..]).parse::<IpAddr>().is_ok() {
-            return Ok(peer)
-        }
-        let node=proxy_server_resolver(resolver);
-        let ip=if peer.is_ipv4() {
-            node.resolve_v4(&self.domain,false).await?.map(IpAddr::V4)
-        } else {
-            node.resolve_v6(&self.domain,false).await?.map(IpAddr::V6)
-        }.ok_or_else(||anyhow!("TUIC peer family no longer available"))?;
-        Ok(SocketAddr::new(ip,self.port))
-    }
-
-    pub async fn resolve(
+    pub async fn same_family(
         &self,
         resolver: &ThreadSafeDNSResolver,
+        peer: SocketAddr,
     ) -> Result<SocketAddr> {
+        if self.ip.is_some()
+            || self
+                .domain
+                .trim_matches(&['[', ']'][..])
+                .parse::<IpAddr>()
+                .is_ok()
+        {
+            return Ok(peer);
+        }
+        let node = proxy_server_resolver(resolver);
+        let ip = node
+            .family_ips(&self.domain, peer.is_ipv6(), true)
+            .await?
+            .into_iter()
+            .find(|a| a.is_ipv6() == peer.is_ipv6())
+            .ok_or_else(|| anyhow!("TUIC peer family no longer available"))?;
+        Ok(SocketAddr::new(ip, self.port))
+    }
+
+    pub async fn resolve(&self, resolver: &ThreadSafeDNSResolver) -> Result<SocketAddr> {
         let ip = if let Some(ip) = self.ip {
             ip
         } else if let Ok(ip) = self
@@ -66,9 +69,7 @@ impl ServerAddr {
             proxy_server_resolver(resolver)
                 .resolve(&self.domain, false)
                 .await?
-                .ok_or_else(|| {
-                    anyhow!("TUIC server resolution returned no address")
-                })?
+                .ok_or_else(|| anyhow!("TUIC server resolution returned no address"))?
         };
         Ok(SocketAddr::new(ip, self.port))
     }
@@ -114,18 +115,14 @@ impl From<&str> for CongestionControl {
     fn from(s: &str) -> Self {
         if s.eq_ignore_ascii_case("cubic") {
             Self::Cubic
-        } else if s.eq_ignore_ascii_case("new_reno")
-            || s.eq_ignore_ascii_case("newreno")
-        {
+        } else if s.eq_ignore_ascii_case("new_reno") || s.eq_ignore_ascii_case("newreno") {
             Self::NewReno
         } else if s.eq_ignore_ascii_case("bbr") {
             Self::Bbr
         } else if s.eq_ignore_ascii_case("bbr3") {
             Self::Bbr3
         } else {
-            tracing::warn!(
-                "Unknown congestion controller {s}. Use default controller"
-            );
+            tracing::warn!("Unknown congestion controller {s}. Use default controller");
             Self::default()
         }
     }

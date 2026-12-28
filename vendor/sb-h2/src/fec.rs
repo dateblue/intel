@@ -10,6 +10,9 @@ use std::{
     time::Duration,
 };
 mod adaptive;
+mod elastic;
+pub mod stats;
+pub use elastic::{WIDE, run_elastic};
 mod repair;
 pub use adaptive::LATE_REPAIR;
 use tokio::{
@@ -80,11 +83,11 @@ fn encode_lane(seq: u64, data: &[u8], lane: usize) -> Vec<u8> {
 // Offer every frame to all three writers. A full lane may miss this
 // stripe, but *two* distinct lanes must take it before we read more.
 // FIN goes to all three, even if one is temporarily lagging behind.
-async fn publish(tx: &[Sender<Vec<u8>>; 3], seq: u64, data: &[u8]) -> io::Result<()> {
+async fn publish(tx: &[Sender<bytes::Bytes>; 3], seq: u64, data: &[u8]) -> io::Result<()> {
     let mut pending = [None, None, None];
     let mut accepted = 0;
     for (i, frame) in encode(seq, data).into_iter().enumerate() {
-        match tx[i].try_send(frame) {
+        match tx[i].try_send(frame.into()) {
             Ok(()) => accepted += 1,
             Err(mpsc::error::TrySendError::Full(f)) => pending[i] = Some(f),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(lost_writer()),
@@ -106,7 +109,7 @@ async fn publish(tx: &[Sender<Vec<u8>>; 3], seq: u64, data: &[u8]) -> io::Result
 
 async fn split_input<R: AsyncRead + Unpin>(
     mut app: R,
-    tx: [Sender<Vec<u8>>; 3],
+    tx: [Sender<bytes::Bytes>; 3],
     policy: Option<adaptive::Policy>,
 ) -> io::Result<()> {
     if let Some(policy) = policy {
@@ -126,7 +129,7 @@ async fn split_input<R: AsyncRead + Unpin>(
 
 async fn write_lane<W: AsyncWrite + Unpin>(
     mut wire: W,
-    mut rx: Receiver<Vec<u8>>,
+    mut rx: Receiver<bytes::Bytes>,
     server: bool,
 ) -> io::Result<()> {
     while let Some(frame) = rx.recv().await {
@@ -136,6 +139,7 @@ async fn write_lane<W: AsyncWrite + Unpin>(
         })
         .await
         .map_err(expired)??;
+        stats::wire(&frame);
     }
     // The server's write half must outlive its FIN to send the final
     // receipt, including when its application was the first to close.
@@ -146,6 +150,8 @@ async fn write_lane<W: AsyncWrite + Unpin>(
 }
 
 struct Piece {
+    whole: bool,
+    catchup: bool,
     arrived: Option<tokio::time::Instant>,
     seq: u64,
     len: usize,
@@ -157,6 +163,7 @@ async fn read_lane<R: AsyncRead + Unpin>(
     lane: u8,
     tx: Sender<Piece>,
     observe: bool,
+    elastic: bool,
 ) -> io::Result<()> {
     let mut header = [0; HEADER];
     let mut previous = None;
@@ -168,17 +175,22 @@ async fn read_lane<R: AsyncRead + Unpin>(
         }
         let piece = timeout(STALL, async {
             wire.read_exact(&mut header[1..]).await?;
-            if header[..2] != [b'F', 0x10 | lane] {
+            let whole = elastic && lane == 0 && header[..2] == [b'S', 0x10];
+            let catchup = elastic && lane != 0 && header[..2] == [b'R', 0x10 | lane];
+            if !whole && !catchup && header[..2] != [b'F', 0x10 | lane] {
                 return Err(invalid("SB-FEC wrong lane or version"));
             }
             let seq = u64::from_be_bytes(header[2..10].try_into().unwrap());
             let len = u16::from_be_bytes([header[10], header[11]]) as usize;
-            if len > STRIPE || previous.is_some_and(|p| p >= seq) {
+            if (elastic && !whole && len == 0) || len > STRIPE || previous.is_some_and(|p| p >= seq)
+            {
                 return Err(invalid("SB-FEC invalid length or lane order"));
             }
-            let mut data = vec![0; len.div_ceil(2)];
+            let mut data = vec![0; if whole { len } else { len.div_ceil(2) }];
             wire.read_exact(&mut data).await?;
             Ok(Piece {
+                whole,
+                catchup,
                 seq,
                 len,
                 data,
@@ -189,7 +201,13 @@ async fn read_lane<R: AsyncRead + Unpin>(
         .map_err(expired)??;
         previous = Some(piece.seq);
         let fin = piece.len == 0;
-        tx.send(piece).await.map_err(|_| lost_writer())?;
+        if tx.send(piece).await.is_err() {
+            // A late redundant frame may outlive the primary FIN.
+            if elastic && lane != 0 {
+                return Ok(());
+            }
+            return Err(lost_writer());
+        }
         if fin {
             return Ok(());
         }
@@ -223,9 +241,9 @@ async fn assemble<W: AsyncWrite + Unpin>(
     mut feedback: adaptive::Feedback,
     mut rescue: Option<repair::Receiver>,
 ) -> io::Result<()> {
-    // TCP preserves each lane's order. At most one lane can be ahead of
-    // the next required stripe, because each stripe went to at least two.
-    // Stop reading that lane until the others catch up. No unbounded map.
+    // Hold one head per lane. In elastic mode BOTH secondary lanes may
+    // overtake a whole primary frame at a mode boundary. Never read past
+    // an occupied head, and never emit a frame across a sequence gap.
     let mut head: [Option<Piece>; 3] = [None, None, None];
     let mut next = 0;
     let mut stripe_deadline = None;
@@ -233,8 +251,19 @@ async fn assemble<W: AsyncWrite + Unpin>(
     let mut trace = std::env::var_os("SB_TEST_TRACE").is_some();
     let mut gap_trace = trace;
     loop {
+        let ready = if head[0].as_ref().is_some_and(|p| p.whole && p.seq == next) {
+            head[0].take()
+        } else {
+            None
+        };
+        if head.iter().all(Option::is_some) {
+            return Err(invalid("SB-FEC impossible sequence"));
+        }
         let [a, b, c] = &mut rx;
         let receive = async {
+            if ready.is_some() {
+                return (0, ready);
+            }
             tokio::select! {
                 x = a.recv(), if head[0].is_none() => (0, x),
                 x = b.recv(), if head[1].is_none() => (1, x),
@@ -256,6 +285,7 @@ async fn assemble<W: AsyncWrite + Unpin>(
                     biased;
                     received = receive => received,
                     p = ctrl.recover(next, due) => {
+                        stats::gap();
                         if gap_trace {
                             eprintln!("SB-FEC gap filled seq={next}");
                             gap_trace = false;
@@ -295,10 +325,39 @@ async fn assemble<W: AsyncWrite + Unpin>(
             continue; // redundant or late, already delivered
         }
         if p.seq > next {
-            if head.iter().flatten().any(|x| x.seq > next) {
+            if !feedback.elastic && head.iter().flatten().any(|x| x.seq > next) {
                 return Err(invalid("SB-FEC missing stripe"));
             }
             head[i] = Some(p);
+            continue;
+        }
+        if p.whole {
+            // The original can win with just one rescue piece pending.
+            for h in &mut head[1..] {
+                if h.as_ref()
+                    .is_some_and(|x| x.seq == next && x.catchup && x.len == p.len)
+                {
+                    *h = None;
+                }
+            }
+            if head.iter().flatten().any(|x| x.seq == next || p.len == 0) {
+                return Err(invalid("SB-FEC mixed whole frame or data past FIN"));
+            }
+            if p.len == 0 {
+                return timeout(STALL, app.shutdown()).await.map_err(expired)?;
+            }
+            timeout(STALL, async {
+                app.write_all(&p.data).await?;
+                app.flush().await
+            })
+            .await
+            .map_err(expired)??;
+            stripe_deadline = None;
+            gap_at = None;
+            next = advance(next)?;
+            if let Some(c) = rescue.as_mut() {
+                c.progress(next, true);
+            }
             continue;
         }
         let Some(j) = head
@@ -309,7 +368,7 @@ async fn assemble<W: AsyncWrite + Unpin>(
             continue;
         };
         let other = head[j].take().unwrap();
-        if p.len != other.len {
+        if p.len != other.len || p.catchup != other.catchup {
             return Err(invalid("SB-FEC inconsistent lengths"));
         }
         let missing = 3 - i - j;
@@ -350,6 +409,15 @@ async fn assemble<W: AsyncWrite + Unpin>(
         })
         .await
         .map_err(expired)??;
+        if p.catchup {
+            stats::rescued(len);
+            if trace || std::env::var_os("SB_TEST_TRACE").is_some() {
+                eprintln!("SB-FEC solo rescued seq={next} bytes={len}");
+            }
+        }
+        if missing != 2 {
+            stats::reconstructed(len);
+        }
         feedback.delivered(missing, next, len);
         stripe_deadline = None;
         gap_at = None;
@@ -388,9 +456,9 @@ where
         write_lane(w0, q0, server),
         write_lane(w1, q1, server),
         write_lane(w2, q2, server),
-        read_lane(r0, 0, u0, observe),
-        read_lane(r1, 1, u1, observe),
-        read_lane(r2, 2, u2, observe),
+        read_lane(r0, 0, u0, observe, false),
+        read_lane(r1, 1, u1, observe, false),
+        read_lane(r2, 2, u2, observe, false),
         assemble(output, [p0, p1, p2], automatic, feedback, rescue)
     )?;
     Ok(())
@@ -505,9 +573,19 @@ where
     if std::env::var_os("SB_TEST_TRACE").is_some() {
         eprintln!("SB-FEC feedback active");
     }
+    let control = pump.run(control);
+    tokio::pin!(control);
     tokio::select! {
-        r = &mut core => r,
-        done = pump.run(control) => {
+        r = &mut core => {
+            // A local FIN and a queued receipt do not prove that the client
+            // has filled its last sparse hole. Keep servicing late ASK until
+            // the client closes the side stream, at most one cache lifetime.
+            if server && r.is_ok(){
+                let _=timeout(repair::TTL,&mut control).await;
+            }
+            r
+        },
+        done = &mut control => {
             if done.is_err() && std::env::var_os("SB_TEST_TRACE").is_some() {
                 eprintln!("SB-FEC feedback unavailable");
             }
