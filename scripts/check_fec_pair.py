@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                     (server, "inbounds", "PrivateKey", "private_key")]:
         obj = json.loads(Path(file).read_text(encoding="utf8"))
         node = obj[side][0]
-        assert node["transport"]["fec"] == "xor-2+1"
+        assert node["transport"]["fec"] == ("auto" if Path(client).name.startswith("auto-") else "xor-2+1")
         node["tls"]["reality"][field] = keys[name]
         cfg = Path(tmp) / Path(file).name
         cfg.write_text(json.dumps(obj), encoding="utf8")

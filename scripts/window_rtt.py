@@ -145,7 +145,7 @@ def listener(stack, handler, **settings):
     return s.server_address[1]
 
 
-def trial(exe, rtt, window, expected, change=False):
+def trial(exe, rtt, window, expected, change=False, mux=False):
     step = threading.Event() if change else None
     with contextlib.ExitStack() as st:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -169,6 +169,8 @@ def trial(exe, rtt, window, expected, change=False):
         short = secrets.token_hex(8)
         for node in (inbound, outbound):
             node["transport"].update(vision_inner_tls=True, direct_receive_window=window)
+            if mux:
+                node["transport"].update(xmux=True)
             node["tls"]["server_name"] = "localhost"
         inbound["tls"]["reality"].update(private_key=keys["PrivateKey"],
             short_id=[short], handshake=dict(server=lb.H, server_port=cover))
@@ -212,7 +214,7 @@ def trial(exe, rtt, window, expected, change=False):
                        if "SB-XHTTP rx window " in line]
             samples = [int(line.split("SB-XHTTP active RTT ", 1)[1].split()[0])
                        for line in log.splitlines() if "SB-XHTTP active RTT " in line]
-            if window or name == "origin":
+            if (window and not mux) or name == "origin":
                 assert not samples, "unexpected active PING sampling"
             if name == "client" and change:
                 print("Active H2 RTT samples in ms", samples, flush=True)
@@ -222,7 +224,7 @@ def trial(exe, rtt, window, expected, change=False):
                 assert not applied, "fixed receive window changed"
             observed.append(",".join(applied) or "initial")
         label = f"{rtt}->400" if change else str(rtt)
-        print(f"RTT={label}ms mode={'fixed4' if window else 'auto'} "
+        print(f"RTT={label}ms xmux={mux} mode={'fixed4' if window else 'auto'} "
               f"up={8*SIZE/(ack-start)/1e6:.1f} down={8*SIZE/(finish-ack)/1e6:.1f} Mbps "
               f"applied bytes (server/client)={' / '.join(observed)} SHA256=OK", flush=True)
 
@@ -239,6 +241,8 @@ def main():
             for window in (4 * MIB, 0):
                 trial(exe, rtt, window, expected.digest())
         trial(exe, 50, 0, expected.digest(), change=True)
+        for window in (4 * MIB, 0):
+            trial(exe, 150, window, expected.digest(), mux=True)
 
 
 if __name__ == "__main__":

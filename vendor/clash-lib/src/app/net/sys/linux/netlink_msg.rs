@@ -101,13 +101,16 @@ pub(crate) fn default_route(payload: &[u8]) -> Option<DefaultRoute> {
     (table == RT_TABLE_MAIN).then_some(route)
 }
 
-/// The interface of the main table's default route with the lowest metric in
-/// a route dump: the system's primary interface for that family.
-pub(crate) fn primary_interface(dump: &[u8]) -> Option<u32> {
+/// Select the lowest-metric eligible main-table default for this family.
+/// A receiving TUN can have a better metric than every usable uplink.
+pub(crate) fn primary_interface_where(
+    dump: &[u8],
+    accept: impl Fn(u32) -> bool,
+) -> Option<u32> {
     messages(dump)
         .filter(|&(typ, _)| typ == RTM_NEWROUTE)
         .filter_map(|(_, payload)| default_route(payload))
-        .filter(|route| route.index != 0)
+        .filter(|route| route.index != 0 && accept(route.index))
         .min_by_key(|route| route.metric)
         .map(|route| route.index)
 }
@@ -278,8 +281,33 @@ pub(crate) mod tests {
         dump.extend(route(16, 254, 7, 0)); // docker0
         dump.extend(route(0, 254, 2, 100)); // eth0
         dump.extend(message(NLMSG_DONE, &[0; 4]));
-        assert_eq!(primary_interface(&dump), Some(2));
-        assert_eq!(primary_interface(&route(0, 2468, 9, 0)), None);
+        assert_eq!(primary_interface_where(&dump, |_| true), Some(2));
+        assert_eq!(primary_interface_where(&route(0, 2468, 9, 0), |_| true), None);
+    }
+
+    #[test]
+    fn excludes_receiving_tuns_before_comparing_default_route_metrics() {
+        for family in [2, 10] { // AF_INET, AF_INET6 (separate kernel dumps)
+            let mut dump = Vec::new();
+            for mut msg in [
+                route(0, 254, 8, 1),   // tun0, preferred by the kernel
+                route(0, 254, 5, 600), // wlan0
+                route(0, 254, 9, 50),  // tun1
+                route(0, 254, 0, 0),   // no output interface
+                route(0, 2468, 4, 0),  // policy table
+                route(16, 254, 7, 0),  // non-default
+                route(0, 254, 2, 100), // eth0
+                route(0, 254, 3, 100), // equal metric: keep first
+            ] {
+                msg[HEADER_LEN] = family;
+                dump.extend(msg);
+            }
+            assert_eq!(primary_interface_where(&dump, |_| true), Some(8));
+            assert_eq!(primary_interface_where(&dump, |i| i != 8), Some(9));
+            assert_eq!(primary_interface_where(&dump, |i| !matches!(i, 8 | 9)), Some(2));
+            assert_eq!(primary_interface_where(&dump, |i| i == 5), Some(5));
+            assert_eq!(primary_interface_where(&dump, |_| false), None);
+        }
     }
 
     #[test]
@@ -290,7 +318,7 @@ pub(crate) mod tests {
         hop.extend(6i32.to_ne_bytes());
         payload.extend(attr(9, &hop));
         let msg = message(RTM_NEWROUTE, &payload);
-        assert_eq!(primary_interface(&msg), Some(6));
+        assert_eq!(primary_interface_where(&msg, |_| true), Some(6));
     }
 
     #[test]

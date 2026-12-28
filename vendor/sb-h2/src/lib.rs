@@ -1,4 +1,4 @@
-//! SB-XHTTP R5.2 direct profile. One request per physical connection.
+//! SB-XHTTP direct profile. Dedicated connections and explicitly negotiated H2 sharing.
 //! A write only copies the bytes for which h2 has already issued credit.
 use bytes::{Buf, Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
@@ -18,15 +18,32 @@ use tokio::{
     time::{Instant, Sleep, sleep, timeout},
 };
 pub mod fec;
+mod pool;
+pub use pool::MuxConn;
+
+pub const MUX_HEADER: &str = "x-sbxhttp-mux";
+pub const MUX_MODE: &str = "h2-v1";
+pub const AUTO_HEADER: &str = "x-sbxhttp-repair";
+pub const AUTO_MODE: &str = "auto-v1";
+
+pub fn matches_mux(headers: &HeaderMap, enabled: bool) -> bool {
+    matches_mode(headers, MUX_HEADER, MUX_MODE, enabled)
+}
+pub fn matches_auto(headers: &HeaderMap, enabled: bool) -> bool {
+    matches_mode(headers, AUTO_HEADER, AUTO_MODE, enabled)
+}
 
 pub const FEC_HEADER: &str = "x-sbxhttp-fec";
 pub const FEC_MODE: &str = "xor-2+1-v1";
 
 pub fn matches_fec(headers: &HeaderMap, enabled: bool) -> bool {
-    let mut values = headers.get_all(FEC_HEADER).iter();
+    matches_mode(headers, FEC_HEADER, FEC_MODE, enabled)
+}
+fn matches_mode(headers: &HeaderMap, name: &'static str, value: &'static str, enabled: bool) -> bool {
+    let mut values = headers.get_all(name).iter();
     let mode = values.next();
     values.next().is_none() && if enabled {
-        mode.is_some_and(|v| v.as_bytes() == FEC_MODE.as_bytes())
+        mode.is_some_and(|v| v.as_bytes() == value.as_bytes())
     } else {
         mode.is_none()
     }
@@ -39,13 +56,7 @@ pub const VISION_MODE: &str = "inner-tls13-v1";
 pub const VISION_CERT: &str = "x-sbxhttp-vision-cert";
 
 pub fn matches_vision(headers: &HeaderMap, enabled: bool) -> bool {
-    let mut values = headers.get_all(VISION_HEADER).iter();
-    let mode = values.next();
-    values.next().is_none() && if enabled {
-        mode.is_some_and(|v| v.as_bytes() == VISION_MODE.as_bytes())
-    } else {
-        mode.is_none()
-    }
+    matches_mode(headers, VISION_HEADER, VISION_MODE, enabled)
 }
 pub const DIAL: Duration = Duration::from_secs(15);
 const BINARY: &str = "application/octet-stream";
@@ -84,7 +95,7 @@ mod relay;
 pub use relay::relay_guarded;
 
 // Inbound DATA proves liveness. Measure H2 RTT with the existing single
-// PING driver. Only auto-sized downloads can request additional probes.
+// PING driver. Multiplexed connections sample once for all active streams.
 struct Progress {
     start: Instant,
     last: AtomicUsize,
@@ -159,13 +170,33 @@ impl Drop for Driver {
         self.task.abort();
     }
 }
+
+/// One upload lease for all POSTs on a server connection. The connection
+/// driver retains a handle between requests and applies the SETTINGS updates.
+#[derive(Clone)]
+pub struct UploadWindow(Arc<std::sync::Mutex<Lease>>);
+
+impl UploadWindow {
+    pub fn new(budget: &Hint) -> (Self, WindowUpdates) {
+        let mut lease = budget.upload();
+        let updates = lease.updates();
+        (Self(Arc::new(std::sync::Mutex::new(lease))), updates)
+    }
+
+    fn account(&self, n: usize) {
+        self.0.lock().unwrap().account(n);
+    }
+}
+
 pub struct Stream {
     rx: RecvStream,
     send: Sender,
     pending: Bytes,
     read_error: Option<io::Error>,
     lease: Option<Lease>,
+    mux_upload: Option<UploadWindow>,
     driver: Option<Driver>,
+    pooled: Option<pool::Permit>,
 }
 impl Stream {
     pub fn stall_timeout(&self) -> Duration {
@@ -177,8 +208,15 @@ impl Stream {
     pub fn track_upload(&mut self, budget: &Hint) -> WindowUpdates {
         let mut lease = budget.upload();
         let updates = lease.updates();
+        self.mux_upload = None;
         self.lease = Some(lease);
         updates
+    }
+
+    /// Attach before reading the first request bytes on a shared server connection.
+    pub fn track_mux_upload(&mut self, window: &UploadWindow) {
+        self.lease = None;
+        self.mux_upload = Some(window.clone());
     }
 
     pub fn new(rx: RecvStream, tx: SendStream<Bytes>, fast: bool) -> Self {
@@ -193,7 +231,9 @@ impl Stream {
             pending: Bytes::new(),
             read_error: None,
             lease: None,
+            mux_upload: None,
             driver: None,
+            pooled: None,
         }
     }
 }
@@ -243,6 +283,7 @@ async fn upload<W: AsyncWrite + Unpin>(
     dst: &mut W,
     stall: Duration,
     lease: &mut Option<Lease>,
+    mux_upload: Option<&UploadWindow>,
 ) -> io::Result<u64> {
     let mut total = 0u64;
     loop {
@@ -269,6 +310,7 @@ async fn upload<W: AsyncWrite + Unpin>(
         if n==0 {return Err(io::ErrorKind::WriteZero.into());}
         pending.advance(n);
         if let Some(sample) = lease { sample.account(n); }
+        if let Some(window) = mux_upload { window.account(n); }
         rx.flow_control().release_capacity(n).map_err(io::Error::other)?;
         total += n as u64;
         if pending.is_empty() { *pending=Bytes::new(); }
@@ -282,7 +324,7 @@ impl Stream {
         mut r: R,
         mut w: W,
     ) -> io::Result<(u64, u64)> {
-        if self.driver.is_some() || self.send.done {
+        if self.driver.is_some() || self.pooled.is_some() || self.send.done {
             return Err(invalid("expected a live server stream"));
         }
         if let Some(error)=self.read_error { return Err(error); }
@@ -298,7 +340,16 @@ impl Stream {
                 if slab.capacity() < 4096 {
                     slab.reserve(32768);
                 }
-                let n = r.read_buf(&mut slab).await?;
+                // Once the upload half has ended, a later RST_STREAM must
+                // still cancel an idle target read on a shared connection.
+                let n = tokio::select! {
+                    n = r.read_buf(&mut slab) => n?,
+                    reset = std::future::poll_fn(|cx| send.tx.poll_reset(cx)) => {
+                        let reason = reset.map_err(io::Error::other)?;
+                        return Err(io::Error::new(io::ErrorKind::ConnectionReset,
+                            format!("SB-XHTTP stream reset: {reason:?}")));
+                    }
+                };
                 if n == 0 {
                     send.tx
                         .send_data(Bytes::new(), true)
@@ -315,7 +366,8 @@ impl Stream {
                 }
             }
         };
-        tokio::try_join!(upload(&mut rx, &mut pending, &mut w, stall, &mut lease), download)
+        let upload = upload(&mut rx, &mut pending, &mut w, stall, &mut lease, self.mux_upload.as_ref());
+        tokio::try_join!(upload, download)
     }
 }
 
@@ -342,6 +394,9 @@ impl AsyncRead for Stream {
             if READER_BLOCKED.try_with(|_| ()).is_ok() && let Some(l) = &mut s.lease {
                 l.reader_blocked(Instant::now());
             }
+        }
+        if let Some(p) = &s.pooled {
+            p.check()?;
         }
         // Do not wait for another frame after any data has arrived. Coalesce
         // only already-queued DATA and return one credit update per read.
@@ -384,6 +439,12 @@ impl AsyncRead for Stream {
                 }
                 lease.account_at(n, now);
             }
+            if let Some(window) = &s.mux_upload {
+                window.account(n);
+            }
+            if let Some(p) = &s.pooled {
+                p.received(n, READER_BLOCKED.try_with(|_| ()).is_ok());
+            }
             if s.pending.is_empty() {s.pending=Bytes::new();}
         }
         Poll::Ready(Ok(()))
@@ -394,6 +455,9 @@ impl AsyncWrite for Stream {
         let stream = self.get_mut();
         if let Some(d) = &stream.driver {
             d.progress.check()?;
+        }
+        if let Some(p) = &stream.pooled {
+            p.check()?;
         }
         let s = &mut stream.send;
         if s.done {
@@ -406,6 +470,9 @@ impl AsyncWrite for Stream {
         let n = ready!(s.poll_credit(cx, want))?;
         s.tx.send_data(Bytes::copy_from_slice(&b[..n]), false)
             .map_err(io::Error::other)?;
+        if let Some(p) = &stream.pooled {
+            p.sent();
+        }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -422,6 +489,59 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(()))
     }
 }
+fn route(host: &str, path: &str) -> io::Result<http::Uri> {
+    http::Uri::builder()
+        .scheme("https")
+        .authority(host)
+        .path_and_query(path)
+        .build()
+        .map_err(io::Error::other)
+}
+
+fn post(uri: http::Uri, vision: bool, fec: bool, mux: bool, auto: bool) -> io::Result<Request<()>> {
+    // AUTO is a capability check on the first plain request too. The FEC
+    // header alone decides whether this POST carries coded pieces.
+    if auto && !mux {
+        return Err(invalid("SB-XHTTP automatic repair requires multiplexing"));
+    }
+    let mut req = Request::post(uri).version(Version::HTTP_2);
+    for (enabled, name, mode) in [
+        (vision, VISION_HEADER, VISION_MODE),
+        (fec, FEC_HEADER, FEC_MODE),
+        (mux, MUX_HEADER, MUX_MODE),
+        (auto, AUTO_HEADER, AUTO_MODE),
+    ] {
+        if enabled { req = req.header(name, mode); }
+    }
+    req.header("content-type", BINARY)
+        .header("cache-control", "no-store")
+        .body(())
+        .map_err(io::Error::other)
+}
+
+fn response_profile<T>(
+    r: &Response<T>, vision: bool, fec: bool, mux: bool, auto: bool,
+) -> io::Result<Option<http::HeaderValue>> {
+    if !matches_mux(r.headers(), mux) || !matches_auto(r.headers(), auto) {
+        return Err(invalid("SB-XHTTP mux or automatic repair mode mismatch"));
+    }
+    if !matches_fec(r.headers(), fec) {
+        return Err(invalid("SB-XHTTP FEC mode mismatch"));
+    }
+    if r.status() == 426 || !matches_vision(r.headers(), vision) {
+        return Err(invalid("SB-XHTTP Vision mode mismatch"));
+    }
+    let mut certs = r.headers().get_all(VISION_CERT).iter();
+    let cert = certs.next().cloned();
+    if certs.next().is_some() || cert.is_some() != vision {
+        return Err(invalid("invalid SB-XHTTP Vision certificate header"));
+    }
+    if r.status() != 200 || !binary(r.headers()) {
+        return Err(invalid("invalid SB-XHTTP response"));
+    }
+    Ok(cert)
+}
+
 pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: S,
     host: &str,
@@ -469,21 +589,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     let mut lease = hint.reserve(window);
     let mut updates = lease.updates();
-    let req = Request::post(
-        http::Uri::builder()
-            .scheme("https")
-            .authority(host)
-            .path_and_query(path)
-            .build()
-            .map_err(io::Error::other)?,
-    )
-    .version(Version::HTTP_2);
-    let req = if vision { req.header(VISION_HEADER, VISION_MODE) } else { req };
-    let req = if fec { req.header(FEC_HEADER, FEC_MODE) } else { req };
-    let req = req.header("content-type", BINARY)
-    .header("cache-control", "no-store")
-    .body(())
-    .map_err(io::Error::other)?;
+    let req = post(route(host, path)?, vision, fec, false, false)?;
     let (mut sender, mut conn) = h2::client::Builder::new()
         .initial_window_size(lease.n as u32)
         .initial_connection_window_size(lease.n as u32)
@@ -569,20 +675,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let driver = Driver { task, progress };
     let (reply, tx) = sender.send_request(req, false).map_err(io::Error::other)?;
     let r = reply.await.map_err(io::Error::other)?;
-    if !matches_fec(r.headers(), fec) {
-        return Err(invalid("SB-XHTTP FEC mode mismatch"));
-    }
-    if r.status() == 426 || !matches_vision(r.headers(), vision) {
-        return Err(invalid("SB-XHTTP Vision mode mismatch"));
-    }
-    let mut certs = r.headers().get_all(VISION_CERT).iter();
-    let cert = certs.next().cloned();
-    if certs.next().is_some() || cert.is_some() != vision {
-        return Err(invalid("invalid SB-XHTTP Vision certificate header"));
-    }
-    if r.status() != 200 || !binary(r.headers()) {
-        return Err(invalid("invalid SB-XHTTP response"));
-    }
+    let cert = response_profile(&r, vision, fec, false, false)?;
     lease.start();
     let mut s = Stream::new(r.into_body(), tx, fast);
     s.lease = Some(lease);
@@ -641,6 +734,35 @@ mod tests {
         h.remember(16 * MIB, Instant::now() - Duration::from_secs(121), window::generation());
         assert_eq!(h.reserve(0).n, 4 * MIB);
     }
+
+    #[tokio::test]
+    async fn shared_uploads_obey_listener_budget_and_release_per_connection() {
+        async fn grow(w: &UploadWindow, updates: &mut WindowUpdates, target: usize) -> bool {
+            w.account(target);
+            let n = timeout(Duration::from_secs(1), updates.next()).await.unwrap();
+            assert_eq!(n as usize, target);
+            updates.apply(n, |_| true)
+        }
+        let budget = Hint::default();
+        let (first, mut a) = UploadWindow::new(&budget);
+        let (second, mut b) = UploadWindow::new(&budget);
+        let (third, mut c) = UploadWindow::new(&budget);
+        for (w, updates) in [(&first, &mut a), (&second, &mut b)] {
+            assert!(grow(w, updates, 8 * MIB).await);
+            assert!(grow(w, updates, 16 * MIB).await);
+        }
+        assert_eq!(budget.1.load(Ordering::Acquire), 24 * MIB);
+        assert!(!grow(&third, &mut c, 8 * MIB).await);
+        drop(first);
+        assert_eq!(budget.1.load(Ordering::Acquire), 12 * MIB);
+        assert!(grow(&third, &mut c, 8 * MIB).await);
+        assert_eq!(budget.1.load(Ordering::Acquire), 16 * MIB);
+        drop(second);
+        assert_eq!(budget.1.load(Ordering::Acquire), 4 * MIB);
+        drop(third);
+        assert_eq!(budget.1.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn strict_headers() {
         let mut headers = HeaderMap::new();

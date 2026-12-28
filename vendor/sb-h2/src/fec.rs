@@ -4,7 +4,9 @@
 //! is an explicit FIN. Lanes 0/1 carry the two halves (zero pad on the right)
 //! and lane 2 their XOR. After both FINs the server sends a two-byte
 //! receipt ('F', 0x20 | lane) on each lane. Private to SB-XHTTP.
-use std::{io, time::Duration};
+use std::{io, sync::{Arc, atomic::AtomicU8}, time::Duration};
+mod adaptive;
+pub use adaptive::LATE_REPAIR;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc::{self, Receiver, Sender},
@@ -43,26 +45,30 @@ fn xor(dst: &mut [u8], rhs: &[u8]) {
 }
 
 fn encode(seq: u64, data: &[u8]) -> [Vec<u8>; 3] {
+    std::array::from_fn(|lane| encode_lane(seq, data, lane))
+}
+
+// A systematic pair is sufficient on a healthy path. Do not allocate or
+// calculate the third piece unless a writer can actually take that piece.
+fn encode_lane(seq: u64, data: &[u8], lane: usize) -> Vec<u8> {
     let width = data.len().div_ceil(2);
     let (left, right) = data.split_at(width);
-    std::array::from_fn(|lane| {
-        let mut out = Vec::with_capacity(HEADER + width);
-        out.extend_from_slice(&[b'F', 0x10 | lane as u8]);
-        out.extend_from_slice(&seq.to_be_bytes());
-        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        match lane {
-            0 => out.extend_from_slice(left),
-            1 => {
-                out.extend_from_slice(right);
-                out.resize(HEADER + width, 0);
-            }
-            _ => {
-                out.extend_from_slice(left);
-                xor(&mut out[HEADER..], right);
-            }
+    let mut out = Vec::with_capacity(HEADER + width);
+    out.extend_from_slice(&[b'F', 0x10 | lane as u8]);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    match lane {
+        0 => out.extend_from_slice(left),
+        1 => {
+            out.extend_from_slice(right);
+            out.resize(HEADER + width, 0);
         }
-        out
-    })
+        _ => {
+            out.extend_from_slice(left);
+            xor(&mut out[HEADER..], right);
+        }
+    }
+    out
 }
 
 // Offer every frame to all three writers. A full lane may miss this
@@ -98,7 +104,11 @@ async fn publish(
 async fn split_input<R: AsyncRead + Unpin>(
     mut app: R,
     tx: [Sender<Vec<u8>>; 3],
+    policy: Option<adaptive::Policy>,
 ) -> io::Result<()> {
+    if let Some(policy) = policy {
+        return policy.send(app, tx).await;
+    }
     let mut data = vec![0; STRIPE];
     let mut seq = 0;
     loop {
@@ -131,6 +141,7 @@ async fn write_lane<W: AsyncWrite + Unpin>(
 }
 
 struct Piece {
+    arrived: Option<tokio::time::Instant>,
     seq: u64,
     len: usize,
     data: Vec<u8>,
@@ -140,6 +151,7 @@ async fn read_lane<R: AsyncRead + Unpin>(
     mut wire: R,
     lane: u8,
     tx: Sender<Piece>,
+    observe: bool,
 ) -> io::Result<()> {
     let mut header = [0; HEADER];
     let mut previous = None;
@@ -161,7 +173,7 @@ async fn read_lane<R: AsyncRead + Unpin>(
             }
             let mut data = vec![0; len.div_ceil(2)];
             wire.read_exact(&mut data).await?;
-            Ok(Piece { seq, len, data })
+            Ok(Piece { seq, len, data, arrived: observe.then(tokio::time::Instant::now) })
         }).await.map_err(expired)??;
         previous = Some(piece.seq);
         let fin = piece.len == 0;
@@ -174,8 +186,11 @@ async fn read_lane<R: AsyncRead + Unpin>(
 
 // The last lane may still carry old pieces. Consume them so that its peer
 // can flush normally. A premature wire EOF is never a successful FIN.
-async fn drain_fin(rx: &mut Receiver<Piece>, end: u64) -> io::Result<()> {
+async fn drain_fin(
+    rx: &mut Receiver<Piece>, end: u64, lane: usize, feedback: &mut adaptive::Feedback,
+) -> io::Result<()> {
     while let Some(p) = rx.recv().await {
+        feedback.received(lane, &p);
         if p.seq == end && p.len == 0 {
             return Ok(());
         }
@@ -189,21 +204,36 @@ async fn drain_fin(rx: &mut Receiver<Piece>, end: u64) -> io::Result<()> {
 async fn assemble<W: AsyncWrite + Unpin>(
     mut app: W,
     mut rx: [Receiver<Piece>; 3],
+    automatic: bool,
+    mut feedback: adaptive::Feedback,
 ) -> io::Result<()> {
     // TCP preserves each lane's order. At most one lane can be ahead of
     // the next required stripe, because each stripe went to at least two.
     // Stop reading that lane until the others catch up. No unbounded map.
     let mut head: [Option<Piece>; 3] = [None, None, None];
     let mut next = 0;
+    let mut stripe_deadline = None;
     let mut trace = std::env::var_os("SB_TEST_TRACE").is_some();
     loop {
         let [a, b, c] = &mut rx;
-        let (i, p) = tokio::select! {
-            x = a.recv(), if head[0].is_none() => (0, x),
-            x = b.recv(), if head[1].is_none() => (1, x),
-            x = c.recv(), if head[2].is_none() => (2, x),
+        let receive = async {
+            tokio::select! {
+                x = a.recv(), if head[0].is_none() => (0, x),
+                x = b.recv(), if head[1].is_none() => (1, x),
+                x = c.recv(), if head[2].is_none() => (2, x),
+            }
+        };
+        // A sparse stripe can have exactly two pieces on the wire. If one
+        // never starts arriving, the lane's own partial-frame timer cannot
+        // help. Bound the whole gap, without imposing a timeout on idle flows.
+        let (i, p) = if automatic && head.iter().any(Option::is_some) {
+            let limit = *stripe_deadline.get_or_insert_with(|| tokio::time::Instant::now() + STALL);
+            tokio::time::timeout_at(limit, receive).await.map_err(expired)?
+        } else {
+            receive.await
         };
         let p = p.ok_or_else(lost_reader)?;
+        feedback.received(i, &p);
         if p.seq < next {
             if p.len == 0 {
                 return Err(invalid("SB-FEC early FIN"));
@@ -233,7 +263,7 @@ async fn assemble<W: AsyncWrite + Unpin>(
             // Signal EOF promptly, without waiting for the late copy or
             // closing the opposite direction.
             timeout(STALL, app.shutdown()).await.map_err(expired)??;
-            return timeout(STALL, drain_fin(&mut rx[missing], next)).await.map_err(expired)?;
+            return timeout(STALL, drain_fin(&mut rx[missing], next, missing, &mut feedback)).await.map_err(expired)?;
         }
         let len = p.len;
         let (mut left, mut right) = if i < j { (p.data, other.data) } else { (other.data, p.data) };
@@ -252,11 +282,15 @@ async fn assemble<W: AsyncWrite + Unpin>(
             app.write_all(&right[..len / 2]).await?;
             app.flush().await
         }).await.map_err(expired)??;
+        feedback.delivered(missing, next, len);
+        stripe_deadline = None;
         next = advance(next)?;
     }
 }
 
-async fn transfer<S, A>(lanes: &mut [S; 3], app: A, server: bool) -> io::Result<()>
+async fn transfer<S, A>(
+    lanes: &mut [S; 3], app: A, server: bool, policy: Option<adaptive::Policy>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
@@ -270,15 +304,18 @@ where
     let (u0, p0) = mpsc::channel(2);
     let (u1, p1) = mpsc::channel(2);
     let (u2, p2) = mpsc::channel(2);
+    let automatic = policy.is_some();
+    let feedback = adaptive::Feedback::new(policy.as_ref());
+    let observe = feedback.enabled();
     tokio::try_join!(
-        split_input(input, [t0, t1, t2]),
+        split_input(input, [t0, t1, t2], policy),
         write_lane(w0, q0, server),
         write_lane(w1, q1, server),
         write_lane(w2, q2, server),
-        read_lane(r0, 0, u0),
-        read_lane(r1, 1, u1),
-        read_lane(r2, 2, u2),
-        assemble(output, [p0, p1, p2])
+        read_lane(r0, 0, u0, observe),
+        read_lane(r1, 1, u1, observe),
+        read_lane(r2, 2, u2, observe),
+        assemble(output, [p0, p1, p2], automatic, feedback)
     )?;
     Ok(())
 }
@@ -303,12 +340,14 @@ async fn receipt<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn session<S, A>(mut lanes: [S; 3], app: A, server: bool) -> io::Result<()>
+async fn session<S, A>(
+    mut lanes: [S; 3], app: A, server: bool, policy: Option<adaptive::Policy>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    transfer(&mut lanes, app, server).await?;
+    transfer(&mut lanes, app, server, policy).await?;
     // A successful H2 write may only have queued DATA. Dropping the client
     // drivers now could cut off the upload tail. The server acknowledges
     // only after receiving all upload FINs and writing to the target.
@@ -329,7 +368,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    session(lanes, app, false).await
+    session(lanes, app, false, None).await
 }
 
 /// Server endpoint for [run]. Application EOF only closes one direction.
@@ -338,7 +377,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    session(lanes, app, true).await
+    session(lanes, app, true, None).await
+}
+
+/// Adaptive sending, with identical lane framing and completion receipts.
+/// For a shared signal, low bits 0 = local decisions, 1 = prefer protection,
+/// 2 = reduce overhead. The receiver ORs in [LATE_REPAIR] for a verified
+/// early delivery. Use one independent signal per flow.
+pub async fn run_auto<S, A>(
+    lanes: [S; 3], app: A, server: bool, mode: Option<Arc<AtomicU8>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    A: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    session(lanes, app, server, Some(adaptive::Policy::new(mode))).await
 }
 
 #[cfg(test)]

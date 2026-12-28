@@ -167,15 +167,22 @@ fn android_sharing_does_not_relax_imported_listeners() {
 #[test]
 fn fec_requires_an_explicit_direct_profile() {
     let mut node = serde_json::json!({"transport":{"type":"sbxhttp"}});
-    for mode in ["off", "xor-2+1"] {
+    for mode in ["off", "xor-2+1", "auto"] {
         node["transport"]["fec"] = serde_json::json!(mode);
         assert!(sb_rust::config::direct(&node).is_ok());
     }
-    for mode in [serde_json::json!("auto"), serde_json::json!("xor-1+1"),
+    for mode in [serde_json::json!("automatic"), serde_json::json!("xor-1+1"),
         serde_json::json!(true), serde_json::json!(null), serde_json::json!(1)] {
         node["transport"]["fec"] = mode;
         assert!(sb_rust::config::direct(&node).is_err());
     }
+    node["transport"]["fec"] = json!("auto");
+    for invalid in [json!(null),json!(false),json!(2),json!("true")] {
+        node["transport"]["xmux"] = invalid;
+        assert!(sb_rust::config::direct(&node).is_err());
+    }
+    node["transport"]["xmux"] = json!(true);
+    assert!(sb_rust::config::direct(&node).is_ok());
     node["transport"]["fec"] = serde_json::json!("xor-2+1");
     node["transport"]["mode"] = serde_json::json!("cdn");
     assert!(sb_rust::config::direct(&node).is_err());

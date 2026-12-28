@@ -30,6 +30,9 @@ use wind_tuic::quinn::{
 #[path = "fec_group.rs"]
 mod fec_group;
 use fec_group::Groups;
+#[path = "mux_server.rs"]
+mod mux_server;
+use mux_server::DirectProfile;
 
 pub enum Server {
     Cdn(SocketAddr,Arc<sb_cdn::origin::Origin>,Arc<HashSet<Uuid>>),
@@ -38,13 +41,7 @@ pub enum Server {
 }
 pub struct Direct {
     tls: RealityServer,
-    vision: Option<sb_vision::Acceptor>,
-    users: HashSet<Uuid>,
-    path: String,
-    window: u32,
-    upload_budget: sb_h2::Hint,
-    fec: Option<Groups>,
-    fast: bool,
+    profile: Arc<DirectProfile>,
 }
 impl Server {
     pub fn parse(v: &J) -> Result<Self> {
@@ -171,19 +168,12 @@ impl Server {
             fallback_download: Default::default(),
             limits: Default::default(),
         })?;
-        Ok(Self::Direct(
-            addr,
-            Arc::new(Direct {
-                tls,
-                vision: config::vision_enabled(v)?.then(sb_vision::Acceptor::new).transpose()?,
-                users: ids,
-                path: path.to_owned(),
-                window: w as u32,
-                upload_budget: sb_h2::Hint::default(),
-                fast,
-                fec: config::fec_enabled(v)?.then(Groups::default),
-            }),
-        ))
+        let profile = DirectProfile::new(
+            path.to_owned(), w as u32, fast, ids,
+            config::vision_enabled(v)?.then(sb_vision::Acceptor::new).transpose()?,
+            config::fec_enabled(v)?, config::mux_enabled(v)?,
+        );
+        Ok(Self::Direct(addr, Arc::new(Direct { tls, profile: Arc::new(profile) })))
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         match self {
@@ -287,7 +277,7 @@ impl Direct {
         s.set_nodelay(true)?;
         let local = s.local_addr()?;
         let io = self.tls.accept(s, peer, local, stop).await?;
-        serve_h2_profile(io, &self.path, self.window, self.fast, &self.users, self.vision.as_ref(), &self.upload_budget, self.fec.as_ref()).await
+        self.profile.serve(io).await
     }
 }
 pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
@@ -297,94 +287,9 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
     fast: bool,
     users: &HashSet<Uuid>,
 ) -> Result<()> {
-    serve_h2_profile(io, path, window, fast, users, None, &sb_h2::Hint::default(), None).await
-}
-
-async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
-    io: T, path: &str, window: u32, fast: bool, users: &HashSet<Uuid>,
-    vision: Option<&sb_vision::Acceptor>,
-    budget: &sb_h2::Hint,
-    groups: Option<&Groups>,
-) -> Result<()> {
-    let auto = window == 0;
-    let window = if auto { sb_h2::BASE_WINDOW } else { window };
-    let (mut conn, req, mut reply) = timeout(sb_h2::DIAL, async {
-        let mut conn = h2::server::Builder::new()
-            .max_concurrent_streams(1)
-            .max_header_list_size(sb_h2::HEADERS)
-            .max_frame_size(sb_h2::FRAME)
-            .initial_window_size(window)
-            .initial_connection_window_size(window)
-            .handshake::<_, bytes::Bytes>(io)
-            .await?;
-        let (req, reply) = conn.accept().await.context("no SB-XHTTP request")??;
-        Ok::<_, anyhow::Error>((conn, req, reply))
-    })
-    .await??;
-    let coded = req.headers().contains_key(sb_h2::FEC_HEADER);
-    let mismatch = (coded && (groups.is_none() || !sb_h2::matches_fec(req.headers(), true)))
-        || !sb_h2::matches_vision(req.headers(), vision.is_some())
-        || req.headers().contains_key(sb_h2::VISION_CERT);
-    if mismatch || req.method() != http::Method::POST
-        || req.uri().path() != path
-        || req.uri().query().is_some()
-        || !sb_h2::binary(req.headers())
-    {
-        reply.send_response(http::Response::builder().status(if mismatch {426} else {404}).body(())?, true)?;
-        conn.graceful_shutdown();
-        let _ = timeout(
-            Duration::from_secs(1),
-            std::future::poll_fn(|cx| conn.poll_closed(cx)),
-        )
-        .await;
-        bail!("rejected H2 envelope")
-    }
-    let mut response = sb_h2::response();
-    if coded {
-        response.headers_mut().insert(sb_h2::FEC_HEADER, http::HeaderValue::from_static(sb_h2::FEC_MODE));
-    }
-    let groups = groups.filter(|_| coded);
-    if let Some(inner) = vision {
-        inner.decorate(response.headers_mut());
-    }
-    let tx = reply.send_response(response, false)?;
-    let mut stream = sb_h2::Stream::new(req.into_body(), tx, fast);
-    let mut updates = if auto { stream.track_upload(budget) }
-                      else { sb_h2::WindowUpdates::default() };
-    let transfer = async move {
-        match vision {
-            Some(inner) => relay_vision(stream, users, inner, groups).await,
-            None => relay(stream, users, groups).await,
-        }
-    };
-    tokio::pin!(transfer);
-    let result = loop {
-        tokio::select! {
-            r=&mut transfer=>break r,
-            size = updates.next() => {
-                updates.apply(size, |size| {
-                    if conn.set_initial_window_size(size).is_err() { return false; }
-                    conn.set_target_window_size(size);
-                    if std::env::var_os("SB_TEST_TRACE").is_some() {
-                        eprintln!("SB-XHTTP rx window {size}");
-                    }
-                    true
-                });
-            }
-            more=conn.accept()=>match more{
-                Some(Ok((_,mut second)))=>second.send_reset(h2::Reason::REFUSED_STREAM),
-                Some(Err(e))=>return Err(e.into()),
-                None=>return Ok(()),
-            }
-        }
-    };
-    conn.graceful_shutdown();
-    let _ = timeout(
-        Duration::from_secs(2),
-        std::future::poll_fn(|cx| conn.poll_closed(cx)),
-    )
-    .await;
-    result
+    Arc::new(DirectProfile::new(
+        path.to_owned(), window, fast, users.clone(), None, false, false,
+    )).serve(io).await
 }
 async fn header<T: AsyncRead + Unpin>(
     io: &mut T,

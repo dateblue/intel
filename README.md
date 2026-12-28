@@ -1,8 +1,10 @@
-# sb-rust R2.7.0 · SB-XHTTP 跨 TCP 纠错与 TUN 调度
+# sb-rust R2.7.1 · SB-XHTTP 连接复用与自适应纠错
 
-原有配置继续使用单连接，保留 R2.6.6 Fix1 的 Windows IPv6 UDP 限长、IPv6 优先和 HY2 拥塞控制。自动接收窗口结合节点地址、交付速率、RTT 和本地写入阻塞调整。TUN 为接管的 DNS 回复保留队列，多条 TCP 活跃时优先照顾近期传输量小的连接。
+在 SB-XHTTP direct 的客户端出站和服务端入站的 `transport` 中都设 `"fec": "auto"` 即启用复用与自适应纠错。先更新服务端。健康时一组最多 8 个业务共享一条 TCP，遇到明显的单路停顿，新业务可共用三条独立 TCP。已有业务的通道数不变。开启 `"xmux": true` 可以单独复用，也可和固定 `"fec": "xor-2+1"` 一起用。
 
-新增可选的 SB-XHTTP direct 跨 TCP 纠错。仅该功能要求两端升级并显式设置 `"fec": "xor-2+1"`。同一业务使用三条独立连接，目的站仍只接收一次拨号。完整冗余约多发一半载荷，共享带宽不足时可能更慢。详见 [R2.7.0 配置、测试和回退](docs/R2.7.0.md)。Windows 发包策略见 [R2.6.6](docs/R2.6.6.md)。
+[配置、算法、验证和回退](docs/R2.7.1.md) · [客户端示例](examples/auto-client.json) · [服务端示例](examples/auto-server.json) · [原版固定纠错](docs/R2.7.0.md)
+
+未启用新选项时保留原有连接方式。继续沿用 Windows IPv6 UDP 限长、IPv6 优先、HY2 拥塞控制和 TUN 的 DNS 保留队列。Linux 选默认出口时先排除本实例接收流量的 TUN，再按路由优先级选择。
 
 ## 沿用的 [R2.6.5 双栈策略](docs/R2.6.5.md)
 
@@ -59,7 +61,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R270-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R271-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
@@ -82,7 +84,7 @@ APK 复用已有的 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROI
 
 ## 支持范围
 
-- 主通道为 VLESS 加 REALITY 的 SB-XHTTP direct。每次独立连接只用一个 HTTP/2 POST，不拼尾斜杠，无 XMUX、连接池轮换、多 IP 聚合或重放。校验 h2 协商和二进制响应。请求建连预算 15 秒，最大帧 64 KiB，报头 32 KiB，上传半关闭后可读响应。自动窗口从 4 MiB 起步，传输中可升至 8 或 16 MiB，每个出站和监听器各有 24 MiB 额外额度。下载提示两分钟过期，网络变化时失效。可用 direct_receive_window 明确指定 1 至 16 MiB 的字节数。流控停滞检测只在等待发送额度时执行，默认 75 秒，fast 为 60 秒。心跳与超时并未完全复制 Go 的底层 socket 行为。
+- 主通道为 VLESS 加 REALITY 的 SB-XHTTP direct。默认每条外层连接使用一个 HTTP/2 POST。启用 XMUX 后可同时使用多个 POST，保持路径原样，按使用次数、连接年龄和空闲时间轮换。没有多 IP 聚合或业务重放。校验 h2 协商和二进制响应。请求建连预算 15 秒，最大帧 64 KiB，报头 32 KiB，上传半关闭后可读响应。自动窗口从 4 MiB 起步，传输中可升至 8 或 16 MiB，每个出站和监听器各有 24 MiB 额外额度。下载提示两分钟过期，网络变化时失效。可用 direct_receive_window 明确指定 1 至 16 MiB 的字节数。流控停滞检测只在等待发送额度时执行，默认 75 秒，fast 为 60 秒。心跳与超时并未完全复制 Go 的底层 socket 行为。
 - HY2 通过认证协商带宽，保留客户端上传和服务端下载的 Brutal。此预览版客户端 up_mbps 与 down_mbps 为 1 到 1000 的整数，分别独立启用。服务端采用认证客户端声明的下载速率，上限每连接 1000 Mbps，不使用时回退 BBR。服务端集中监听一个 UDP 端口，跳跃需配映射，可选 Gecko，保留密码认证。没有实现完整的 Go HY2 扩展。
 - TUIC v5 使用 Wind Quinn，可以选 bbr3、bbr、cubic、new_reno。bbr3 的实现与 R5.2 的 Go 移植不同。udp_over_stream 对应 UoT v2 单目标连接，不能同时指定 udp_relay_mode。常规 TUIC 还可选 native 或 quic。示例关闭 0-RTT。
 - 前端只暴露上述三个节点协议，以及 direct、block、selector、urltest。Linux 的 SB-XHTTP、TUIC 入站只走系统解析与直接出口，不接入客户端分流和流量统计。HY2 入站使用共用网络库。桌面 SOCKS、HTTP 与 mixed 入口限制在回环地址。安卓通过应用 UID 排除自己的出口，避免套回 VPN。进程匹配需要平台提供相应元数据。
@@ -90,4 +92,4 @@ APK 复用已有的 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROI
 
 ## 兼容范围
 
-ENC 仅在独立的 SB-XHTTP CDN 模式中开放。直连继续使用 REALITY 和 VLESS。本版提供私有 Vision 双端模式，未覆盖 Go 配置的全部字段，也未保证跨版本互通。未在本次准备中执行本地编译、真机测量或公网 CDN 验证。程序代码来源和构建依赖见 [第三方说明](THIRD_PARTY.md) 和 [WutherCore 对照](docs/WutherCore.md)。
+ENC 仅在独立的 SB-XHTTP CDN 模式中开放。直连继续使用 REALITY 和 VLESS。本版提供私有 Vision 双端模式，未覆盖 Go 配置的全部字段。Linux x86_64 调试构建完成，已验证 R2.7.0 普通客户端及固定纠错 Vision 客户端连接 R2.7.1 自动模式服务端。Windows、Android、ARM64 实机和公网线路仍需单独验证。程序代码来源和构建依赖见 [第三方说明](THIRD_PARTY.md) 和 [WutherCore 对照](docs/WutherCore.md)。

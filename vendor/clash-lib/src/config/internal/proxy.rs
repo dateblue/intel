@@ -398,6 +398,8 @@ pub struct XhttpOpt {
     pub direct_window: Option<usize>,
     pub fast: Option<bool>,
     pub fec: Option<bool>,
+    pub fec_auto: Option<bool>,
+    pub xmux: Option<bool>,
     pub path: Option<String>,
     pub host: Option<String>,
     pub mode: Option<String>,

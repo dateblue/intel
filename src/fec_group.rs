@@ -35,7 +35,7 @@ struct Group {
 }
 
 #[derive(Default)]
-pub(super) struct Groups(Mutex<HashMap<Key, Group>>);
+pub(super) struct Groups(Mutex<HashMap<Key, Group>>, bool);
 
 // Only the first arrival removes the entry, including when the surrounding
 // HTTP/2 connection task is cancelled while awaiting a lane or the target.
@@ -54,6 +54,7 @@ enum Role {
 }
 
 impl Groups {
+    pub(super) fn adaptive() -> Self { Self(Mutex::default(), true) }
     pub(super) async fn join<S>(
         &self,
         user: Uuid,
@@ -141,7 +142,11 @@ impl Groups {
             }).await.context("SB-FEC target or acknowledgement timeout")??;
             // The codec owns both half-closes. Do not cancel the reverse
             // direction when the request has ended but a reply is pending.
-            sb_h2::fec::run_server(lanes, remote).await.context("SB-FEC relay")
+            if self.1 {
+                sb_h2::fec::run_auto(lanes, remote, true, None).await
+            } else {
+                sb_h2::fec::run_server(lanes, remote).await
+            }.context("SB-FEC relay")
         };
         tokio::select! {
             biased;

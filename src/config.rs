@@ -119,15 +119,28 @@ pub(crate) fn fec_enabled(v: &J) -> Result<bool> {
     match v["transport"].get("fec") {
         None => Ok(false),
         Some(mode) if mode == "off" => Ok(false),
-        Some(mode) if mode == "xor-2+1" => Ok(true),
-        _ => bail!("SB-XHTTP fec must be off or xor-2+1"),
+        Some(mode) if mode == "xor-2+1" || mode == "auto" => Ok(true),
+        _ => bail!("SB-XHTTP fec must be off, auto or xor-2+1"),
     }
+}
+
+pub(crate) fn mux_enabled(v: &J) -> Result<bool> {
+    let t = &v["transport"];
+    let auto = t["fec"] == "auto";
+    let mux = match t.get("xmux") {
+        None => auto,
+        Some(J::Bool(on)) => *on,
+        _ => bail!("SB-XHTTP xmux must be a boolean"),
+    };
+    ensure!(mux || !auto, "automatic FEC requires xmux");
+    Ok(mux)
 }
 
 pub fn direct(v: &J) -> Result<(&str, usize, bool)> {
     let t = &v["transport"];
-    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable fec")?;
+    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable fec xmux")?;
     fec_enabled(v)?;
+    mux_enabled(v)?;
     ensure!(!flag(t, "reliable", false)?, "SB-XHTTP replay is not available");
     vision_enabled(v)?;
     ensure!(
@@ -239,7 +252,7 @@ fn proxy(v: &J) -> Result<J> {
             out["reality-opts"] = json!({"public-key":key,"short-id":sid});
             out["network"] = json!("xhttp");
             out["xhttp-opts"] =
-                json!({"host":sni,"path":path,"mode":"sb-direct","direct-window":w,"fast":fast,"fec":fec_enabled(v)?});
+                json!({"host":sni,"path":path,"mode":"sb-direct","direct-window":w,"fast":fast,"fec":fec_enabled(v)?,"fec-auto":v["transport"]["fec"]=="auto","xmux":mux_enabled(v)?});
         }
         "tuic" | "hysteria2" => {
             only(t, "enabled server_name alpn insecure certificate_path")?;

@@ -32,8 +32,7 @@ mod imp {
     const RTMGRP_IPV6_IFADDR: u32 = 0x100;
     const RTMGRP_IPV6_ROUTE: u32 = 0x400;
 
-    /// The interface of the main table's default route. Our TUN routes
-    /// through its own table and rules, so it is never found here.
+    /// The preferred main-table default route outside our receiving TUNs.
     pub fn default_interface() -> Option<OutboundInterface> {
         for_family(false).or_else(|| for_family(true))
     }
@@ -43,8 +42,9 @@ mod imp {
         let dump = dump(msg::RTM_GETROUTE, family)
             .inspect_err(|e| debug!("failed to read the routing table: {e}"))
             .ok()?;
-        let index = msg::primary_interface(&dump)?;
-        if crate::app::net::sys::is_receiving_tun(index) { return None; }
+        let index = msg::primary_interface_where(&dump, |index| {
+            !crate::app::net::sys::is_receiving_tun(index)
+        })?;
         find_interface(|iface| iface.index == index)
     }
 

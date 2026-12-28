@@ -3,7 +3,7 @@ use crate::proxy::{AnyStream, ProxyStream};
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}},
     task::{Context, Poll},
 };
 use tokio::{
@@ -21,7 +21,15 @@ async fn register(lane: &mut AnyStream, mut ticket: [u8; 33], index: u8) -> io::
     Ok(())
 }
 
-pub(super) async fn client(mut lanes: [AnyStream; 3]) -> io::Result<AnyStream> {
+pub(super) async fn client(lanes: [AnyStream; 3]) -> io::Result<AnyStream> {
+    client_profile(lanes, None, None).await
+}
+
+pub(super) async fn client_profile(
+    mut lanes: [AnyStream; 3],
+    mode: Option<Arc<AtomicU8>>,
+    slot: Option<super::xmux::Lease>,
+) -> io::Result<AnyStream> {
     let mut ticket = [0u8; 33];
     rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut ticket[..32])
         .map_err(|_| io::Error::other("SB-FEC session randomness unavailable"))?;
@@ -31,7 +39,15 @@ pub(super) async fn client(mut lanes: [AnyStream; 3]) -> io::Result<AnyStream> {
     let failed = Arc::new(AtomicBool::new(false));
     let flag = failed.clone();
     let worker = tokio::spawn(async move {
-        if let Err(err) = sb_h2::fec::run(lanes, &mut bridge).await {
+        // Keep the slot reserved until all three H2 streams finish, even
+        // when the application has already observed both half-closes.
+        let _slot = slot;
+        let result = if let Some(mode) = mode {
+            sb_h2::fec::run_auto(lanes, &mut bridge, false, Some(mode)).await
+        } else {
+            sb_h2::fec::run(lanes, &mut bridge).await
+        };
+        if let Err(err) = result {
             flag.store(true, Ordering::Release);
             tracing::debug!(%err, "SB-FEC stopped");
         }
