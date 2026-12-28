@@ -1,4 +1,4 @@
-name: sb-rust R2.7.1
+name: sb-rust R2.7.1-fix1
 on:
   workflow_dispatch:
   push:
@@ -80,9 +80,9 @@ jobs:
       - run: python scripts/profile.py
       - name: Build CLI
         run: cargo build --release --locked --bin sb-rust --target ${{ matrix.target }}
-      - name: Exercise HY2 IPv6 datagram budgets on Windows loopback
+      - name: Check XMUX routing keys and HY2 IPv6 budgets on Windows
         if: runner.os == 'Windows'
-        run: cargo test --release --locked --target ${{ matrix.target }} -p clash-lib --features tun,tuic --test mtu_budget -- --nocapture
+        run: cargo test --release --locked --target ${{ matrix.target }} -p clash-lib --features tun,tuic --test mtu_budget --test xmux_scope -- --nocapture
       - name: Validate and stage
         run: |
           set -euo pipefail
@@ -184,8 +184,8 @@ jobs:
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
       - run: cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust -p watfaq-netstack --lib --tests
-      - name: Exercise Windows HY2 size policy on Linux IPv6 loopback
-        run: cargo test --locked -p clash-lib --features tun,tuic --test mtu_budget -- --nocapture
+      - name: Check XMUX routing keys and Windows HY2 size policy on Linux
+        run: cargo test --locked -p clash-lib --features tun,tuic --test mtu_budget --test xmux_scope -- --nocapture
       - name: Compare H2 receive windows on a memory loopback
         run: cargo test --locked -p sb-h2 --lib compare_receive_windows -- --ignored --nocapture
   android:

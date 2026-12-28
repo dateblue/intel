@@ -89,4 +89,6 @@ pub(crate) fn routes_into_tun(
 }
 
 mod link_event;
-pub use link_event::{LinkEvent, LinkEventKind};
+pub use link_event::LinkEvent;
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+pub use link_event::LinkEventKind;

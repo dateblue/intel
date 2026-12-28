@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     app::net::OutboundInterface,
+    common::socket_mark::SocketMark,
     proxy::{
         ProxyStream,
         transport::XhttpClient,
@@ -11,7 +12,7 @@ use crate::{
     },
 };
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Mutex, Weak,
@@ -25,7 +26,9 @@ use tokio::{
     sync::{Mutex as AsyncMutex, Notify},
 };
 mod quality;
+mod scope;
 use quality::Quality;
+use scope::Scope;
 
 // Two groups absorb bursts without queuing. If both remain full, grow
 // gradually instead of stranding a web request behind 16 long-lived sockets.
@@ -34,13 +37,6 @@ const OVERFLOW_WAIT: Duration = Duration::from_millis(800);
 const FLOWS: usize = 8;
 const MAX_GROUPS: usize = 8;
 
-#[derive(PartialEq, Eq)]
-struct Scope {
-    peer: SocketAddr,
-    epoch: u64,
-    interface: Option<(bool, String, u32, Option<Ipv4Addr>, Option<Ipv6Addr>)>,
-    mark: Option<u32>,
-}
 #[derive(Default)]
 pub(super) struct Pool {
     groups: Mutex<Vec<Arc<Group>>>,
@@ -321,7 +317,7 @@ impl Handler {
         let scope = Scope {
             epoch: d.stamp,
             peer: addr,
-            mark: d.sess.so_mark.map(u32::from),
+            mark: d.sess.so_mark,
             interface: d.sess.iface.as_ref().map(|i| {
                 (
                     matches!(i, OutboundInterface::Explicit(_)),

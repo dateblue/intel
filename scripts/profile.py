@@ -113,6 +113,12 @@ assert 'addr.ip().is_loopback()' in (root/'src/config.rs').read_text('utf8')
 assert (root/'tests/hotspot.rs').is_file()
 assert (root/'docs/R2.6.5.md').is_file()
 assert ci.count('--test mtu_budget') == 2
+assert ci.count('--test xmux_scope') == 2
+assert (root/'vendor/clash-lib/tests/xmux_scope.rs').is_file()
+# Catch the Linux-only conversion before scheduling the platform builds.
+mux_path=root/'vendor/clash-lib/src/proxy/vless/xmux.rs'
+assert not re.search(r'\bso_mark\s*\.\s*map\s*\(\s*u32\s*::\s*from\s*\)', mux_path.read_text('utf8')), \
+    'XMUX must preserve the SocketMark; u32::from(SocketMark) is Linux-only'
 hy=root/'vendor/clash-lib/src/proxy/hysteria2/outbound'
 assert (hy/'mtu_budget.rs').is_file() and (root/'vendor/clash-lib/tests/mtu_budget.rs').is_file()
 outbound=(hy/'mod.rs').read_text('utf8')
@@ -121,4 +127,4 @@ for term in ('cfg!(windows), server_socket_addr', 'mtu_budget::configure(', 'mtu
 h2=(root/'vendor/sb-h2/src/lib.rs').read_text('utf8')
 assert 'lease.observe(' in h2 and 'monitor.quiet_gap(' in h2
 assert 'SB-XHTTP active RTT' in h2 and 'SB-XHTTP active RTT' in (root/'scripts/window_rtt.py').read_text('utf8')
-print('R2.7.1 source audit passed')
+print('R2.7.1-fix1 source audit passed')
