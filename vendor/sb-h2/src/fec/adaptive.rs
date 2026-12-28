@@ -1,6 +1,6 @@
 //! Adaptive policy for an already established three-lane flow. Independent
 //! directions need not make the same choice for a given sequence number.
-//! No control packets, per-connection timers or additional wire fields.
+//! Optional negotiated feedback runs separately from the data frames.
 use super::{Piece, STALL, STRIPE, advance, encode_lane, expired, lost_writer, publish};
 use std::{
     io,
@@ -40,6 +40,7 @@ enum Protection {
 
 #[derive(Default)]
 pub(super) struct Policy {
+    pub(super) repairs: Option<super::repair::Handle>,
     mode: Option<Arc<AtomicU8>>,
     last: Option<Instant>,
     head: usize,
@@ -57,9 +58,12 @@ impl Policy {
     }
 
     fn hint(&self) -> u8 {
-        self.mode
+        let local = self
+            .mode
             .as_ref()
-            .map_or(0, |mode| mode.load(Ordering::Acquire) & 3)
+            .map_or(0, |mode| mode.load(Ordering::Acquire) & 3);
+        let remote = self.repairs.as_ref().map_or(0, |r| r.mode(Instant::now()));
+        local.max(remote)
     }
 
     fn conserve(&self, now: Instant) -> bool {
@@ -80,6 +84,9 @@ impl Policy {
         }
         if blocked >= 2 {
             self.conserve_until = Some(now + HOLD);
+            if let Some(r) = &self.repairs {
+                r.backoff();
+            }
         } else if blocked == 1 {
             self.isolate_until = Some(now + HOLD);
         }
@@ -149,8 +156,14 @@ impl Policy {
             let sent = Instant::now();
             if sent.duration_since(now) >= BUSY && full.into_iter().filter(|b| *b).count() >= 2 {
                 self.conserve_until = Some(sent + HOLD);
+                if let Some(r) = &self.repairs {
+                    r.backoff();
+                }
             }
             self.last = Some(sent);
+            if systematic && let Some(r) = &self.repairs {
+                r.save(seq, &data[..n]);
+            }
             if systematic && plan == Protection::PairWithTail && !self.conserve(sent) {
                 if spare.is_empty() {
                     spare.resize(STRIPE, 0);
@@ -197,6 +210,8 @@ async fn dispatch(tx: &Writers, seq: u64, data: &[u8], plan: Protection) -> io::
 }
 
 pub(super) struct Feedback {
+    pub(super) confirmed: Option<u64>,
+    recurring: bool,
     mode: Option<Arc<AtomicU8>>,
     // Wait for a matching original on each data lane. A later sequence
     // proves the frame was skipped, and provides no evidence of a repair.
@@ -206,6 +221,8 @@ pub(super) struct Feedback {
 impl Feedback {
     pub(super) fn new(policy: Option<&Policy>) -> Self {
         Self {
+            confirmed: None,
+            recurring: policy.is_some_and(|p| p.repairs.is_some()),
             mode: policy.and_then(|p| p.mode.clone()),
             pending: [None, None],
         }
@@ -239,10 +256,13 @@ impl Feedback {
                 .is_some_and(|at| at.saturating_duration_since(delivered) >= LATE)
         {
             mode.fetch_or(LATE_REPAIR, Ordering::AcqRel);
+            self.confirmed = Some(seq);
             if std::env::var_os("SB_TEST_TRACE").is_some() {
                 eprintln!("SB-FEC auto verified late piece");
             }
-            self.mode = None;
+            if !self.recurring {
+                self.mode = None;
+            }
         }
     }
 }

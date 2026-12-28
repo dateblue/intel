@@ -1,4 +1,4 @@
-//! Rendezvous for three already-authenticated SB-XHTTP streams. Each Direct
+//! Rendezvous for authenticated SB-XHTTP data and optional feedback streams. Each Direct
 //! listener owns its registry. No background tasks own a connection or group.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -28,14 +28,14 @@ struct Group {
     port: u16,
     deadline: Instant,
     // None keeps the token occupied while the leader is relaying.
-    lanes: Option<[Option<Lane>; 3]>,
+    lanes: Option<[Option<Lane>; 4]>,
     ready: Arc<Notify>,
     cancel: CancellationToken,
     finished: watch::Receiver<()>,
 }
 
 #[derive(Default)]
-pub(super) struct Groups(Mutex<HashMap<Key, Group>>, bool);
+pub(super) struct Groups(Mutex<HashMap<Key, Group>>, bool, bool);
 
 // Only the first arrival removes the entry, including when the surrounding
 // HTTP/2 connection task is cancelled while awaiting a lane or the target.
@@ -54,25 +54,33 @@ enum Role {
 }
 
 impl Groups {
-    pub(super) fn adaptive() -> Self { Self(Mutex::default(), true) }
-    pub(super) async fn join<S>(
-        &self,
-        user: Uuid,
-        host: String,
-        port: u16,
-        mut io: S,
-    ) -> Result<()>
+    pub(super) fn adaptive() -> Self {
+        Self(Mutex::default(), true, false)
+    }
+    pub(super) fn feedback() -> Self {
+        Self(Mutex::default(), true, true)
+    }
+    fn count(&self) -> usize {
+        if self.2 { 4 } else { 3 }
+    }
+    pub(super) async fn join<S>(&self, user: Uuid, host: String, port: u16, mut io: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut header = [0; 33];
         timeout(JOIN_TIMEOUT, io.read_exact(&mut header))
-            .await.context("SB-FEC lane header timeout")??;
+            .await
+            .context("SB-FEC lane header timeout")??;
         let token = header[..32].try_into().unwrap();
         self.join_lane(
-            (user, token), host, port, usize::from(header[32]), Box::new(io),
+            (user, token),
+            host,
+            port,
+            usize::from(header[32]),
+            Box::new(io),
             Instant::now() + JOIN_TIMEOUT,
-        ).await
+        )
+        .await
     }
 
     async fn join_lane(
@@ -84,18 +92,24 @@ impl Groups {
         io: Lane,
         deadline: Instant,
     ) -> Result<()> {
-        ensure!(index < 3, "invalid SB-FEC lane");
+        ensure!(index < self.count(), "invalid SB-FEC lane");
         ensure!(!host.is_empty() && port != 0, "invalid SB-FEC destination");
         let role = {
             let mut groups = self.0.lock().unwrap();
             if let Some(group) = groups.get_mut(&key) {
-                ensure!(group.host == host && group.port == port, "SB-FEC target mismatch");
+                ensure!(
+                    group.host == host && group.port == port,
+                    "SB-FEC target mismatch"
+                );
                 ensure!(!group.cancel.is_cancelled(), "SB-FEC group cancelled");
-                let lanes = group.lanes.as_mut().context("SB-FEC group already active")?;
+                let lanes = group
+                    .lanes
+                    .as_mut()
+                    .context("SB-FEC group already active")?;
                 ensure!(Instant::now() < group.deadline, "SB-FEC group expired");
                 ensure!(lanes[index].is_none(), "duplicate SB-FEC lane");
                 lanes[index] = Some(io);
-                if lanes.iter().all(Option::is_some) {
+                if lanes[..self.count()].iter().all(Option::is_some) {
                     group.ready.notify_one();
                 }
                 Role::Follow(group.finished.clone(), group.cancel.clone())
@@ -105,12 +119,20 @@ impl Groups {
                 let ready = Arc::new(Notify::new());
                 let cancel = CancellationToken::new();
                 let (done, finished) = watch::channel(());
-                let mut lanes = [None, None, None];
+                let mut lanes = [None, None, None, None];
                 lanes[index] = Some(io);
-                groups.insert(key, Group {
-                    host: host.clone(), port, deadline, lanes: Some(lanes),
-                    ready: ready.clone(), cancel: cancel.clone(), finished,
-                });
+                groups.insert(
+                    key,
+                    Group {
+                        host: host.clone(),
+                        port,
+                        deadline,
+                        lanes: Some(lanes),
+                        ready: ready.clone(),
+                        cancel: cancel.clone(),
+                        finished,
+                    },
+                );
                 Role::Lead(ready, done, cancel)
             }
         };
@@ -125,9 +147,16 @@ impl Groups {
         };
         let _registration = Registration(self, key);
         let serve = async {
-            timeout_at(deadline, ready.notified()).await.context("SB-FEC group timeout")?;
-            let [a, b, c] = self.0.lock().unwrap().get_mut(&key)
-                .and_then(|group| group.lanes.take()).context("missing SB-FEC group")?;
+            timeout_at(deadline, ready.notified())
+                .await
+                .context("SB-FEC group timeout")?;
+            let [a, b, c, mut control] = self
+                .0
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .and_then(|group| group.lanes.take())
+                .context("missing SB-FEC group")?;
             let mut lanes = [
                 a.context("missing SB-FEC lane 0")?,
                 b.context("missing SB-FEC lane 1")?,
@@ -137,16 +166,25 @@ impl Groups {
                 let remote = TcpStream::connect((host.as_str(), port)).await?;
                 remote.set_nodelay(true)?;
                 let [a, b, c] = &mut lanes;
-                tokio::try_join!(ack(a), ack(b), ack(c))?;
+                if let Some(ctrl) = control.as_mut() {
+                    tokio::try_join!(ack(a), ack(b), ack(c), ack(ctrl))?;
+                } else {
+                    tokio::try_join!(ack(a), ack(b), ack(c))?;
+                }
                 Ok::<_, std::io::Error>(remote)
-            }).await.context("SB-FEC target or acknowledgement timeout")??;
+            })
+            .await
+            .context("SB-FEC target or acknowledgement timeout")??;
             // The codec owns both half-closes. Do not cancel the reverse
             // direction when the request has ended but a reply is pending.
-            if self.1 {
+            if let Some(ctrl) = control {
+                sb_h2::fec::run_feedback(lanes, ctrl, remote, true, None).await
+            } else if self.1 {
                 sb_h2::fec::run_auto(lanes, remote, true, None).await
             } else {
                 sb_h2::fec::run_server(lanes, remote).await
-            }.context("SB-FEC relay")
+            }
+            .context("SB-FEC relay")
         };
         tokio::select! {
             biased;
@@ -168,7 +206,10 @@ async fn ack(wire: &mut Lane) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::{future::poll_fn, pin::Pin, task::Poll};
-    use tokio::{io::{DuplexStream, duplex}, net::TcpListener};
+    use tokio::{
+        io::{DuplexStream, duplex},
+        net::TcpListener,
+    };
 
     const USER: Uuid = Uuid::from_u128(1);
     const HOST: &str = "127.0.0.1";
@@ -185,7 +226,8 @@ mod tests {
         poll_fn(|cx| {
             assert!(future.as_mut().poll(cx).is_pending());
             Poll::Ready(())
-        }).await
+        })
+        .await
     }
 
     #[tokio::test]
@@ -194,8 +236,12 @@ mod tests {
         let (_client, first) = pair(2).await;
         let mut leader = Box::pin(groups.join(USER, HOST.into(), 80, first));
         waiting(leader.as_mut()).await;
-        for (idx, host, port) in [(3, HOST, 80), (2, HOST, 80), (1, HOST, 81),
-                                  (0, "localhost", 80)] {
+        for (idx, host, port) in [
+            (3, HOST, 80),
+            (2, HOST, 80),
+            (1, HOST, 81),
+            (0, "localhost", 80),
+        ] {
             let (_peer, io) = pair(idx).await;
             assert!(groups.join(USER, host.into(), port, io).await.is_err());
         }
@@ -213,6 +259,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feedback_ticket_requires_four_matching_lanes_before_target_dial() {
+        let listener = TcpListener::bind((HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let groups = Groups::feedback();
+        let (_a, a) = pair(0).await;
+        let (_b, b) = pair(1).await;
+        let (_c, c) = pair(2).await;
+        let mut first = Box::pin(groups.join(USER, HOST.into(), port, a));
+        let mut second = Box::pin(groups.join(USER, HOST.into(), port, b));
+        let mut third = Box::pin(groups.join(USER, HOST.into(), port, c));
+        waiting(first.as_mut()).await;
+        waiting(second.as_mut()).await;
+        waiting(third.as_mut()).await;
+        for (idx, host) in [(4, HOST), (3, "localhost"), (1, HOST)] {
+            let (_peer, io) = pair(idx).await;
+            assert!(groups.join(USER, host.into(), port, io).await.is_err());
+        }
+        let (_client, io) = pair(3).await;
+        let mut other = Box::pin(groups.join(Uuid::from_u128(2), HOST.into(), port, io));
+        waiting(other.as_mut()).await;
+        assert_eq!(groups.0.lock().unwrap().len(), 2);
+        drop(other);
+        drop(first);
+        assert!(second.await.is_err());
+        assert!(third.await.is_err());
+        assert!(groups.0.lock().unwrap().is_empty());
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn incomplete_group_never_dials_and_cancel_releases_token() {
         let listener = TcpListener::bind((HOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -224,14 +304,31 @@ mod tests {
         waiting(lead.as_mut()).await;
         waiting(follow.as_mut()).await;
         drop(follow);
-        assert!(timeout(Duration::from_secs(1), lead).await.unwrap().is_err());
+        assert!(
+            timeout(Duration::from_secs(1), lead)
+                .await
+                .unwrap()
+                .is_err()
+        );
         let (_client, io) = duplex(128);
-        let err = groups.join_lane(
-            (USER, [42; 32]), HOST.into(), port, 0, Box::new(io), Instant::now(),
-        ).await.unwrap_err();
+        let err = groups
+            .join_lane(
+                (USER, [42; 32]),
+                HOST.into(),
+                port,
+                0,
+                Box::new(io),
+                Instant::now(),
+            )
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("group timeout"));
         assert!(groups.0.lock().unwrap().is_empty());
-        assert!(timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -241,14 +338,23 @@ mod tests {
         for n in 0..=MAX_PENDING {
             let (_client, io) = duplex(128);
             let mut g = Box::pin(groups.join_lane(
-                (USER, [n as u8; 32]), HOST.into(), 80, 0, Box::new(io),
+                (USER, [n as u8; 32]),
+                HOST.into(),
+                80,
+                0,
+                Box::new(io),
                 Instant::now() + JOIN_TIMEOUT,
             ));
             if n < MAX_PENDING {
                 waiting(g.as_mut()).await;
                 held.push(g);
             } else {
-                assert!(g.await.unwrap_err().to_string().contains("too many pending"));
+                assert!(
+                    g.await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("too many pending")
+                );
             }
         }
         drop(held);
@@ -293,14 +399,24 @@ mod tests {
         };
         timeout(Duration::from_secs(5), async {
             let (x, y, z, (), (), ()) = tokio::join!(
-                lead, follow, groups.join(USER, HOST.into(), port, s1),
-                client, target, request,
+                lead,
+                follow,
+                groups.join(USER, HOST.into(), port, s1),
+                client,
+                target,
+                request,
             );
             x.unwrap();
             y.unwrap();
             z.unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(groups.0.lock().unwrap().is_empty());
-        assert!(timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
     }
 }

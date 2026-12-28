@@ -1,10 +1,10 @@
-# sb-rust R2.7.1-fix1 · SB-XHTTP 连接复用与自适应纠错
+# sb-rust R2.7.2 · SB-XHTTP 自适应纠错与连接调度
 
-本次修复 Windows x64 和 Android ARM64 编译 XMUX 时出现的 E0277。程序版本和 APK 版本名仍为 2.7.1 系列，工作流和提交标题标有 `R2.7.1-fix1`。配置与 R2.7.1 相同。请用本包的 `Push-R2.ps1` 生成新提交，重新运行旧提交仍会使用出错的源码。
+R2.7.2 在三路自适应模式中加入双向反馈和按需补发，复用已有的校验 TCP。连接池支持并行打开业务流、根据负载扩组、分开调度大流与短请求，并为 UDP 转发使用独立的连接池。HY2 和 TUIC 保持原实现。
 
 在 SB-XHTTP direct 的客户端出站和服务端入站的 `transport` 中都设 `"fec": "auto"` 即启用复用与自适应纠错。先更新服务端。健康时一组最多 8 个业务共享一条 TCP，遇到明显的单路停顿，新业务可共用三条独立 TCP。已有业务的通道数不变。开启 `"xmux": true` 可以单独复用，也可和固定 `"fec": "xor-2+1"` 一起用。
 
-[配置、算法、验证和回退](docs/R2.7.1.md) · [客户端示例](examples/auto-client.json) · [服务端示例](examples/auto-server.json) · [原版固定纠错](docs/R2.7.0.md)
+[R2.7.2 配置、验证和回退](docs/R2.7.2.md) · [R2.7.1 基础算法](docs/R2.7.1.md) · [客户端示例](examples/auto-client.json) · [服务端示例](examples/auto-server.json) · [原版固定纠错](docs/R2.7.0.md)
 
 未启用新选项时保留原有连接方式。继续沿用 Windows IPv6 UDP 限长、IPv6 优先、HY2 拥塞控制和 TUN 的 DNS 保留队列。Linux 选默认出口时先排除本实例接收流量的 TUN，再按路由优先级选择。
 
@@ -63,7 +63,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R271-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R272-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

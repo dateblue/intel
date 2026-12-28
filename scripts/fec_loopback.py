@@ -119,7 +119,9 @@ class Link(socketserver.BaseRequestHandler):
         with upstream:
             for sock in (self.request, upstream):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            up = threading.Thread(target=forward, args=(self.request, upstream), daemon=True)
+            up = threading.Thread(target=forward,
+                                  args=(self.request, upstream, getattr(self.server, "up_control", None), lane),
+                                  daemon=True)
             up.start()
             forward(upstream, self.request, self.server.control, lane)
             # A downstream FIN can precede the whole upload. Keep the other

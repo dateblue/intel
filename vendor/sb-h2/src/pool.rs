@@ -54,6 +54,7 @@ struct State {
     lease: Mutex<Option<Lease>>,
     ping_started: AtomicUsize,
     low_ms: AtomicUsize,
+    bulk_tick: AtomicUsize,
 }
 
 struct Owner {
@@ -78,7 +79,7 @@ impl fmt::Debug for MuxConn {
     }
 }
 
-pub(super) struct Permit(Arc<State>);
+pub(super) struct Permit(Arc<State>, AtomicUsize);
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -96,11 +97,21 @@ impl Permit {
         self.0.progress.check()
     }
 
-    pub(super) fn sent(&self) {
+    // Per POST, so many tiny responses do not masquerade as one download.
+    fn account(&self, n: usize) {
+        let old = self.1.fetch_add(n, Ordering::Relaxed);
+        let new = old.wrapping_add(n);
+        if new >= 512 * 1024 && old >> 16 != new >> 16 {
+            self.0.bulk_tick.store(self.0.tick(), Ordering::Relaxed);
+        }
+    }
+    pub(super) fn sent(&self, n: usize) {
+        self.account(n);
         self.0.progress.measure.notify_one();
     }
 
     pub(super) fn received(&self, n: usize, downstream_blocked: bool) {
+        self.account(n);
         let p = &self.0.progress;
         let now = p.received();
         p.measure.notify_one();
@@ -143,7 +154,7 @@ impl State {
             self.changed.notify_one();
         }
         self.progress.measure.notify_one();
-        Ok((sender, Permit(self.clone())))
+        Ok((sender, Permit(self.clone(), AtomicUsize::new(0))))
     }
 
     // This task owns the only idle timer. Admission and expiry are serialized
@@ -286,6 +297,7 @@ impl MuxConn {
             progress: Progress::new(fast),
             ping_started: AtomicUsize::new(0),
             low_ms: AtomicUsize::new(0),
+            bulk_tick: AtomicUsize::new(0),
         });
         let owner = Arc::new(Owner {
             state: state.clone(),
@@ -331,6 +343,12 @@ impl MuxConn {
         a.sender.is_some() && !state.progress.expired.load(Ordering::Acquire)
     }
 
+    pub fn bulk_active(&self) -> bool {
+        let state = &self.0.state;
+        let last = state.bulk_tick.load(Ordering::Relaxed);
+        last != 0 && state.tick().wrapping_sub(last) < 900 && state.active() > 0
+    }
+
     pub fn active(&self) -> usize {
         self.0.state.active()
     }
@@ -354,7 +372,30 @@ impl MuxConn {
         fec: bool,
         auto: bool,
     ) -> io::Result<(Stream, Option<http::HeaderValue>)> {
-        let req = post(self.0.uri.clone(), vision, fec, true, auto)?;
+        self.open_profile(vision, fec, auto, false)
+            .await
+            .map(|(s, c, _)| (s, c))
+    }
+
+    /// Missing acknowledgement means a v1 server. Only a full, exact echo
+    /// enables the additional authenticated control POST.
+    pub async fn open_profile(
+        &self,
+        vision: bool,
+        fec: bool,
+        auto: bool,
+        offer: bool,
+    ) -> io::Result<(Stream, Option<http::HeaderValue>, bool)> {
+        let mut req = post(self.0.uri.clone(), vision, fec, true, auto)?;
+        if offer {
+            if !auto || !fec {
+                return Err(invalid("feedback requires adaptive FEC"));
+            }
+            req.headers_mut().insert(
+                super::GAP_HEADER,
+                http::HeaderValue::from_static(super::GAP_MODE),
+            );
+        }
         let (sender, permit) = self.0.state.begin()?;
         let mut ready = sender.ready().await.map_err(|e| {
             self.retire();
@@ -368,9 +409,14 @@ impl MuxConn {
         let r = reply.await.map_err(io::Error::other)?;
         let cert = response_profile(&r, vision, fec, true, auto)?;
         self.0.state.progress.received();
+        let r_gap = r.headers().contains_key(super::GAP_HEADER);
+        if (r_gap && !offer) || !super::matches_gap(r.headers(), r_gap) {
+            return Err(invalid("unexpected feedback capability"));
+        }
         let mut stream = Stream::new(r.into_body(), tx, self.0.state.progress.fast);
         stream.pooled = Some(permit);
-        Ok((stream, cert))
+        let gap = r_gap;
+        Ok((stream, cert, gap))
     }
 }
 

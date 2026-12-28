@@ -3,7 +3,10 @@ use crate::proxy::{AnyStream, ProxyStream};
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::{
@@ -16,25 +19,44 @@ async fn register(lane: &mut AnyStream, mut ticket: [u8; 33], index: u8) -> io::
     lane.write_all(&ticket).await?;
     lane.flush().await?;
     if lane.read_u8().await? != 0xa7 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SB-FEC readiness"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SB-FEC readiness",
+        ));
     }
     Ok(())
 }
 
 pub(super) async fn client(lanes: [AnyStream; 3]) -> io::Result<AnyStream> {
-    client_profile(lanes, None, None).await
+    client_profile(lanes, None, None, None).await
 }
 
 pub(super) async fn client_profile(
     mut lanes: [AnyStream; 3],
     mode: Option<Arc<AtomicU8>>,
     slot: Option<super::xmux::Lease>,
+    mut control: Option<AnyStream>,
 ) -> io::Result<AnyStream> {
     let mut ticket = [0u8; 33];
-    rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut ticket[..32])
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut ticket[..32])
         .map_err(|_| io::Error::other("SB-FEC session randomness unavailable"))?;
     let [a, b, c] = &mut lanes;
-    tokio::try_join!(register(a, ticket, 0), register(b, ticket, 1), register(c, ticket, 2))?;
+    if let Some(ctrl) = control.as_mut() {
+        tokio::try_join!(
+            register(a, ticket, 0),
+            register(b, ticket, 1),
+            register(c, ticket, 2),
+            register(ctrl, ticket, 3)
+        )?;
+    } else {
+        tokio::try_join!(
+            register(a, ticket, 0),
+            register(b, ticket, 1),
+            register(c, ticket, 2)
+        )?;
+    }
     let (local, mut bridge) = tokio::io::duplex(128 * 1024);
     let failed = Arc::new(AtomicBool::new(false));
     let flag = failed.clone();
@@ -42,7 +64,9 @@ pub(super) async fn client_profile(
         // Keep the slot reserved until all three H2 streams finish, even
         // when the application has already observed both half-closes.
         let _slot = slot;
-        let result = if let Some(mode) = mode {
+        let result = if let Some(ctrl) = control {
+            sb_h2::fec::run_feedback(lanes, ctrl, &mut bridge, false, mode).await
+        } else if let Some(mode) = mode {
             sb_h2::fec::run_auto(lanes, &mut bridge, false, Some(mode)).await
         } else {
             sb_h2::fec::run(lanes, &mut bridge).await
@@ -52,7 +76,13 @@ pub(super) async fn client_profile(
             tracing::debug!(%err, "SB-FEC stopped");
         }
     });
-    Ok(Box::new(FecStream { local, worker, failed, read_fin: false, write_fin: false }))
+    Ok(Box::new(FecStream {
+        local,
+        worker,
+        failed,
+        read_fin: false,
+        write_fin: false,
+    }))
 }
 
 struct FecStream {
@@ -76,12 +106,23 @@ impl Drop for FecStream {
 }
 
 impl AsyncRead for FecStream {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         match Pin::new(&mut self.local).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0
-                && self.failed.load(Ordering::Acquire) =>
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "SB-FEC transfer failed"))),
+            Poll::Ready(Ok(()))
+                if buf.filled().len() == before
+                    && buf.remaining() > 0
+                    && self.failed.load(Ordering::Acquire) =>
+            {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "SB-FEC transfer failed",
+                )))
+            }
             Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0 => {
                 self.read_fin = true;
                 Poll::Ready(Ok(()))
@@ -91,7 +132,11 @@ impl AsyncRead for FecStream {
     }
 }
 impl AsyncWrite for FecStream {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.local).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

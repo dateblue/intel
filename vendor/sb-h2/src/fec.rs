@@ -4,8 +4,13 @@
 //! is an explicit FIN. Lanes 0/1 carry the two halves (zero pad on the right)
 //! and lane 2 their XOR. After both FINs the server sends a two-byte
 //! receipt ('F', 0x20 | lane) on each lane. Private to SB-XHTTP.
-use std::{io, sync::{Arc, atomic::AtomicU8}, time::Duration};
+use std::{
+    io,
+    sync::{Arc, atomic::AtomicU8},
+    time::Duration,
+};
 mod adaptive;
+mod repair;
 pub use adaptive::LATE_REPAIR;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -35,7 +40,8 @@ fn expired(_: tokio::time::error::Elapsed) -> io::Error {
 }
 
 fn advance(seq: u64) -> io::Result<u64> {
-    seq.checked_add(1).ok_or_else(|| invalid("SB-FEC sequence exhausted"))
+    seq.checked_add(1)
+        .ok_or_else(|| invalid("SB-FEC sequence exhausted"))
 }
 
 fn xor(dst: &mut [u8], rhs: &[u8]) {
@@ -74,11 +80,7 @@ fn encode_lane(seq: u64, data: &[u8], lane: usize) -> Vec<u8> {
 // Offer every frame to all three writers. A full lane may miss this
 // stripe, but *two* distinct lanes must take it before we read more.
 // FIN goes to all three, even if one is temporarily lagging behind.
-async fn publish(
-    tx: &[Sender<Vec<u8>>; 3],
-    seq: u64,
-    data: &[u8],
-) -> io::Result<()> {
+async fn publish(tx: &[Sender<Vec<u8>>; 3], seq: u64, data: &[u8]) -> io::Result<()> {
     let mut pending = [None, None, None];
     let mut accepted = 0;
     for (i, frame) in encode(seq, data).into_iter().enumerate() {
@@ -95,7 +97,8 @@ async fn publish(
             r = tx[1].reserve(), if pending[1].is_some() => (1, r),
             r = tx[2].reserve(), if pending[2].is_some() => (2, r),
         };
-        slot.map_err(|_| lost_writer())?.send(pending[i].take().expect("pending lane"));
+        slot.map_err(|_| lost_writer())?
+            .send(pending[i].take().expect("pending lane"));
         accepted += 1;
     }
     Ok(())
@@ -130,7 +133,9 @@ async fn write_lane<W: AsyncWrite + Unpin>(
         timeout(STALL, async {
             wire.write_all(&frame).await?;
             wire.flush().await
-        }).await.map_err(expired)??;
+        })
+        .await
+        .map_err(expired)??;
     }
     // The server's write half must outlive its FIN to send the final
     // receipt, including when its application was the first to close.
@@ -173,8 +178,15 @@ async fn read_lane<R: AsyncRead + Unpin>(
             }
             let mut data = vec![0; len.div_ceil(2)];
             wire.read_exact(&mut data).await?;
-            Ok(Piece { seq, len, data, arrived: observe.then(tokio::time::Instant::now) })
-        }).await.map_err(expired)??;
+            Ok(Piece {
+                seq,
+                len,
+                data,
+                arrived: observe.then(tokio::time::Instant::now),
+            })
+        })
+        .await
+        .map_err(expired)??;
         previous = Some(piece.seq);
         let fin = piece.len == 0;
         tx.send(piece).await.map_err(|_| lost_writer())?;
@@ -187,7 +199,10 @@ async fn read_lane<R: AsyncRead + Unpin>(
 // The last lane may still carry old pieces. Consume them so that its peer
 // can flush normally. A premature wire EOF is never a successful FIN.
 async fn drain_fin(
-    rx: &mut Receiver<Piece>, end: u64, lane: usize, feedback: &mut adaptive::Feedback,
+    rx: &mut Receiver<Piece>,
+    end: u64,
+    lane: usize,
+    feedback: &mut adaptive::Feedback,
 ) -> io::Result<()> {
     while let Some(p) = rx.recv().await {
         feedback.received(lane, &p);
@@ -206,6 +221,7 @@ async fn assemble<W: AsyncWrite + Unpin>(
     mut rx: [Receiver<Piece>; 3],
     automatic: bool,
     mut feedback: adaptive::Feedback,
+    mut rescue: Option<repair::Receiver>,
 ) -> io::Result<()> {
     // TCP preserves each lane's order. At most one lane can be ahead of
     // the next required stripe, because each stripe went to at least two.
@@ -213,7 +229,9 @@ async fn assemble<W: AsyncWrite + Unpin>(
     let mut head: [Option<Piece>; 3] = [None, None, None];
     let mut next = 0;
     let mut stripe_deadline = None;
+    let mut gap_at = None;
     let mut trace = std::env::var_os("SB_TEST_TRACE").is_some();
+    let mut gap_trace = trace;
     loop {
         let [a, b, c] = &mut rx;
         let receive = async {
@@ -223,17 +241,53 @@ async fn assemble<W: AsyncWrite + Unpin>(
                 x = c.recv(), if head[2].is_none() => (2, x),
             }
         };
+        // Never inject side-band data into an ordered lane. Consume it only
+        // alongside one present original for the *current* stripe. A newer
+        // parity piece may already be waiting in head[2].
+        let one_original = head[..2]
+            .iter()
+            .flatten()
+            .any(|p| p.seq == next && p.len > 0);
+        let receive = async {
+            if one_original && let Some(ctrl) = rescue.as_mut().filter(|c| c.active()) {
+                let due =
+                    *gap_at.get_or_insert_with(|| tokio::time::Instant::now() + repair::GRACE);
+                tokio::select! {
+                    biased;
+                    received = receive => received,
+                    p = ctrl.recover(next, due) => {
+                        if gap_trace {
+                            eprintln!("SB-FEC gap filled seq={next}");
+                            gap_trace = false;
+                        }
+                        (2, Some(p))
+                    }
+                }
+            } else {
+                receive.await
+            }
+        };
         // A sparse stripe can have exactly two pieces on the wire. If one
         // never starts arriving, the lane's own partial-frame timer cannot
         // help. Bound the whole gap, without imposing a timeout on idle flows.
         let (i, p) = if automatic && head.iter().any(Option::is_some) {
             let limit = *stripe_deadline.get_or_insert_with(|| tokio::time::Instant::now() + STALL);
-            tokio::time::timeout_at(limit, receive).await.map_err(expired)?
+            tokio::time::timeout_at(limit, receive)
+                .await
+                .map_err(expired)?
         } else {
             receive.await
         };
         let p = p.ok_or_else(lost_reader)?;
         feedback.received(i, &p);
+        if p.len != 0
+            && let Some(ctrl) = rescue.as_mut()
+        {
+            ctrl.original(i, p.seq);
+        }
+        if let (Some(seq), Some(ctrl)) = (feedback.confirmed.take(), rescue.as_mut()) {
+            ctrl.verified(seq);
+        }
         if p.seq < next {
             if p.len == 0 {
                 return Err(invalid("SB-FEC early FIN"));
@@ -247,7 +301,10 @@ async fn assemble<W: AsyncWrite + Unpin>(
             head[i] = Some(p);
             continue;
         }
-        let Some(j) = head.iter().position(|x| x.as_ref().is_some_and(|x| x.seq == next)) else {
+        let Some(j) = head
+            .iter()
+            .position(|x| x.as_ref().is_some_and(|x| x.seq == next))
+        else {
             head[i] = Some(p);
             continue;
         };
@@ -263,10 +320,19 @@ async fn assemble<W: AsyncWrite + Unpin>(
             // Signal EOF promptly, without waiting for the late copy or
             // closing the opposite direction.
             timeout(STALL, app.shutdown()).await.map_err(expired)??;
-            return timeout(STALL, drain_fin(&mut rx[missing], next, missing, &mut feedback)).await.map_err(expired)?;
+            return timeout(
+                STALL,
+                drain_fin(&mut rx[missing], next, missing, &mut feedback),
+            )
+            .await
+            .map_err(expired)?;
         }
         let len = p.len;
-        let (mut left, mut right) = if i < j { (p.data, other.data) } else { (other.data, p.data) };
+        let (mut left, mut right) = if i < j {
+            (p.data, other.data)
+        } else {
+            (other.data, p.data)
+        };
         if missing != 2 {
             xor(&mut right, &left);
             if missing == 0 {
@@ -281,15 +347,25 @@ async fn assemble<W: AsyncWrite + Unpin>(
             app.write_all(&left).await?;
             app.write_all(&right[..len / 2]).await?;
             app.flush().await
-        }).await.map_err(expired)??;
+        })
+        .await
+        .map_err(expired)??;
         feedback.delivered(missing, next, len);
         stripe_deadline = None;
+        gap_at = None;
         next = advance(next)?;
+        if let Some(ctrl) = rescue.as_mut() {
+            ctrl.progress(next, missing == 2);
+        }
     }
 }
 
 async fn transfer<S, A>(
-    lanes: &mut [S; 3], app: A, server: bool, policy: Option<adaptive::Policy>,
+    lanes: &mut [S; 3],
+    app: A,
+    server: bool,
+    policy: Option<adaptive::Policy>,
+    rescue: Option<repair::Receiver>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -315,7 +391,7 @@ where
         read_lane(r0, 0, u0, observe),
         read_lane(r1, 1, u1, observe),
         read_lane(r2, 2, u2, observe),
-        assemble(output, [p0, p1, p2], automatic, feedback)
+        assemble(output, [p0, p1, p2], automatic, feedback, rescue)
     )?;
     Ok(())
 }
@@ -341,13 +417,17 @@ async fn receipt<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn session<S, A>(
-    mut lanes: [S; 3], app: A, server: bool, policy: Option<adaptive::Policy>,
+    mut lanes: [S; 3],
+    app: A,
+    server: bool,
+    policy: Option<adaptive::Policy>,
+    rescue: Option<repair::Receiver>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    transfer(&mut lanes, app, server, policy).await?;
+    transfer(&mut lanes, app, server, policy, rescue).await?;
     // A successful H2 write may only have queued DATA. Dropping the client
     // drivers now could cut off the upload tail. The server acknowledges
     // only after receiving all upload FINs and writing to the target.
@@ -355,8 +435,14 @@ where
     // This barrier is after the application half-closes in both directions.
     let [a, b, c] = &mut lanes;
     timeout(STALL, async {
-        tokio::try_join!(receipt(a, 0, server), receipt(b, 1, server), receipt(c, 2, server))
-    }).await.map_err(expired)??;
+        tokio::try_join!(
+            receipt(a, 0, server),
+            receipt(b, 1, server),
+            receipt(c, 2, server)
+        )
+    })
+    .await
+    .map_err(expired)??;
     Ok(())
 }
 
@@ -368,7 +454,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    session(lanes, app, false, None).await
+    session(lanes, app, false, None, None).await
 }
 
 /// Server endpoint for [run]. Application EOF only closes one direction.
@@ -377,7 +463,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    session(lanes, app, true, None).await
+    session(lanes, app, true, None, None).await
 }
 
 /// Adaptive sending, with identical lane framing and completion receipts.
@@ -385,13 +471,49 @@ where
 /// 2 = reduce overhead. The receiver ORs in [LATE_REPAIR] for a verified
 /// early delivery. Use one independent signal per flow.
 pub async fn run_auto<S, A>(
-    lanes: [S; 3], app: A, server: bool, mode: Option<Arc<AtomicU8>>,
+    lanes: [S; 3],
+    app: A,
+    server: bool,
+    mode: Option<Arc<AtomicU8>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    session(lanes, app, server, Some(adaptive::Policy::new(mode))).await
+    session(lanes, app, server, Some(adaptive::Policy::new(mode)), None).await
+}
+
+/// A negotiated side stream shares the parity TCP, but not its DATA sequence
+/// or flow-control window. No detached worker may outlive the FEC session.
+pub async fn run_feedback<S, A>(
+    lanes: [S; 3],
+    control: S,
+    app: A,
+    server: bool,
+    mode: Option<Arc<AtomicU8>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    A: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (handle, rx, pump) = repair::channel(mode.clone());
+    let mut policy =
+        adaptive::Policy::new(Some(mode.unwrap_or_else(|| Arc::new(AtomicU8::new(0)))));
+    policy.repairs = Some(handle);
+    let core = session(lanes, app, server, Some(policy), Some(rx));
+    tokio::pin!(core);
+    if std::env::var_os("SB_TEST_TRACE").is_some() {
+        eprintln!("SB-FEC feedback active");
+    }
+    tokio::select! {
+        r = &mut core => r,
+        done = pump.run(control) => {
+            if done.is_err() && std::env::var_os("SB_TEST_TRACE").is_some() {
+                eprintln!("SB-FEC feedback unavailable");
+            }
+            core.await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -415,14 +537,17 @@ mod tests {
             let (mut user, client) = duplex(STRIPE);
             let (mut site, server) = duplex(STRIPE);
             let bulk: Vec<_> = (0..STRIPE * (QUEUED + 6) + 1)
-                .map(|i| (i.wrapping_mul(17) % 251) as u8).collect();
+                .map(|i| (i.wrapping_mul(17) % 251) as u8)
+                .collect();
             let (resume, resumed) = tokio::sync::oneshot::channel();
             let relay = async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 // Hold the lane even longer if necessary, until both
                 // directions have demonstrably progressed without it.
                 resumed.await.unwrap();
-                tokio::io::copy_bidirectional(&mut near, &mut far).await.unwrap();
+                tokio::io::copy_bidirectional(&mut near, &mut far)
+                    .await
+                    .unwrap();
             };
             let exchange = async {
                 timeout(Duration::from_millis(100), async {
@@ -430,7 +555,9 @@ mod tests {
                     let mut first = [0; 18];
                     site.read_exact(&mut first).await.unwrap();
                     assert_eq!(&first, b"very short request");
-                }).await.expect("first bytes waited for the stalled lane");
+                })
+                .await
+                .expect("first bytes waited for the stalled lane");
                 let send = async {
                     user.write_all(&bulk).await.unwrap();
                     user.shutdown().await.unwrap();
@@ -449,8 +576,15 @@ mod tests {
                 resume.send(()).unwrap();
             };
             let (client, server, _, _) = timeout(Duration::from_secs(5), async {
-                tokio::join!(run(from_client, client), run_server(to_server, server), relay, exchange)
-            }).await.expect("delayed lane blocked exchange or FIN");
+                tokio::join!(
+                    run(from_client, client),
+                    run_server(to_server, server),
+                    relay,
+                    exchange
+                )
+            })
+            .await
+            .expect("delayed lane blocked exchange or FIN");
             client.unwrap();
             server.unwrap();
         }
@@ -483,7 +617,9 @@ mod tests {
         };
         let (ret, ()) = timeout(Duration::from_secs(2), async {
             tokio::join!(run_server(local, app), send)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         ret.unwrap();
     }
 
@@ -521,9 +657,14 @@ mod tests {
                 r = &mut client => panic!("premature client completion {r:?}"),
                 _ = finish => {}
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         peer[2].write_all(&[b'F', 0x22]).await.unwrap();
-        timeout(Duration::from_secs(2), client).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), client)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -542,7 +683,9 @@ mod tests {
             peer[0].write_all(receipt).await.unwrap();
             peer[0].shutdown().await.unwrap();
             let err = timeout(Duration::from_secs(2), run(local, app))
-                .await.unwrap().unwrap_err();
+                .await
+                .unwrap()
+                .unwrap_err();
             assert_eq!(err.kind(), kind);
         }
     }
@@ -562,7 +705,9 @@ mod tests {
             peer[0].write_all(frame).await.unwrap();
             peer[0].shutdown().await.unwrap();
             let err = timeout(Duration::from_secs(2), run(local, &mut app))
-                .await.unwrap().unwrap_err();
+                .await
+                .unwrap()
+                .unwrap_err();
             assert_eq!(err.kind(), expected);
             // Caller still owns the borrowed app and can publish an error.
             app.write_all(b"x").await.unwrap();
@@ -582,7 +727,9 @@ mod tests {
             peer[0].write_all(&a[0]).await.unwrap();
             peer[1].write_all(&b[1]).await.unwrap();
             let err = timeout(Duration::from_secs(2), run(local, app))
-                .await.unwrap().unwrap_err();
+                .await
+                .unwrap()
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
     }
@@ -601,8 +748,13 @@ mod tests {
             }
         }
         for lane in &mut peer {
-            assert_eq!(timeout(Duration::from_secs(1), lane.read(&mut [0]))
-                .await.unwrap().unwrap(), 0);
+            assert_eq!(
+                timeout(Duration::from_secs(1), lane.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
         }
     }
 }

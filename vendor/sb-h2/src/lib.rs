@@ -33,6 +33,12 @@ pub fn matches_auto(headers: &HeaderMap, enabled: bool) -> bool {
     matches_mode(headers, AUTO_HEADER, AUTO_MODE, enabled)
 }
 
+pub const GAP_HEADER: &str = "x-sbxhttp-gap";
+pub const GAP_MODE: &str = "feedback-v1";
+pub fn matches_gap(headers: &HeaderMap, enabled: bool) -> bool {
+    matches_mode(headers, GAP_HEADER, GAP_MODE, enabled)
+}
+
 pub const FEC_HEADER: &str = "x-sbxhttp-fec";
 pub const FEC_MODE: &str = "xor-2+1-v1";
 
@@ -471,7 +477,7 @@ impl AsyncWrite for Stream {
         s.tx.send_data(Bytes::copy_from_slice(&b[..n]), false)
             .map_err(io::Error::other)?;
         if let Some(p) = &stream.pooled {
-            p.sent();
+            p.sent(n);
         }
         Poll::Ready(Ok(n))
     }

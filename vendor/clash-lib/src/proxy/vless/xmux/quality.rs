@@ -103,6 +103,12 @@ impl Quality {
                 .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(5))
     }
 
+    pub(super) fn recent_rtt(&self, now: Instant) -> Option<usize> {
+        self.baseline
+            .filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_secs(60))
+            .map(|v| v.0)
+    }
+
     pub(super) fn decision(&self, now: Instant) -> (bool, u8) {
         if live(self.conserve, now) {
             (false, 2)

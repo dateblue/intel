@@ -173,7 +173,7 @@ def run(exe, mode, *, vision=False, reject_origin=None, only_mux=False, unpooled
             waiting = pool.submit(connect, socks, target, client_tls, entered)
             assert entered.wait(5)
             try:
-                extra = waiting.result(timeout=.25)
+                extra = waiting.result(timeout=.015)
             except FutureTimeout:
                 assert not waiting.done(), "seventeenth flow failed rather than waiting"
             else:

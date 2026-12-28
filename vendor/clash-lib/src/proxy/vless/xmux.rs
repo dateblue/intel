@@ -33,13 +33,34 @@ use scope::Scope;
 // Two groups absorb bursts without queuing. If both remain full, grow
 // gradually instead of stranding a web request behind 16 long-lived sockets.
 const EAGER_GROUPS: usize = 2;
-const OVERFLOW_WAIT: Duration = Duration::from_millis(800);
+const UDP_PACK: usize = 2;
+const UDP_EAGER: usize = 4;
+
+fn wait_budget(rtt: Option<usize>, queued: usize, recent_release: bool) -> Duration {
+    // Reserve a little longer when connections are turning over, but bound
+    // admission delay even on a long path. A burst earns earlier expansion.
+    let base = (rtt.unwrap_or(45) * 2).clamp(60, 180);
+    Duration::from_millis(if queued >= 4 {
+        (base / 2).max(40)
+    } else if recent_release {
+        (base + 30).min(200)
+    } else {
+        base
+    } as u64)
+}
+struct Pending<'a>(&'a AtomicUsize);
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 const FLOWS: usize = 8;
 const MAX_GROUPS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct Pool {
     groups: Mutex<Vec<Arc<Group>>>,
+    queued: AtomicUsize,
     changed: Arc<Notify>,
 }
 
@@ -63,6 +84,10 @@ struct Group {
     lanes: [AsyncMutex<Option<Carrier>>; 3],
     feedback: Mutex<Feedback>,
     auto: bool,
+    // Last authenticated adaptive POST on this group. 0 unknown, 1 legacy,
+    // 2 negotiated a duplex side stream on the existing parity carrier.
+    capability: AtomicU8,
+    released: Mutex<Option<Instant>>,
 }
 
 pub(super) struct Lease {
@@ -84,6 +109,7 @@ impl Drop for Lease {
                 .modes
                 .retain(|f| f.strong_count() > 0);
         }
+        *self.group.released.lock().unwrap() = Some(Instant::now());
         self.group.active.fetch_sub(1, Ordering::AcqRel);
         self.group.changed.notify_waiters();
     }
@@ -98,28 +124,33 @@ impl Group {
             auto,
             lanes: Default::default(),
             feedback: Mutex::default(),
+            capability: AtomicU8::new(0),
+            released: Mutex::new(None),
         })
     }
 
     // Prefer a healthy warm connection over a recently delayed connection
     // or a cold dial. Keep packing the first bundle when quality is equal.
     // This comparison never changes the selected peer or the address family.
-    fn rank(&self) -> u8 {
+    fn rank(&self) -> (u8, bool) {
         let Ok(lane) = self.lanes[0].try_lock() else {
-            return 2;
+            return (2, false);
         };
         let Some(c) = lane.as_ref().filter(|c| c.conn.reusable()) else {
-            return 3;
+            return (3, false);
         };
         if c.conn.stalled() {
-            return 4;
+            return (4, false);
         }
-        u8::from(
-            self.feedback
-                .lock()
-                .unwrap()
-                .quality
-                .impaired(Instant::now()),
+        (
+            u8::from(
+                self.feedback
+                    .lock()
+                    .unwrap()
+                    .quality
+                    .impaired(Instant::now()),
+            ),
+            c.conn.bulk_active(),
         )
     }
 
@@ -188,13 +219,14 @@ impl Group {
 }
 
 impl Pool {
-    async fn acquire(&self, scope: Scope, share: bool, auto: bool) -> io::Result<Lease> {
+    async fn acquire(&self, scope: Scope, share: bool, auto: bool, udp: bool) -> io::Result<Lease> {
         if !share {
             return Ok(Group::new(scope, self.changed.clone(), auto).reserve());
         }
-        let expand = tokio::time::Instant::now() + OVERFLOW_WAIT;
+        let start = tokio::time::Instant::now();
+        let mut _waiting = None;
+        let mut expand = None;
         loop {
-            let overflow = tokio::time::Instant::now() >= expand;
             let wake = self.changed.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
@@ -204,22 +236,42 @@ impl Pool {
                 groups.retain(|g| g.scope.epoch == scope.epoch);
                 let mut count = 0;
                 let mut best = None;
+                let mut rtt = None;
+                let now = Instant::now();
+                let mut recent = false;
                 for g in groups.iter().filter(|g| g.scope == scope) {
                     count += 1;
-                    if g.active.load(Ordering::Acquire) < FLOWS {
-                        let rank = g.rank();
-                        if rank == 0 {
-                            return Ok(g.reserve());
-                        }
-                        if best.is_none_or(|(r, _)| rank < r) {
-                            best = Some((rank, g));
-                        }
+                    let active = g.active.load(Ordering::Acquire);
+                    if active >= FLOWS {
+                        rtt = rtt.or_else(|| g.feedback.lock().unwrap().quality.recent_rtt(now));
+                        recent |= g.released.lock().unwrap().is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_millis(150)
+                        });
+                        continue;
+                    }
+                    let (rank, bulk) = g.rank();
+                    let loaded = bulk && active != 0;
+                    let score = (rank >= 4, loaded, rank, active);
+                    if best.as_ref().is_none_or(|(old, _)| score < *old) {
+                        best = Some((score, g.clone()));
                     }
                 }
-                if let Some((_, group)) = best {
-                    return Ok(group.reserve());
+                let eager = if udp { UDP_EAGER } else { EAGER_GROUPS };
+                if let Some(((stalled, heavy, _, active), ref g)) = best {
+                    // UDP uses a distinct pool with a soft two-association limit.
+                    // Do not fan out without bound; prefer reusing the least
+                    // loaded group beyond that limit to blocking a new flow.
+                    let isolate = heavy || stalled || (udp && active >= UDP_PACK);
+                    if !isolate || count >= eager {
+                        return Ok(g.reserve());
+                    }
                 }
-                if count < EAGER_GROUPS || overflow {
+                if count >= eager && expand.is_none() {
+                    let queued = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+                    _waiting = Some(Pending(&self.queued));
+                    expand = Some(start + wait_budget(rtt, queued, recent));
+                }
+                if count < eager || expand.is_some_and(|at| tokio::time::Instant::now() >= at) {
                     if groups.len() == MAX_GROUPS
                         && let Some(i) = groups
                             .iter()
@@ -228,17 +280,20 @@ impl Pool {
                         groups.remove(i);
                     }
                     if groups.len() < MAX_GROUPS {
-                        let group = Group::new(scope, self.changed.clone(), auto);
-                        let slot = group.reserve();
-                        groups.push(group);
+                        let g = Group::new(scope, self.changed.clone(), auto);
+                        let slot = g.reserve();
+                        groups.push(g);
                         return Ok(slot);
+                    }
+                    if let Some((_, g)) = best {
+                        return Ok(g.reserve());
                     }
                 }
             }
-            if overflow {
-                wake.await;
+            if let Some(at) = expand.filter(|t| *t > tokio::time::Instant::now()) {
+                let _ = tokio::time::timeout_at(at, wake).await;
             } else {
-                let _ = tokio::time::timeout_at(expand, wake).await;
+                wake.await;
             }
         }
     }
@@ -260,6 +315,24 @@ struct Dial<'a> {
     resolver: &'a ThreadSafeDNSResolver,
     connector: &'a dyn RemoteConnector,
     stamp: u64,
+    udp: bool,
+}
+
+struct Lane {
+    io: AnyStream,
+    chain: Vec<String>,
+    feedback: bool,
+}
+struct Extra {
+    b: AnyStream,
+    c: AnyStream,
+    control: Option<AnyStream>,
+}
+struct Started {
+    first: Lane,
+    slot: Lease,
+    coded: bool,
+    extra: Option<Extra>,
 }
 
 impl Handler {
@@ -269,6 +342,7 @@ impl Handler {
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
+        udp: bool,
     ) -> io::Result<ConnectedStream> {
         let stamp = quic_dial::epoch();
         let d = &Dial {
@@ -277,8 +351,17 @@ impl Handler {
             resolver,
             connector,
             stamp,
+            udp,
         };
-        let ((primary, chain, slot, coded), addr) = peer::dial_xhttp(
+        let (
+            Started {
+                first,
+                slot,
+                coded,
+                extra,
+            },
+            addr,
+        ) = peer::dial_xhttp(
             resolver,
             self.name(),
             &self.opts.server,
@@ -289,15 +372,27 @@ impl Handler {
         .await
         .map_err(io::Error::other)?;
         check_epoch(stamp)?;
+        let Lane {
+            io: primary,
+            chain,
+            feedback,
+        } = first;
         let io: AnyStream = if coded {
-            // Additional lanes are pinned to the winning peer. Registration
-            // occurs only after every POST has acknowledged its exact mode.
-            let (b, c) = tokio::try_join!(
-                self.lane(d, &slot.group, 1, true),
-                self.lane(d, &slot.group, 2, true)
-            )?;
+            let Extra { b, c, control } = match extra {
+                Some(e) if e.control.is_some() == feedback => e,
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "inconsistent FEC capability",
+                    ));
+                }
+                None => self.extras(d, &slot.group, feedback).await?,
+            };
             check_epoch(stamp)?;
-            fec::client_profile([primary, b.0, c.0], slot.flag.clone(), Some(slot)).await?
+            slot.group
+                .capability
+                .store(if feedback { 2 } else { 1 }, Ordering::Release);
+            fec::client_profile([primary, b, c], slot.flag.clone(), Some(slot), control).await?
         } else {
             Box::new(Tracked {
                 inner: primary,
@@ -309,11 +404,38 @@ impl Handler {
         Ok(Connected::via(io, self.name(), chain))
     }
 
-    async fn begin_mux(
-        &self,
-        d: &Dial<'_>,
-        addr: SocketAddr,
-    ) -> io::Result<(AnyStream, Vec<String>, Lease, bool)> {
+    async fn extras(&self, d: &Dial<'_>, group: &Group, feedback: bool) -> io::Result<Extra> {
+        // The fourth H2 stream is on the parity socket. It has its own
+        // receive window, so a future parity stripe cannot block a repair.
+        let optional = async {
+            if feedback {
+                Ok::<_, io::Error>(Some(self.lane(d, group, 2, true, true).await?))
+            } else {
+                Ok(None)
+            }
+        };
+        let (b, c, ctrl) = tokio::try_join!(
+            self.lane(d, group, 1, true, false),
+            self.lane(d, group, 2, true, false),
+            optional
+        )?;
+        if b.feedback != feedback
+            || c.feedback != feedback
+            || ctrl.as_ref().is_some_and(|v| !v.feedback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FEC lane negotiation mismatch",
+            ));
+        }
+        Ok(Extra {
+            b: b.io,
+            c: c.io,
+            control: ctrl.map(|v| v.io),
+        })
+    }
+
+    async fn begin_mux(&self, d: &Dial<'_>, addr: SocketAddr) -> io::Result<Started> {
         let scope = Scope {
             epoch: d.stamp,
             peer: addr,
@@ -330,8 +452,13 @@ impl Handler {
         };
         // Never reuse an ad-hoc connector across different routing decisions.
         let share = std::ptr::addr_eq(d.connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
-        let mut slot = self.mux.acquire(scope, share, d.x.fec_auto).await?;
-        let coded = if d.x.fec_auto {
+        let pool = if d.udp { &self.udp_mux } else { &self.mux };
+        let mut slot = pool
+            .acquire(scope, share, d.x.fec_auto && !d.udp, d.udp)
+            .await?;
+        let coded = if d.udp {
+            false
+        } else if d.x.fec_auto {
             let (coded, mode) = slot.group.update(None);
             if coded {
                 let flag = Arc::new(AtomicU8::new(mode));
@@ -350,88 +477,132 @@ impl Handler {
         } else {
             d.x.fec
         };
-        let (io, chain) = self.lane(d, &slot.group, 0, coded).await?;
-        Ok((io, chain, slot, coded))
+        let cap = slot.group.capability.load(Ordering::Acquire);
+        let warm = coded
+            && (!d.x.fec_auto || cap != 0)
+            && slot.group.lanes.iter().all(|l| {
+                l.try_lock().is_ok_and(|v| {
+                    v.as_ref()
+                        .is_some_and(|c| c.conn.reusable() && !c.conn.stalled())
+                })
+            });
+        // No ticket or target bytes are sent while selecting a peer.
+        let (first, extra) = if warm {
+            let (a, other) = tokio::try_join!(
+                self.lane(d, &slot.group, 0, true, false),
+                self.extras(d, &slot.group, cap == 2)
+            )?;
+            (a, Some(other))
+        } else {
+            (self.lane(d, &slot.group, 0, coded, false).await?, None)
+        };
+        Ok(Started {
+            first,
+            slot,
+            coded,
+            extra,
+        })
     }
 
-    async fn lane(
-        &self,
-        d: &Dial<'_>,
-        group: &Group,
+    // Keep the TLS and Vision handshake state out of the nested parallel
+    // joins. In particular, a Windows worker should never need four copies
+    // of that state in its stack frame.
+    fn lane<'a>(
+        &'a self,
+        d: &'a Dial<'_>,
+        group: &'a Group,
         index: usize,
         coded: bool,
-    ) -> io::Result<(AnyStream, Vec<String>)> {
-        let x = d.x;
-        let vision = self.opts.flow.as_deref() == Some(sb_vision::FLOW);
-        let mut retry = true;
-        let (h2, cert, chain) = loop {
-            // Serialize only physical dials. Header, Vision and target work
-            // execute concurrently without the slot lock.
-            let carrier = {
-                let mut slot = group.lanes[index].lock().await;
-                check_epoch(d.stamp)?;
-                if let Some(c) = slot.as_ref().filter(|c| c.conn.reusable()) {
-                    c.clone()
-                } else {
-                    let started = Instant::now();
-                    let addr = group.scope.peer;
-                    let tcp = self.tcp_peer(d.sess, d.resolver, d.connector, addr).await?;
-                    let Some(TransportLayer::Reality(tls)) = self.opts.tls.as_ref() else {
-                        return Err(io::Error::other("SB-XHTTP requires REALITY"));
-                    };
-                    let io = tls.sb_h2(tcp.io).await?;
-                    let hint = x.hint.for_peer(addr, started.elapsed());
-                    let conn =
-                        sb_h2::MuxConn::new(io, &x.host, x.path.as_str(), x.window, x.fast, &hint)
-                            .await?;
-                    let c = Carrier {
-                        conn,
-                        chain: tcp.chain,
-                    };
-                    group.feedback.lock().unwrap().quality.reset(index);
-                    *slot = Some(c.clone());
-                    c
+        control: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<Lane>> + Send + 'a>> {
+        Box::pin(async move {
+            let x = d.x;
+            let vision = self.opts.flow.as_deref() == Some(sb_vision::FLOW);
+            let mut retry = true;
+            let (h2, cert, chain, feedback) = loop {
+                // Serialize only physical dials. Header, Vision and target work
+                // execute concurrently without the slot lock.
+                let carrier = {
+                    let mut slot = group.lanes[index].lock().await;
+                    check_epoch(d.stamp)?;
+                    if let Some(c) = slot.as_ref().filter(|c| c.conn.reusable()) {
+                        c.clone()
+                    } else {
+                        let started = Instant::now();
+                        let addr = group.scope.peer;
+                        let tcp = self.tcp_peer(d.sess, d.resolver, d.connector, addr).await?;
+                        let Some(TransportLayer::Reality(tls)) = self.opts.tls.as_ref() else {
+                            return Err(io::Error::other("SB-XHTTP requires REALITY"));
+                        };
+                        let io = tls.sb_h2(tcp.io).await?;
+                        let hint = x.hint.for_peer(addr, started.elapsed());
+                        let conn = sb_h2::MuxConn::new(
+                            io,
+                            &x.host,
+                            x.path.as_str(),
+                            x.window,
+                            x.fast,
+                            &hint,
+                        )
+                        .await?;
+                        let c = Carrier {
+                            conn,
+                            chain: tcp.chain,
+                        };
+                        group.feedback.lock().unwrap().quality.reset(index);
+                        *slot = Some(c.clone());
+                        c
+                    }
+                };
+                let start = Instant::now();
+                let auto = x.fec_auto && !d.udp;
+                match carrier
+                    .conn
+                    .open_profile(vision, coded, auto, auto && coded)
+                    .await
+                {
+                    Ok((h2, cert, feedback)) => {
+                        let ms = start.elapsed().as_millis() as usize;
+                        if group.auto && !control {
+                            group.update(Some((index, ms)));
+                        } else if index == 0 {
+                            group
+                                .feedback
+                                .lock()
+                                .unwrap()
+                                .quality
+                                .observe(0, ms, Instant::now());
+                        }
+                        break (h2, cert, carrier.chain, feedback);
+                    }
+                    Err(e)
+                        if retry
+                            && !carrier.conn.reusable()
+                            && e.kind() != io::ErrorKind::InvalidData =>
+                    {
+                        retry = false;
+                    }
+                    Err(e) => return Err(e),
                 }
             };
-            let start = Instant::now();
-            match carrier.conn.open(vision, coded, x.fec_auto).await {
-                Ok((h2, cert)) => {
-                    let ms = start.elapsed().as_millis() as usize;
-                    if group.auto {
-                        group.update(Some((index, ms)));
-                    } else if index == 0 {
-                        group
-                            .feedback
-                            .lock()
-                            .unwrap()
-                            .quality
-                            .observe(0, ms, Instant::now());
-                    }
-                    break (h2, cert, carrier.chain);
-                }
-                Err(e)
-                    if retry
-                        && !carrier.conn.reusable()
-                        && e.kind() != io::ErrorKind::InvalidData =>
-                {
-                    retry = false;
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        let io: AnyStream = if vision {
-            let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;
-            sb_vision::client(h2, cert, &self.opts.uuid, &d.sess.destination, false).await?
-        } else {
-            Box::new(SendHeader::new(VlessStream::new(
-                Box::new(h2),
-                &self.opts.uuid,
-                &d.sess.destination,
-                false,
-                None,
-            )?))
-        };
-        Ok((io, chain))
+            let io: AnyStream = if vision {
+                let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;
+                sb_vision::client(h2, cert, &self.opts.uuid, &d.sess.destination, d.udp).await?
+            } else {
+                Box::new(SendHeader::new(VlessStream::new(
+                    Box::new(h2),
+                    &self.opts.uuid,
+                    &d.sess.destination,
+                    d.udp,
+                    None,
+                )?))
+            };
+            Ok(Lane {
+                io,
+                chain,
+                feedback,
+            })
+        })
     }
 }
 

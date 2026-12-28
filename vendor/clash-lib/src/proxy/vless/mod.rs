@@ -45,6 +45,7 @@ pub struct Handler {
     cdn: Option<Box<cdn::Route>>,
     direct_peers: crate::proxy::utils::peer::DirectPeers,
     mux: xmux::Pool,
+    udp_mux: xmux::Pool,
     connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
@@ -71,9 +72,9 @@ impl Handler {
                 let connected=connector.connect_stream(resolver,host,self.opts.port,sess.iface.as_ref(),sess.so_mark).await?;
                 return self.wrap_peer(connected,sess,udp,None).await;
             }
-            if !udp && let Some(TransportLayer::Xhttp(x)) = self.opts.transport.as_ref()
+            if let Some(TransportLayer::Xhttp(x)) = self.opts.transport.as_ref()
                 && x.xmux {
-                return self.open_mux(x, sess, &resolver, connector).await;
+                return self.open_mux(x, sess, &resolver, connector, udp).await;
             }
             let stamp=quic_dial::epoch();
             // Include the full transport handshake in one family attempt.
@@ -122,6 +123,7 @@ impl Handler {
             cdn: None,
             direct_peers: Default::default(),
             mux: Default::default(),
+            udp_mux: Default::default(),
             connector: Default::default(),
         }
     }

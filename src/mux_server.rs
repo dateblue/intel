@@ -27,6 +27,7 @@ enum Repair {
     Plain,
     Fixed,
     Adaptive,
+    Feedback,
 }
 
 pub(super) struct DirectProfile {
@@ -38,6 +39,7 @@ pub(super) struct DirectProfile {
     upload_budget: sb_h2::Hint,
     fixed: Option<Groups>,
     adaptive: Option<Groups>,
+    feedback: Option<Groups>,
     mux_slots: Option<Arc<Semaphore>>,
 }
 
@@ -62,6 +64,7 @@ impl DirectProfile {
             // Keep the registration namespaces distinct even for a reused
             // token. A client cannot combine lanes using different codecs.
             adaptive: (fec && mux).then(Groups::adaptive),
+            feedback: (fec && mux).then(Groups::feedback),
             mux_slots: mux.then(|| Arc::new(Semaphore::new(LISTENER_MUX_STREAMS))),
         }
     }
@@ -70,7 +73,10 @@ impl DirectProfile {
         let h = req.headers();
         let fec = h.contains_key(sb_h2::FEC_HEADER);
         let auto = h.contains_key(sb_h2::AUTO_HEADER);
-        if (mux && self.mux_slots.is_none())
+        let gap = h.contains_key(sb_h2::GAP_HEADER);
+        if (gap && !(mux && fec && auto && self.feedback.is_some()))
+            || !sb_h2::matches_gap(h, gap)
+            || (mux && self.mux_slots.is_none())
             || !sb_h2::matches_mux(h, mux)
             || (fec && self.fixed.is_none())
             || !sb_h2::matches_fec(h, fec)
@@ -88,7 +94,9 @@ impl DirectProfile {
         {
             return Err(StatusCode::NOT_FOUND);
         }
-        Ok(if auto && fec {
+        Ok(if gap {
+            Repair::Feedback
+        } else if auto && fec {
             Repair::Adaptive
         } else if fec {
             Repair::Fixed
@@ -110,6 +118,9 @@ impl DirectProfile {
         if mux {
             h.insert(sb_h2::MUX_HEADER, HeaderValue::from_static(sb_h2::MUX_MODE));
         }
+        if mode == Repair::Feedback {
+            h.insert(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
+        }
         if mode != Repair::Plain {
             h.insert(sb_h2::FEC_HEADER, HeaderValue::from_static(sb_h2::FEC_MODE));
         }
@@ -130,6 +141,7 @@ impl DirectProfile {
         let groups = match mode {
             Repair::Plain => None,
             Repair::Fixed => Some(self.fixed.as_ref().context("missing FEC support")?),
+            Repair::Feedback => Some(self.feedback.as_ref().context("missing feedback support")?),
             Repair::Adaptive => Some(
                 self.adaptive
                     .as_ref()
@@ -337,6 +349,34 @@ mod tests {
             r = r.header(sb_h2::AUTO_HEADER, sb_h2::AUTO_MODE);
         }
         r.body(()).unwrap()
+    }
+
+    #[test]
+    fn repair_requires_an_unambiguous_coded_mux_post() {
+        let server = profile(true, true);
+        let with_gap = |mux, fec, auto| {
+            let mut r = request(mux, fec, auto);
+            r.headers_mut()
+                .insert(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
+            r
+        };
+        let mut ok = with_gap(true, true, true);
+        assert_eq!(server.check(&ok, true), Ok(Repair::Feedback));
+        let bad = Err(StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(profile(true, false).check(&ok, true), bad);
+        for (m, f, a) in [
+            (true, false, true),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            assert_eq!(server.check(&with_gap(m, f, a), m), bad);
+        }
+        ok.headers_mut()
+            .append(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
+        assert_eq!(server.check(&ok, true), bad);
+        ok.headers_mut()
+            .insert(sb_h2::GAP_HEADER, HeaderValue::from_static("unknown"));
+        assert_eq!(server.check(&ok, true), bad);
     }
 
     #[test]

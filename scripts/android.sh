@@ -43,6 +43,7 @@ grep -q "^application-label:'sb-rust'" "$out/badging.txt"
 grep -Eq "^launchable-activity: name='net.sbx.rust.Main'.*label='sb-rust'.*icon='res/" "$out/badging.txt"
 javac --release 11 -encoding UTF-8 -classpath "$jar" -d "$out/classes" "$out"/gen/net/sbx/rust/*.java "$src"/*.java
 "$bt/d8" --lib "$jar" --min-api 26 --output "$out/dex" "$out"/classes/net/sbx/rust/*.class
+cargo check -p sb-rust --locked --release --lib --target aarch64-linux-android
 cargo build -p sb-rust --locked --release --lib --target aarch64-linux-android
 cp target/aarch64-linux-android/release/libsb_rust.so "$out/lib/arm64-v8a/"
 "$llvm/llvm-readelf" -Ws "$out/lib/arm64-v8a/libsb_rust.so" > "$out/symbols"
