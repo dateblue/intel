@@ -1,6 +1,8 @@
-# sb-rust R2.6.6 · Windows IPv6 发包与 SB-XHTTP 动态窗口
+# sb-rust R2.7.0 · SB-XHTTP 跨 TCP 纠错与 TUN 调度
 
-本版只需更新客户端，现有 JSON 和 VPS 可沿用。Windows 的 HY2 出站按地址族和封装开销限制 IPv6 探测包长。SB-XHTTP 直连在自动窗口模式下测量活跃下载的 H2 往返时间，使用 fast 时可提前检查下载后的首次停顿。保留单连接和现有传输格式。详见 [R2.6.6 说明及复测](docs/R2.6.6.md)。
+原有配置继续使用单连接，保留 R2.6.6 Fix1 的 Windows IPv6 UDP 限长、IPv6 优先和 HY2 拥塞控制。自动接收窗口结合节点地址、交付速率、RTT 和本地写入阻塞调整。TUN 为接管的 DNS 回复保留队列，多条 TCP 活跃时优先照顾近期传输量小的连接。
+
+新增可选的 SB-XHTTP direct 跨 TCP 纠错。仅该功能要求两端升级并显式设置 `"fec": "xor-2+1"`。同一业务使用三条独立连接，目的站仍只接收一次拨号。完整冗余约多发一半载荷，共享带宽不足时可能更慢。详见 [R2.7.0 配置、测试和回退](docs/R2.7.0.md)。Windows 发包策略见 [R2.6.6](docs/R2.6.6.md)。
 
 ## 沿用的 [R2.6.5 双栈策略](docs/R2.6.5.md)
 
@@ -11,7 +13,7 @@
 - HTTP CONNECT 等待路由和出站建连结果，区分 400、403、502、504。连接以域名为目标时沿用域名规则。只有真实 IP 时按 IP 分流，CONNECT 成功后才发送的 TLS 域名无法参与这次选路。
 - 普通 Android 应用没有通用的免 ROOT 热点透明转发接口。电视需要使用显式代理。若应用自行直连，请保留已验证的电脑 TUN 共享方案。
 - [热点设置、诊断、无 ROOT 调研和测试](docs/R2.6.4.md) · [热点网关与设备名单](docs/R2.6.3.md) · [Windows 对照测试](scripts/Test-Hotspot.ps1)
-- 本次无需部署服务端，下文的服务器配置仅供新建环境时参考。
+- 使用旧服务器时保留默认单连接。开启纠错先更新服务器。
 
 ## 沿用的 [R2.6.2](docs/R2.6.2.md) 功能
 
@@ -57,7 +59,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R266-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R270-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

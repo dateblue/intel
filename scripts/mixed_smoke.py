@@ -88,6 +88,12 @@ def check(exe, stack):
             time.sleep(.05)
     else:
         raise TimeoutError('mixed listener was not reachable')
+    # Reject absolute secure/unknown URI schemes before a plaintext dial.
+    for scheme in ('https', 'wss', 'ftp'):
+        with contextlib.closing(http.client.HTTPConnection(H, inbound, timeout=5)) as c:
+            c.request('GET', f'{scheme}://{H}:{web}/mixed-proof')
+            assert c.getresponse().status == 501, scheme
+    print('PASS mixed URI scheme validation')
     # A silent connection must not block the dispatcher.
     with contextlib.closing(http.client.HTTPConnection(H, inbound, timeout=5)) as c:
         c.request('GET', f'http://{H}:{web}/mixed-proof',

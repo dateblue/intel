@@ -425,7 +425,12 @@ async fn run(
         let iface = default_interface.read().await.clone();
         let generation = CancellationToken::new();
         let _close_streams = generation.clone().drop_guard();
-        let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
+        // Android VpnService configures the FD with the JSON MTU. Desktop
+        // devices may have been created before the current configuration.
+        let mtu = cfg.mtu.unwrap_or(1500);
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        let mtu = device.mtu().ok().filter(|v| *v >= 1280).unwrap_or(mtu);
+        let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::with_mtu(mtu);
         let framed = tun_rs::async_framed::DeviceFramed::new(
             device.clone(),
             tun_rs::async_framed::BytesCodec::new(),

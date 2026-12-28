@@ -15,6 +15,39 @@ struct Entry {
     at: Instant,
     ttl: u32,
     refresh: bool,
+    hit: bool,
+    prefetched: bool,
+}
+
+fn cache_ttl(reply: &Message) -> Option<u32> {
+    if reply.metadata.response_code != ResponseCode::NoError
+        || reply.metadata.truncation
+        || reply.metadata.authentic_data
+        || reply.signature.is_some()
+        || reply.answers.len() > 128
+    {
+        return None;
+    }
+    reply.answers.iter().map(|a| a.ttl).min().filter(|ttl| *ttl != 0)
+}
+
+fn has_address(reply: &Message, ty: RecordType) -> bool {
+    reply.answers.iter().any(|a| matches!(
+        (ty, &a.data),
+        (RecordType::A, RData::A(_)) | (RecordType::AAAA, RData::AAAA(_))
+    ))
+}
+
+impl Entry {
+    // Only real upstream entries reach this cache. Hosts and synthetic FakeIP
+    // answers are returned separately in ordered_answer. Count fresh hits,
+    // excluding the original cache fill and callers that disabled optimism.
+    fn prefetch_due(&mut self, age: u64, ty: RecordType) -> bool {
+        let repeat = std::mem::replace(&mut self.hit, true);
+        repeat && !self.prefetched && self.ttl >= 10
+            && age >= u64::from(self.ttl - self.ttl / 10)
+            && has_address(&self.message, ty)
+    }
 }
 struct Cache {
     items: LruCache<Key, Entry>,
@@ -70,18 +103,7 @@ impl Ordered {
             return;
         }
         c.items.remove(&key);
-        if reply.metadata.response_code != ResponseCode::NoError
-            || reply.metadata.truncation
-            || reply.metadata.authentic_data
-            || reply.signature.is_some()
-            || reply.answers.is_empty()
-        {
-            return;
-        }
-        let ttl = reply.answers.iter().map(|a| a.ttl).min().unwrap_or(0);
-        if ttl == 0 || reply.answers.len() > 128 {
-            return;
-        }
+        let Some(ttl) = cache_ttl(reply) else { return };
         let mut message = reply.clone();
         message.edns = None;
         message.authorities.clear();
@@ -93,6 +115,8 @@ impl Ordered {
                 ttl,
                 at: Instant::now(),
                 refresh: false,
+                hit: false,
+                prefetched: false,
             },
         );
     }
@@ -135,11 +159,17 @@ impl Ordered {
                             a.ttl.saturating_sub(age as u32)
                         }
                     }
-                    if stale
+                    let prefetch = !stale && optimistic && self.plan.optimistic
+                        && e.prefetch_due(age, q.queries[0].query_type());
+                    if (stale || prefetch)
                         && !e.refresh
                         && let Ok(slot) = self.refresh.clone().try_acquire_owned()
                     {
                         e.refresh = true;
+                        // Charge an attempt only after obtaining a slot. A
+                        // failure cannot trigger another early request for
+                        // this version. Expired hits retain their own retry.
+                        e.prefetched |= prefetch;
                         let this = self.clone();
                         let q = q.clone();
                         let at = e.at;
@@ -155,6 +185,16 @@ impl Ordered {
                             }
                             if let Ok(response) = result
                                 && !crate::app::dns::helper::is_server_failure(&response)
+                                // A speculative answer must not remove a
+                                // still-valid entry on a negative, malformed
+                                // or otherwise uncacheable response.
+                                && (!prefetch || (
+                                    response.metadata.message_type == op::MessageType::Response
+                                    && response.metadata.op_code == q.metadata.op_code
+                                    && response.queries == q.queries
+                                    && cache_ttl(&response).is_some()
+                                    && has_address(&response, q.queries[0].query_type())
+                                ))
                             {
                                 drop(guard);
                                 this.put(key, epoch, &response, Some(at));
@@ -402,5 +442,145 @@ impl EnhancedResolver {
             }
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct Upstream {
+        calls: AtomicUsize,
+        reply: Mutex<Message>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::app::dns::Client for Upstream {
+        fn id(&self) -> String { "local-test".into() }
+
+        async fn exchange(&self, _: &Message) -> Result<Message> {
+            self.calls.fetch_add(1, Relaxed);
+            Ok(self.reply.lock().unwrap().clone())
+        }
+    }
+
+    fn answer(q: &Message, ttl: u32) -> Message {
+        let mut reply = build_dns_response_message(q, true);
+        reply.add_answer(rr::Record::from_rdata(
+            q.queries[0].name().clone(),
+            ttl,
+            RData::from(IpAddr::from([192, 0, 2, 1])),
+        ));
+        reply
+    }
+
+    fn fixture(ttl: u32, optimistic: bool) -> (Arc<Ordered>, Arc<Upstream>, Message, Key) {
+        let mut q = Message::query();
+        q.metadata.recursion_desired = true;
+        q.add_query(op::Query::query(
+            rr::Name::from_ascii("hot.test.").unwrap(),
+            RecordType::A,
+        ));
+        let upstream = Arc::new(Upstream {
+            calls: AtomicUsize::new(0),
+            reply: Mutex::new(answer(&q, 120)),
+        });
+        let plan = Plan { capacity: 8, optimistic, stale: 30, ..Plan::default() };
+        let o = Arc::new(Ordered::new(plan, vec![vec![upstream.clone()]]));
+        let key = (0, "hot.test.".into(), u16::from(RecordType::A));
+        o.put(key.clone(), 0, &answer(&q, ttl), None);
+        (o, upstream, q, key)
+    }
+
+    fn set_age(o: &Ordered, key: &Key, seconds: u64) {
+        o.cache.lock().unwrap().items.get_mut(key).unwrap().at =
+            Instant::now() - Duration::from_secs(seconds);
+    }
+
+    async fn drained(o: &Ordered) {
+        // Permits are taken synchronously before spawning the refresh.
+        let _all = tokio::time::timeout(
+            Duration::from_secs(2), o.refresh.acquire_many(16),
+        ).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_hot_optimistic_late_hits_prefetch_once_without_waiting() {
+        let (o, upstream, mut q, key) = fixture(100, true);
+        set_age(&o, &key, 91);
+        o.ask(0, &q, true, false).await.unwrap();
+        o.ask(0, &q, true, true).await.unwrap(); // first eligible hit
+        assert_eq!(o.refresh.available_permits(), 16);
+        let all = o.refresh.acquire_many(16).await.unwrap();
+        o.ask(0, &q, true, true).await.unwrap(); // no slot, no attempt charged
+        drop(all);
+        q.metadata.id = 0x2345;
+        for _ in 0..3 {
+            let out = o.ask(0, &q, true, true).await.unwrap();
+            assert_eq!(out.metadata.id, q.metadata.id);
+            assert_eq!(out.answers[0].ttl, 9);
+        }
+        assert_eq!(o.refresh.available_permits(), 15);
+        drained(&o).await;
+        assert_eq!(upstream.calls.load(Relaxed), 1);
+        let cache = o.cache.lock().unwrap();
+        let next = cache.items.peek(&key).unwrap();
+        assert_eq!(next.ttl, 120);
+        assert!(!next.hit && !next.refresh && !next.prefetched);
+    }
+
+    #[tokio::test]
+    async fn cold_short_early_and_opted_out_hits_remain_passive() {
+        for (ttl, age, enabled, allowed) in [
+            (9, 8, true, true),
+            (100, 85, true, true),
+            (100, 91, false, true),
+            (100, 91, true, false),
+        ] {
+            let (o, upstream, q, key) = fixture(ttl, enabled);
+            set_age(&o, &key, age);
+            for _ in 0..3 {
+                o.ask(0, &q, true, allowed).await.unwrap();
+            }
+            drained(&o).await;
+            assert_eq!(upstream.calls.load(Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_prefetch_keeps_fresh_data_and_allows_expired_refresh() {
+        let (o, upstream, q, key) = fixture(10, true);
+        set_age(&o, &key, 9);
+        *upstream.reply.lock().unwrap() = build_dns_response_message(&q, true);
+        for _ in 0..5 {
+            o.ask(0, &q, true, true).await.unwrap();
+            drained(&o).await;
+        }
+        assert_eq!(upstream.calls.load(Relaxed), 1);
+        assert_eq!(o.cache.lock().unwrap().items.peek(&key).unwrap().ttl, 10);
+        set_age(&o, &key, 12);
+        *upstream.reply.lock().unwrap() = answer(&q, 120);
+        let stale = o.ask(0, &q, true, true).await.unwrap();
+        assert_eq!(stale.answers[0].ttl, 1);
+        drained(&o).await;
+        assert_eq!(upstream.calls.load(Relaxed), 2);
+        assert_eq!(o.cache.lock().unwrap().items.peek(&key).unwrap().ttl, 120);
+    }
+
+    #[tokio::test]
+    async fn prefetch_cannot_replace_new_foreground_or_network_answer() {
+        for switch in [false, true] {
+            let (o, _upstream, q, key) = fixture(100, true);
+            set_age(&o, &key, 91);
+            o.ask(0, &q, true, true).await.unwrap();
+            o.ask(0, &q, true, true).await.unwrap();
+            assert_eq!(o.refresh.available_permits(), 15);
+            if switch { o.clear(); }
+            o.put(key.clone(), u64::from(switch), &answer(&q, 60), None);
+            drained(&o).await;
+            assert_eq!(o.cache.lock().unwrap().items.peek(&key).unwrap().ttl, 60);
+        }
     }
 }

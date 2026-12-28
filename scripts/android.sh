@@ -5,8 +5,7 @@ set -euo pipefail
 # package and signing identity. New codes exceed the old 524xxx series.
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
 IFS=. read -r major minor patch <<< "$version"
-display="R$major.$minor"
-if [[ $patch != 0 ]]; then display+=".$patch"; fi
+display="R$major.$minor.$patch"
 run=${GITHUB_RUN_NUMBER:-1}
 [[ $run =~ ^[1-9][0-9]{0,7}$ ]]
 code=$((1000000 + run))

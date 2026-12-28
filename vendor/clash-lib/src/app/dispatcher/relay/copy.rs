@@ -151,6 +151,8 @@ struct Half<T> {
     amt: u64,
     need_flush: bool,
     since_yield: u64,
+    blocked_at: Option<Instant>,
+    reader_slow: bool,
     reader: Side,
     writer: Side,
 }
@@ -163,6 +165,8 @@ impl<T> Half<T> {
             amt: 0,
             need_flush: false,
             since_yield: 0,
+            blocked_at: None,
+            reader_slow: false,
             reader,
             writer,
         }
@@ -188,7 +192,11 @@ impl<T> Half<T> {
         let ws = self.writer;
         loop {
             match self.dir {
-                Dir::Reading => match self.xfer.poll_fill(cx, r.as_mut()) {
+                Dir::Reading => match if std::mem::take(&mut self.reader_slow) {
+                    sb_h2::after_blocked_write(|| self.xfer.poll_fill(cx, r.as_mut()))
+                } else {
+                    self.xfer.poll_fill(cx, r.as_mut())
+                } {
                     Poll::Ready(Ok(0)) => self.dir = Dir::Flushing(None),
                     Poll::Ready(Ok(n)) => {
                         if let (Side::Right, Some(t)) = (self.reader, tracker) {
@@ -218,8 +226,20 @@ impl<T> Half<T> {
                     } else {
                         usize::MAX
                     };
-                    let n = ready!(self.xfer.poll_drain(cx, w.as_mut(), max))
-                        .map_err(|e| ws.err(e))?;
+                    let n = match self.xfer.poll_drain(cx, w.as_mut(), max) {
+                        Poll::Pending => {
+                            if let Side::Left = ws {
+                                self.blocked_at.get_or_insert_with(Instant::now);
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(result) => result.map_err(|e| ws.err(e))?,
+                    };
+                    // Only count an actual wait on the local sink. Time spent
+                    // awaiting a remote DATA frame is not a slow consumer.
+                    if let Some(t) = self.blocked_at.take() {
+                        self.reader_slow |= t.elapsed() >= Duration::from_millis(80);
+                    }
                     if n == 0 {
                         return Poll::Ready(Err(ws.err(io::Error::new(
                             io::ErrorKind::WriteZero,

@@ -25,9 +25,9 @@ pub struct NetstackDevice {
 }
 
 impl NetstackDevice {
-    pub fn new(tx_sender: mpsc::Sender<Packet>) -> Self {
+    pub fn with_mtu(tx_sender: mpsc::Sender<Packet>, mtu: u16) -> Self {
         let mut capabilities = DeviceCapabilities::default();
-        capabilities.max_transmission_unit = 1500;
+        capabilities.max_transmission_unit = usize::from(mtu);
         capabilities.medium = Medium::Ip;
 
         let (rx_sender, rx_queue) = mpsc::unbounded_channel::<Packet>();
@@ -157,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn test_receive_drops_inbound_packet_when_tx_channel_full() {
         let (tx_sender, mut tx_receiver) = tokio::sync::mpsc::channel::<Packet>(1);
-        let mut device = NetstackDevice::new(tx_sender);
+        let mut device = NetstackDevice::with_mtu(tx_sender, 1500);
         let injector = device.create_injector();
 
         // Fill the tx channel to its capacity of 1

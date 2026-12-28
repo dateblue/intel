@@ -27,6 +27,10 @@ use wind_tuic::quinn::{
     inbound::{TlsProvider, TuicInbound, TuicInboundOpts},
 };
 
+#[path = "fec_group.rs"]
+mod fec_group;
+use fec_group::Groups;
+
 pub enum Server {
     Cdn(SocketAddr,Arc<sb_cdn::origin::Origin>,Arc<HashSet<Uuid>>),
     Direct(SocketAddr, Arc<Direct>),
@@ -39,6 +43,7 @@ pub struct Direct {
     path: String,
     window: u32,
     upload_budget: sb_h2::Hint,
+    fec: Option<Groups>,
     fast: bool,
 }
 impl Server {
@@ -176,6 +181,7 @@ impl Server {
                 window: w as u32,
                 upload_budget: sb_h2::Hint::default(),
                 fast,
+                fec: config::fec_enabled(v)?.then(Groups::default),
             }),
         ))
     }
@@ -281,7 +287,7 @@ impl Direct {
         s.set_nodelay(true)?;
         let local = s.local_addr()?;
         let io = self.tls.accept(s, peer, local, stop).await?;
-        serve_h2_profile(io, &self.path, self.window, self.fast, &self.users, self.vision.as_ref(), &self.upload_budget).await
+        serve_h2_profile(io, &self.path, self.window, self.fast, &self.users, self.vision.as_ref(), &self.upload_budget, self.fec.as_ref()).await
     }
 }
 pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
@@ -291,13 +297,14 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
     fast: bool,
     users: &HashSet<Uuid>,
 ) -> Result<()> {
-    serve_h2_profile(io, path, window, fast, users, None, &sb_h2::Hint::default()).await
+    serve_h2_profile(io, path, window, fast, users, None, &sb_h2::Hint::default(), None).await
 }
 
 async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
     io: T, path: &str, window: u32, fast: bool, users: &HashSet<Uuid>,
     vision: Option<&sb_vision::Acceptor>,
     budget: &sb_h2::Hint,
+    groups: Option<&Groups>,
 ) -> Result<()> {
     let auto = window == 0;
     let window = if auto { sb_h2::BASE_WINDOW } else { window };
@@ -314,7 +321,9 @@ async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
         Ok::<_, anyhow::Error>((conn, req, reply))
     })
     .await??;
-    let mismatch = !sb_h2::matches_vision(req.headers(), vision.is_some())
+    let coded = req.headers().contains_key(sb_h2::FEC_HEADER);
+    let mismatch = (coded && (groups.is_none() || !sb_h2::matches_fec(req.headers(), true)))
+        || !sb_h2::matches_vision(req.headers(), vision.is_some())
         || req.headers().contains_key(sb_h2::VISION_CERT);
     if mismatch || req.method() != http::Method::POST
         || req.uri().path() != path
@@ -331,6 +340,10 @@ async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
         bail!("rejected H2 envelope")
     }
     let mut response = sb_h2::response();
+    if coded {
+        response.headers_mut().insert(sb_h2::FEC_HEADER, http::HeaderValue::from_static(sb_h2::FEC_MODE));
+    }
+    let groups = groups.filter(|_| coded);
     if let Some(inner) = vision {
         inner.decorate(response.headers_mut());
     }
@@ -340,8 +353,8 @@ async fn serve_h2_profile<T: AsyncRead + AsyncWrite + Unpin>(
                       else { sb_h2::WindowUpdates::default() };
     let transfer = async move {
         match vision {
-            Some(inner) => relay_vision(stream, users, inner).await,
-            None => relay(stream, users).await,
+            Some(inner) => relay_vision(stream, users, inner, groups).await,
+            None => relay(stream, users, groups).await,
         }
     };
     tokio::pin!(transfer);
@@ -432,11 +445,17 @@ async fn read_header<T: AsyncRead + Unpin>(
 }
 
 async fn relay_vision(
-    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor,
+    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor, groups: Option<&Groups>,
 ) -> Result<()> {
     let stall = stream.stall_timeout();
     let mut inner = acceptor.accept(stream).await?;
     let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
+    if let Some(groups) = groups {
+        ensure!(!udp, "SB-FEC requires TCP");
+        inner.write_all(&[0, 0]).await?;
+        inner.flush().await?;
+        return groups.join(user, host, port, inner.frame_server(*user.as_bytes())).await;
+    }
     if udp {
         inner.write_all(&[0, 0]).await?;
         inner.flush().await?;
@@ -450,8 +469,14 @@ async fn relay_vision(
     sb_h2::relay_guarded(&mut framed, &mut remote, stall).await?;
     Ok(())
 }
-async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>) -> Result<()> {
-    let (udp, host, port) = timeout(sb_h2::DIAL, header(&mut io, users)).await??;
+async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>, groups: Option<&Groups>) -> Result<()> {
+    let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut io, users, false)).await??;
+    if let Some(groups) = groups {
+        ensure!(!udp, "SB-FEC requires TCP");
+        io.write_all(&[0, 0]).await?;
+        io.flush().await?;
+        return groups.join(user, host, port, io).await;
+    }
     if !udp {
         let mut remote = timeout(sb_h2::DIAL, TcpStream::connect((host.as_str(), port))).await??;
         remote.set_nodelay(true)?;

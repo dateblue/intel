@@ -397,6 +397,7 @@ pub struct GrpcOpt {
 pub struct XhttpOpt {
     pub direct_window: Option<usize>,
     pub fast: Option<bool>,
+    pub fec: Option<bool>,
     pub path: Option<String>,
     pub host: Option<String>,
     pub mode: Option<String>,

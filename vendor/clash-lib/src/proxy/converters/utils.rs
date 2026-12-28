@@ -227,7 +227,7 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
             mode,
             headers,
             x_padding_bytes,
-        ).with_direct(x.direct_window.unwrap_or(0),x.fast.unwrap_or(false)))
+        ).with_direct(x.direct_window.unwrap_or(0),x.fast.unwrap_or(false),x.fec.unwrap_or(false)))
     }
 }
 

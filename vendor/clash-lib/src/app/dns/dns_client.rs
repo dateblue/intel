@@ -546,6 +546,7 @@ impl PeerIdle {
 }
 
 struct Active {
+    generation: u64,
     client: client::Client<DnsRuntimeProvider>,
     task: Id,
     reused: bool,
@@ -595,6 +596,7 @@ impl DnsClient {
         match (&inner.c, &inner.bg_handle) {
             (Some(c), Some(bg)) if !bg.is_finished() && inner.idle.available() => {
                 Some(Active {
+                    generation: inner.generation,
                     client: c.clone(),
                     task: bg.id(),
                     reused: inner.idle.last_answer.is_some(),
@@ -682,7 +684,7 @@ impl DnsClient {
         inner.idle = PeerIdle::default();
         inner.c = Some(client.clone());
         inner.bg_handle = Some(bg);
-        Some(Active { client, task, reused: false, timed: false })
+        Some(Active { generation, client, task, reused: false, timed: false })
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.
@@ -887,14 +889,24 @@ impl Client for DnsClient {
         let response = match self.send_once(&active, msg).await {
             Ok(answer) => answer,
             Err(e) => {
-                if self.stream_slots.is_none() || !stream_closed(&e) {
+                // A link reset aborts the old DNS driver, including outstanding
+                // UDP requests. Retry a plain address lookup once on the new
+                // generation, within the caller's original overall deadline.
+                // Never retry a DNS response, timeout or non-idempotent update.
+                let closed = self.stream_slots.is_some() && stream_closed(&e);
+                if closed {
+                    self.note_stream(active.task, Some(Duration::ZERO)).await;
+                }
+                let changed = self.inner.read().await.generation != active.generation;
+                let timed_out = matches!(&e, NetError::Timeout)
+                    || matches!(&e, NetError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut);
+                if !(changed || (closed && active.reused)) || timed_out
+                    || !dns::helper::shareable_address_query(msg)
+                {
                     return Err(Error::DNSError(e.to_string()).into());
                 }
-                self.note_stream(active.task, Some(Duration::ZERO)).await;
-                // Only replay an ordinary read on a previously working stream
-                // that closed underneath us. Never replay timeouts or RCODEs.
-                if !active.reused || !dns::helper::shareable_address_query(msg) {
-                    return Err(Error::DNSError(e.to_string()).into());
+                if changed {
+                    tracing::debug!("retry address query interrupted by DNS driver reset");
                 }
                 drop(active);
                 timeout(TCP_RETRY_TIMEOUT, async {

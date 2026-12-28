@@ -17,6 +17,20 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::{Instant, Sleep, sleep, timeout},
 };
+pub mod fec;
+
+pub const FEC_HEADER: &str = "x-sbxhttp-fec";
+pub const FEC_MODE: &str = "xor-2+1-v1";
+
+pub fn matches_fec(headers: &HeaderMap, enabled: bool) -> bool {
+    let mut values = headers.get_all(FEC_HEADER).iter();
+    let mode = values.next();
+    values.next().is_none() && if enabled {
+        mode.is_some_and(|v| v.as_bytes() == FEC_MODE.as_bytes())
+    } else {
+        mode.is_none()
+    }
+}
 pub const MIB: usize = 1 << 20;
 pub const FRAME: u32 = 65536;
 pub const HEADERS: u32 = 32768;
@@ -78,6 +92,7 @@ struct Progress {
     fast: bool,
     measure: tokio::sync::Notify,
     sample_ms: AtomicUsize,
+    observation: AtomicUsize,
 }
 impl Progress {
     fn new(fast: bool) -> Self {
@@ -88,6 +103,7 @@ impl Progress {
             fast,
             measure: tokio::sync::Notify::new(),
             sample_ms: AtomicUsize::new(0),
+            observation: AtomicUsize::new(0),
         }
     }
     // Fast rise after an RTT step, damp the return so one quick reply
@@ -97,6 +113,9 @@ impl Progress {
         let old = self.sample_ms.load(Ordering::Relaxed);
         let next = if ms >= old { ms } else { (old + ms) / 2 };
         self.sample_ms.store(next, Ordering::Relaxed);
+        // One producer (the connection driver). Count equal consecutive samples too.
+        let seq = (self.observation.load(Ordering::Relaxed) >> 11).wrapping_add(1);
+        self.observation.store((seq << 11) | ms, Ordering::Relaxed);
     }
     // After an active sample, fast mode checks the first quiet gap sooner.
     // An idle ACK always restores the normal keepalive cadence.
@@ -300,6 +319,13 @@ impl Stream {
     }
 }
 
+// Scope the downstream signal to one synchronous read poll. Wrappers such as
+// VLESS and Vision can forward the read directly, without a global peer map.
+tokio::task_local! { static READER_BLOCKED: (); }
+pub fn after_blocked_write<R>(poll: impl FnOnce() -> R) -> R {
+    READER_BLOCKED.sync_scope((), poll)
+}
+
 impl AsyncRead for Stream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -311,7 +337,12 @@ impl AsyncRead for Stream {
             return Poll::Ready(Ok(()));
         }
         if let Some(error)=s.read_error.take() { return Poll::Ready(Err(error)); }
-        if let Some(d)=&s.driver { d.progress.check()?; }
+        if let Some(d)=&s.driver {
+            d.progress.check()?;
+            if READER_BLOCKED.try_with(|_| ()).is_ok() && let Some(l) = &mut s.lease {
+                l.reader_blocked(Instant::now());
+            }
+        }
         // Do not wait for another frame after any data has arrived. Coalesce
         // only already-queued DATA and return one credit update per read.
         let mut n=0;
@@ -399,11 +430,7 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     fast: bool,
     hint: &Hint,
 ) -> io::Result<Stream> {
-    let timers = (
-        Duration::from_secs(if fast { 20 } else { 40 }),
-        Duration::from_secs(if fast { 8 } else { 15 }),
-    );
-    dial_with_timers(io, host, path, window, fast, hint, timers, false).await.map(|x| x.0)
+    dial_profile(io, host, path, window, fast, hint, false, false).await.map(|x| x.0)
 }
 
 /// Only called after the client's REALITY authentication and h2 ALPN check.
@@ -411,14 +438,19 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 pub async fn dial_vision<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: S, host: &str, path: &str, window: usize, fast: bool, hint: &Hint,
 ) -> io::Result<(Stream, http::HeaderValue)> {
+    let (s, certificate) = dial_profile(io, host, path, window, fast, hint, true, false).await?;
+    Ok((s, certificate.ok_or_else(|| invalid("missing Vision inner certificate"))?))
+}
+
+pub async fn dial_profile<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: S, host: &str, path: &str, window: usize, fast: bool, hint: &Hint,
+    vision: bool, fec: bool,
+) -> io::Result<(Stream, Option<http::HeaderValue>)> {
     let timers = (
         Duration::from_secs(if fast { 20 } else { 40 }),
         Duration::from_secs(if fast { 8 } else { 15 }),
     );
-    let (s, certificate) = dial_with_timers(
-        io, host, path, window, fast, hint, timers, true,
-    ).await?;
-    Ok((s, certificate.ok_or_else(|| invalid("missing Vision inner certificate"))?))
+    dial_with_timers(io, host, path, window, fast, hint, timers, vision, fec).await
 }
 
 async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -430,6 +462,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     hint: &Hint,
     (interval, deadline): (Duration, Duration),
     vision: bool,
+    fec: bool,
 ) -> io::Result<(Stream, Option<http::HeaderValue>)> {
     if !valid_path(path) || (window != 0 && !(MIB..=16 * MIB).contains(&window)) {
         return Err(invalid("invalid SB-XHTTP profile"));
@@ -446,6 +479,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     )
     .version(Version::HTTP_2);
     let req = if vision { req.header(VISION_HEADER, VISION_MODE) } else { req };
+    let req = if fec { req.header(FEC_HEADER, FEC_MODE) } else { req };
     let req = req.header("content-type", BINARY)
     .header("cache-control", "no-store")
     .body(())
@@ -535,6 +569,9 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let driver = Driver { task, progress };
     let (reply, tx) = sender.send_request(req, false).map_err(io::Error::other)?;
     let r = reply.await.map_err(io::Error::other)?;
+    if !matches_fec(r.headers(), fec) {
+        return Err(invalid("SB-XHTTP FEC mode mismatch"));
+    }
     if r.status() == 426 || !matches_vision(r.headers(), vision) {
         return Err(invalid("SB-XHTTP Vision mode mismatch"));
     }
@@ -595,17 +632,27 @@ mod tests {
     #[test]
     fn bounded_hints() {
         let h = Hint::default();
-        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now(), window::generation()));
+        h.remember(16 * MIB, Instant::now(), window::generation());
         let a = h.reserve(0);
         let b = h.reserve(0);
         assert_eq!((a.n, b.n, h.reserve(0).n), (16 * MIB, 16 * MIB, 4 * MIB));
         drop(a);
         assert_eq!(h.reserve(0).n, 16 * MIB);
-        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now() - Duration::from_secs(121), window::generation()));
+        h.remember(16 * MIB, Instant::now() - Duration::from_secs(121), window::generation());
         assert_eq!(h.reserve(0).n, 4 * MIB);
     }
     #[test]
     fn strict_headers() {
+        let mut headers = HeaderMap::new();
+        assert!(matches_fec(&headers, false));
+        assert!(!matches_fec(&headers, true));
+        headers.insert(FEC_HEADER, http::HeaderValue::from_static("unknown"));
+        assert!(!matches_fec(&headers, true));
+        headers.insert(FEC_HEADER, http::HeaderValue::from_static(FEC_MODE));
+        assert!(matches_fec(&headers, true));
+        assert!(!matches_fec(&headers, false));
+        headers.append(FEC_HEADER, http::HeaderValue::from_static(FEC_MODE));
+        assert!(!matches_fec(&headers, true));
         for path in ["x", "/..", "/x?", "/x#fragment", "/%20"] {
             assert!(!valid_path(path));
         }
@@ -713,7 +760,7 @@ mod relay_tests {
         };
         let hint = Hint::default();
         let timers = (Duration::from_millis(750), Duration::from_millis(300));
-        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers, false);
+        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers, false, false);
         timeout(Duration::from_secs(12), async {
             let (held, stream) = tokio::join!(server, client);
             let (mut stream, _) = stream.unwrap();
@@ -732,7 +779,7 @@ mod relay_tests {
     #[tokio::test]
     async fn cancelled_dial_releases_window_and_driver() {
         let h = Hint::default();
-        *h.0.lock().unwrap() = Some((16 * MIB, Instant::now(), window::generation()));
+        h.remember(16 * MIB, Instant::now(), window::generation());
         let (a, mut b) = duplex(16384);
         assert!(
             timeout(

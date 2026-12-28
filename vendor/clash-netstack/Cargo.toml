@@ -23,6 +23,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "auto-icmp-echo-reply",
     "async",
     "socket-tcp-cubic",
+    "assembler-max-segment-count-16",
 ]}
 bytes = "1.11"
 tokio = { version = "1.52", features = ["full"] }

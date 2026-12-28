@@ -11,6 +11,7 @@ pub(crate) fn epoch() -> u64 {
 pub(crate) fn link_changed() {
     sb_h2::network_changed();
     LINK.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    super::peer::uplink_changed();
 }
 
 pub(crate) async fn dial<T, F, Fut>(

@@ -19,8 +19,90 @@ pub fn network_changed() {
 
 pub(super) fn generation() -> usize { LINK.load(Ordering::Acquire) }
 
+// Per-outbound cap, including across peer IPs. Entries carry no user
+// destinations. Each level expires independently even during overlapping dials.
 #[derive(Clone, Debug, Default)]
-pub struct Hint(pub(super) Arc<Mutex<Option<(usize, Instant, usize)>>>, pub(super) Arc<AtomicUsize>);
+pub struct Hint(Arc<Mutex<Vec<Level>>>, pub(super) Arc<AtomicUsize>, Option<Path>);
+
+#[derive(Clone, Copy, Debug)]
+struct Path {
+    peer: std::net::SocketAddr,
+    setup: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Level {
+    link: usize,
+    path: Option<Path>,
+    n: usize,
+    at: Instant,
+}
+
+fn same_peer(a: Option<Path>, b: Option<Path>) -> bool {
+    a.map(|p|p.peer) == b.map(|p|p.peer)
+}
+
+fn compatible(a: Option<Path>, b: Option<Path>) -> bool {
+    if !same_peer(a,b) { return false; }
+    let (Some(a), Some(b)) = (a,b) else { return true };
+    // Setup includes TCP and authenticated outer TLS, not the site's TTFB.
+    // Small timer/scheduling differences are common on short local links.
+    let lo = a.setup.min(b.setup);
+    let hi = a.setup.max(b.setup);
+    hi <= lo.saturating_mul(2).saturating_add(Duration::from_millis(30))
+}
+
+#[derive(Default)]
+struct Delivery {
+    raw_sample: usize,
+    baseline_ms: usize,
+    since: Option<Instant>,
+    bytes: usize,
+    best_rate: usize,
+    rate: usize,
+    hold: Option<Instant>,
+    last_save: Option<Instant>,
+}
+
+impl Delivery {
+    fn pause(&mut self, now: Instant, span: Duration) {
+        let until = now + span.clamp(Duration::from_millis(600), Duration::from_secs(3));
+        self.hold = Some(self.hold.map_or(until, |old|old.max(until)));
+    }
+
+    fn record(&mut self, len: usize, now: Instant) {
+        let start = *self.since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(start);
+        self.bytes = self.bytes.saturating_add(len);
+        if elapsed < Duration::from_millis(250) { return; }
+        // Bytes/ms. Age out an old peak, and never punish a fresh burst
+        // for the idle time between two independent responses.
+        if elapsed > Duration::from_secs(3) {
+            self.best_rate = 0;
+            self.rate = 0;
+        } else {
+            self.rate = self.bytes / elapsed.as_millis() as usize;
+            self.best_rate = self.rate.max(self.best_rate - self.best_rate/8);
+        }
+        self.since = Some(now);
+        self.bytes = 0;
+    }
+
+    fn delay_step(&mut self, sample: usize) -> bool {
+        if sample == 0 || self.raw_sample == sample { return false; }
+        self.raw_sample = sample;
+        let ms = sample & 2047;
+        let old = self.baseline_ms;
+        let jump = old != 0 && ms > 2*old + 20;
+        // Rebase gradually. A permanently longer route must be able to grow.
+        self.baseline_ms = if old == 0 || ms < old { ms } else { old + (ms-old).div_ceil(4) };
+        jump
+    }
+
+    fn slowing(&self) -> bool {
+        self.best_rate > 0 && self.rate.saturating_mul(4) < self.best_rate.saturating_mul(3)
+    }
+}
 
 pub(super) struct Lease {
     owner: Hint,
@@ -35,6 +117,7 @@ pub(super) struct Lease {
     requested: bool,
     download: bool,
     generation: usize,
+    delivery: Delivery,
 }
 
 // Keep both values in the existing channel. The reader may request a
@@ -79,19 +162,34 @@ impl WindowUpdates {
             return false;
         }
         step.applied.store(target, Ordering::Release);
-        if let Some(link) = step.download_link {
-            let mut hint = step.owner.0.lock().unwrap();
-            if link == generation() {
-                let old = hint.filter(|&(_, when, g)| g == link && when.elapsed() < FRESH)
-                    .map_or(0, |v| v.0);
-                *hint = Some((old.max(target), Instant::now(), link));
-            }
+        // A successful SETTINGS operation alone does not prove that
+        // 16 MiB can be used. Confirm that level in the reader instead.
+        if let Some(link) = step.download_link && target < MAX {
+            step.owner.remember(target, Instant::now(), link);
         }
         true
     }
 }
 
 impl Hint {
+    /// A lightweight scoped handle. History and the credit budget remain shared.
+    pub fn for_peer(&self, peer: std::net::SocketAddr, setup: Duration) -> Self {
+        Self(self.0.clone(), self.1.clone(), Some(Path {peer, setup}))
+    }
+
+    pub(super) fn remember(&self, n: usize, at: Instant, link: usize) {
+        let mut records = self.0.lock().unwrap();
+        if generation() != link { return; }
+        records.retain(|v| v.link == link && at.saturating_duration_since(v.at) < FRESH
+            && !(v.n == n && same_peer(self.2,v.path)));
+        if records.len() >= 16 { records.remove(0); }
+        records.push(Level {link, n, at, path:self.2});
+    }
+
+    fn cool(&self, link: usize) {
+        self.0.lock().unwrap().retain(|v| v.link != link || !same_peer(v.path,self.2));
+    }
+
     fn claim(&self, extra: usize) -> bool {
         self.1.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             let total = current.checked_add(extra)?;
@@ -103,15 +201,17 @@ impl Hint {
         let generation = generation();
         let mut n = fixed;
         if fixed == 0 {
-            n = self.0.lock().unwrap()
-                .filter(|&(_, when, link)| link == generation && when.elapsed() < FRESH)
-                .map_or(BASE, |(size, _, _)| size);
+            let now = Instant::now();
+            n = self.0.lock().unwrap().iter()
+                .filter(|v| v.link == generation && now.saturating_duration_since(v.at) < FRESH
+                    && compatible(self.2, v.path))
+                .map(|v| v.n).max().unwrap_or(BASE);
             if n > BASE && !self.claim(n - BASE) { n = BASE; }
         }
         Lease {
             owner: self.clone(), n, at: Instant::now(), bytes: 0, sample_bytes: 0, sampled_at: None,
             span: Duration::from_secs(3), next: None,
-            automatic: fixed == 0, requested: false, download: true, generation,
+            automatic: fixed == 0, requested: false, download: true, generation, delivery: Delivery::default(),
         }
     }
 
@@ -120,7 +220,7 @@ impl Hint {
         Lease {
             owner: self.clone(), n: BASE, at: Instant::now(), bytes: 0, sample_bytes: 0, sampled_at: None,
             span: Duration::from_secs(4), next: None,
-            automatic: true, requested: false, download: false, generation: generation(),
+            automatic: true, requested: false, download: false, generation: generation(), delivery: Delivery::default(),
         }
     }
 }
@@ -152,14 +252,22 @@ impl Lease {
     /// A request consumes the byte allowance even if the driver is busy.
     pub(super) fn observe(&mut self, len: usize, now: Instant, link: &super::Progress) {
         if !self.download || !self.automatic || len == 0 { return; }
+        self.delivery.record(len, now);
         let growing = self.next.is_some() && self.n < MAX;
-        if !growing && !link.fast { return; }
-        if growing {
-            let ms = link.sample_ms.load(Ordering::Relaxed);
-            if ms != 0 {
-                self.span = Duration::from_millis((ms * 4).clamp(600, 5000) as u64);
+        let ms = link.sample_ms.load(Ordering::Relaxed);
+        if ms != 0 {
+            self.span = Duration::from_millis((ms * 4).clamp(600, 5000) as u64);
+        }
+        if self.delivery.delay_step(link.observation.load(Ordering::Relaxed)) {
+            // Do not turn a queue spike into permission for more queued bytes.
+            // A slow but steady long route can earn the next step after this pause.
+            self.bytes = 0;
+            self.delivery.pause(now, self.span);
+            if self.delivery.slowing() {
+                self.owner.cool(self.generation);
             }
         }
+        if !growing && !link.fast { return; }
         self.sample_bytes = self.sample_bytes.saturating_add(len);
         if self.sample_bytes < BASE / 2 { return; }
         let spacing = Duration::from_secs(if growing { 3 } else { 15 });
@@ -171,24 +279,52 @@ impl Lease {
         link.measure.notify_one();
     }
 
+    pub(super) fn reader_blocked(&mut self, now: Instant) {
+        if !self.automatic || !self.download { return; }
+        self.bytes = 0;
+        self.delivery.pause(now, self.span);
+    }
+
     pub(super) fn account(&mut self, len: usize) {
         self.account_at(len, None);
     }
 
     pub(super) fn account_at(&mut self, len: usize, now: Option<Instant>) {
-        if self.next.is_none() || self.n >= MAX || len == 0 { return; }
+        if !self.automatic || len == 0 { return; }
         let now = now.unwrap_or_else(Instant::now);
-        if self.bytes == 0 || now.duration_since(self.at) > self.span {
+        if self.delivery.hold.is_some_and(|until|now < until) {
+            self.bytes = 0;
+            return;
+        }
+        if self.bytes == 0 || now.saturating_duration_since(self.at) > self.span {
             self.at = now;
             self.bytes = 0;
         }
         self.bytes = self.bytes.saturating_add(len);
         if self.bytes < 2 * self.n { return; }
+        if self.n == MAX {
+            self.bytes = 0;
+            if self.download && !self.delivery.slowing()
+                && self.delivery.last_save.is_none_or(|last|now.saturating_duration_since(last) >= Duration::from_secs(20)) {
+                self.owner.remember(MAX, now, self.generation);
+                self.delivery.last_save = Some(now);
+            }
+            return;
+        }
         // Synchronize only at a growth threshold, never for each DATA frame.
         if let Some(tx) = &self.next {
             tx.send_if_modified(|step| {
                 self.n = *step.applied.get_mut();
-                if self.n >= MAX || self.bytes < 2 * self.n { return false; }
+                if self.n >= MAX {
+                    self.bytes = 0;
+                    return false;
+                }
+                if self.bytes < 2 * self.n { return false; }
+                if self.download && self.delivery.slowing() && self.delivery.raw_sample != 0
+                    && self.delivery.raw_sample & 2047 > self.delivery.baseline_ms * 3 / 2 + 20 {
+                    self.bytes = 0;
+                    return false;
+                }
                 self.bytes = 0;
                 self.requested = true;
                 step.wanted = (2 * self.n) as u32;
@@ -244,6 +380,8 @@ mod tests {
         assert_eq!(lease.sampled_at, Some(t));
         assert!(!lease.requested);
         lease.account_at(BASE, Some(slow));
+        assert!(!lease.requested, "a sudden delay must not justify growth");
+        lease.account_at(2*BASE, Some(slow + Duration::from_secs(3)));
         let size = request(&mut updates, 2 * BASE).await;
         assert!(updates.apply(size, |_| true));
         assert_eq!(h.1.load(Ordering::Acquire), BASE);
@@ -282,7 +420,7 @@ mod tests {
         let now = Instant::now();
         let fast = super::super::Progress::new(true);
         let normal = super::super::Progress::new(false);
-        *h.0.lock().unwrap() = Some((MAX, now, generation()));
+        h.remember(MAX, now, generation());
         let mut l = h.reserve(0);
         let _sizes = l.updates();
         assert_eq!(l.n, MAX);
@@ -346,7 +484,7 @@ mod tests {
         let n = request(&mut sizes, 2 * BASE).await;
         assert_eq!(h.1.load(Ordering::Acquire), EXTRA);
         assert!(!sizes.apply(n, |_| panic!("over budget")));
-        assert!(h.0.lock().unwrap().is_none());
+        assert!(h.0.lock().unwrap().is_empty());
         drop(a);
         c.account(2 * BASE);
         let n = request(&mut sizes, 2 * BASE).await;
@@ -359,7 +497,7 @@ mod tests {
     async fn old_link_cannot_enlarge_a_new_connection() {
         let h = Hint::default();
         let stale = generation().wrapping_sub(1);
-        *h.0.lock().unwrap() = Some((MAX, Instant::now(), stale));
+        h.remember(MAX, Instant::now(), stale);
         let mut old = h.reserve(0);
         assert_eq!(old.n, BASE);
         old.generation = stale;
@@ -391,6 +529,80 @@ mod tests {
         assert!(sizes.apply(n, |_| true));
         assert_eq!(h.reserve(0).n, 2 * BASE);
         drop((l, fixed));
+        assert_eq!(h.1.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn separate_history_for_peers_and_levels_shares_one_budget() {
+        let root = Hint::default();
+        let scoped = |ip: &str, ms| root.for_peer(ip.parse().unwrap(), Duration::from_millis(ms));
+        let a = scoped("127.0.0.1:443", 50);
+        let b = scoped("[::1]:443", 50);
+        let now = Instant::now();
+        a.remember(MAX, now - FRESH, generation());
+        a.remember(2 * BASE, now, generation());
+        assert_eq!(a.reserve(0).n, 2 * BASE);
+        assert_eq!(b.reserve(0).n, BASE);
+        assert_eq!(scoped("127.0.0.1:444", 50).reserve(0).n, BASE);
+        assert_eq!(scoped("127.0.0.1:443", 220).reserve(0).n, BASE);
+        a.remember(MAX, now, generation());
+        b.remember(MAX, now, generation());
+        let loans = (a.reserve(0), b.reserve(0));
+        assert_eq!(root.1.load(Ordering::Acquire), EXTRA);
+        assert_eq!(a.reserve(0).n, BASE);
+        drop(loans);
+        assert_eq!(root.1.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn delay_jump_needs_weaker_delivery_to_forget_a_peer() {
+        let h = Hint::default();
+        let link = super::super::Progress::new(true);
+        let now = Instant::now();
+        h.remember(2 * BASE, now, generation());
+        let mut lease = h.reserve(0);
+        let _sizes = lease.updates();
+        link.sampled(Duration::from_millis(45));
+        lease.observe(BASE, now, &link);
+        let delta = Duration::from_millis(300);
+        link.sampled(Duration::from_millis(170));
+        lease.observe(BASE, now + delta, &link);
+        assert!(lease.delivery.hold.is_some());
+        assert_eq!(h.reserve(0).n, 2 * BASE);
+        link.sampled(Duration::from_millis(420));
+        lease.observe(1024, now + 2 * delta, &link);
+        assert!(lease.delivery.slowing());
+        assert_eq!(h.reserve(0).n, BASE);
+        for i in 3..=9 {
+            link.sampled(Duration::from_millis(420));
+            lease.observe(BASE, now + i * delta, &link);
+        }
+        assert!(!lease.delivery.slowing());
+        assert!(lease.delivery.baseline_ms > 300);
+        assert!(!lease.delivery.delay_step(link.observation.load(Ordering::Relaxed)));
+    }
+
+    #[tokio::test]
+    async fn local_backpressure_pauses_growth_then_relearns_only_used_ceiling() {
+        let h = Hint::default();
+        let mut l = h.reserve(0);
+        let mut updates = l.updates();
+        let start = Instant::now();
+        l.reader_blocked(start);
+        l.account_at(2 * BASE, Some(start));
+        assert!(!l.requested);
+        let t = start + Duration::from_secs(4);
+        for n in [2 * BASE, MAX] {
+            l.account_at(n, Some(t));
+            let got = request(&mut updates, n).await;
+            assert!(updates.apply(got, |_| true));
+        }
+        assert_eq!(h.reserve(0).n, 2 * BASE);
+        l.account_at(MAX, Some(t));
+        assert_eq!(h.reserve(0).n, 2 * BASE);
+        l.account_at(2 * MAX, Some(t));
+        assert_eq!(h.reserve(0).n, MAX);
+        drop(l);
         assert_eq!(h.1.load(Ordering::Acquire), 0);
     }
 }

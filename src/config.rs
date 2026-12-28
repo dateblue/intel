@@ -115,9 +115,19 @@ pub(crate) fn vision_enabled(v: &J) -> Result<bool> {
     Ok(enabled)
 }
 
+pub(crate) fn fec_enabled(v: &J) -> Result<bool> {
+    match v["transport"].get("fec") {
+        None => Ok(false),
+        Some(mode) if mode == "off" => Ok(false),
+        Some(mode) if mode == "xor-2+1" => Ok(true),
+        _ => bail!("SB-XHTTP fec must be off or xor-2+1"),
+    }
+}
+
 pub fn direct(v: &J) -> Result<(&str, usize, bool)> {
     let t = &v["transport"];
-    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable")?;
+    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable fec")?;
+    fec_enabled(v)?;
     ensure!(!flag(t, "reliable", false)?, "SB-XHTTP replay is not available");
     vision_enabled(v)?;
     ensure!(
@@ -229,7 +239,7 @@ fn proxy(v: &J) -> Result<J> {
             out["reality-opts"] = json!({"public-key":key,"short-id":sid});
             out["network"] = json!("xhttp");
             out["xhttp-opts"] =
-                json!({"host":sni,"path":path,"mode":"sb-direct","direct-window":w,"fast":fast});
+                json!({"host":sni,"path":path,"mode":"sb-direct","direct-window":w,"fast":fast,"fec":fec_enabled(v)?});
         }
         "tuic" | "hysteria2" => {
             only(t, "enabled server_name alpn insecure certificate_path")?;

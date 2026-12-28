@@ -175,6 +175,15 @@ async fn proxy(
         if let Some(d) = stats {
             d.http();
         }
+        // This forwarder speaks plaintext HTTP. TLS requires CONNECT.
+        // Keep explicit WS for clients using the HTTP/1.1 Upgrade path.
+        if let Some(scheme) = req.uri().scheme_str()
+            && !scheme.eq_ignore_ascii_case("http")
+            && !(scheme.eq_ignore_ascii_case("ws")
+                && req.headers().get(hyper::header::UPGRADE)
+                    .is_some_and(|u| u.as_bytes().eq_ignore_ascii_case(b"websocket"))) {
+            return Ok(connect_response(StatusCode::NOT_IMPLEMENTED));
+        }
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         req.headers_mut().remove("proxy-connection");

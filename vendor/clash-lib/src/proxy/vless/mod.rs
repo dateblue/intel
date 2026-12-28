@@ -22,6 +22,7 @@ use std::{collections::HashMap, io, sync::Arc};
 use tracing::debug;
 
 mod cdn;
+mod fec;
 mod stream;
 mod vision;
 pub mod sb_vision;
@@ -41,6 +42,7 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
     cdn: Option<Box<cdn::Route>>,
+    direct_peers: crate::proxy::utils::peer::DirectPeers,
     connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
@@ -65,27 +67,42 @@ impl Handler {
             let host=&self.opts.server;
             if !matches!(self.opts.transport.as_ref(),Some(TransportLayer::Xhttp(x)) if x.mode=="sb-direct") {
                 let connected=connector.connect_stream(resolver,host,self.opts.port,sess.iface.as_ref(),sess.so_mark).await?;
-                return self.wrap_peer(connected,sess,udp).await;
+                return self.wrap_peer(connected,sess,udp,None).await;
             }
             let stamp=quic_dial::epoch();
             // Include the full transport handshake in one family attempt.
             // SendHeader remains lazy. No target bytes are replayed on failure.
             let resolver=&resolver;
-            let (stream,selected)=peer::dial(resolver,self.name(),host,self.opts.port,|addr| async move {
+            let (mut stream,selected)=peer::dial_xhttp(resolver,self.name(),host,self.opts.port,&self.direct_peers,|addr| async move {
+                let started=std::time::Instant::now();
                 let connected=self.tcp_peer(sess,resolver,connector,addr).await?;
-                Ok(self.wrap_peer(connected,sess,udp).await?)
+                Ok(self.wrap_peer(connected,sess,udp,Some((addr,started))).await?)
             }).await.map_err(io::Error::other)?;
             if stamp!=quic_dial::epoch() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted,"uplink changed during SB-XHTTP handshake"));
+            }
+            if !udp && matches!(self.opts.transport.as_ref(), Some(TransportLayer::Xhttp(x)) if x.fec) {
+                // Pin the group to one authenticated endpoint. No additional
+                // destination connection is made during family selection.
+                let extra = || async {
+                    let started = std::time::Instant::now();
+                    let conn = self.tcp_peer(sess, resolver, connector, selected).await?;
+                    self.wrap_peer(conn, sess, false, Some((selected, started))).await
+                };
+                let (a, b) = tokio::try_join!(extra(), extra())?;
+                if stamp != quic_dial::epoch() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "uplink changed during SB-FEC setup"));
+                }
+                stream.io = fec::client([stream.io, a.io, b.io]).await?;
             }
             crate::app::dns::sb::peer_ready(stamp,self.name(),selected);
             Ok(stream)
         };
         tokio::time::timeout(sb_h2::DIAL,connect).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"SB-XHTTP dial deadline"))?
     }
-    async fn wrap_peer(&self, connected:ConnectedStream, sess:&Session, udp:bool)->io::Result<ConnectedStream>{
+    async fn wrap_peer(&self, connected:ConnectedStream, sess:&Session, udp:bool, path:Option<(std::net::SocketAddr,std::time::Instant)>)->io::Result<ConnectedStream>{
         let Connected{io:stream,chain,..}=connected;
-        let s=self.inner_proxy_stream(stream,sess,udp).await?;
+        let s=self.inner_proxy_stream(stream,sess,udp,path).await?;
         Ok(Connected::via(s,self.name(),chain))
     }
     async fn tcp_peer(&self, sess:&Session, resolver:&ThreadSafeDNSResolver, connector:&dyn RemoteConnector,
@@ -97,6 +114,7 @@ impl Handler {
         Self {
             opts,
             cdn: None,
+            direct_peers: Default::default(),
             connector: Default::default(),
         }
     }
@@ -106,6 +124,7 @@ impl Handler {
         s: AnyStream,
         sess: &Session,
         is_udp: bool,
+        path: Option<(std::net::SocketAddr,std::time::Instant)>,
     ) -> io::Result<AnyStream> {
         // An Xray server rejects UDP on the Vision flow outright
         // (`proxy/vless/inbound/inbound.go`: "xtls-rprx-vision doesn't support
@@ -122,13 +141,16 @@ impl Handler {
                 return Err(io::Error::other("SB-XHTTP requires REALITY"))
             };
             let tls=tls.sb_h2(s).await?;
-            if self.opts.flow.as_deref() == Some(sb_vision::FLOW) {
-                let (h2, cert) = sb_h2::dial_vision(
-                    tls, &x.host, x.path.as_str(), x.window, x.fast, &x.hint,
-                ).await?;
-                return sb_vision::client(h2, cert, &self.opts.uuid, &sess.destination, is_udp).await;
+            let (peer, started) = path.ok_or_else(|| io::Error::other("missing SB-XHTTP peer"))?;
+            let hint = x.hint.for_peer(peer, started.elapsed());
+            let vision = self.opts.flow.as_deref() == Some(sb_vision::FLOW);
+            let (io, cert) = sb_h2::dial_profile(
+                tls, &x.host, x.path.as_str(), x.window, x.fast, &hint, vision, x.fec && !is_udp,
+            ).await?;
+            if vision {
+                let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;
+                return sb_vision::client(io, cert, &self.opts.uuid, &sess.destination, is_udp).await;
             }
-            let io=sb_h2::dial(tls,&x.host,x.path.as_str(),x.window,x.fast,&x.hint).await?;
             return Ok(Box::new(SendHeader::new(VlessStream::new(Box::new(io),&self.opts.uuid,&sess.destination,is_udp,None)?)));
         }
         let (s, vision_opts) = match self.opts.tls.as_ref() {
