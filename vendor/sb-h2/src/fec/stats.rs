@@ -1,7 +1,7 @@
 //! Process totals. No destination, payload, user or ticket is recorded.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-pub fn snapshot() -> [(&'static str, u64); 12] {
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+pub fn snapshot() -> [(&'static str, u64); 19] {
     let keys = [
         "whole_bytes",
         "data_piece_bytes",
@@ -15,6 +15,13 @@ pub fn snapshot() -> [(&'static str, u64); 12] {
         "attach_failed",
         "live_opened",
         "rescued_solo_bytes",
+        "cc_streams",
+        "cc_delivered",
+        "cc_samples",
+        "cc_backoffs",
+        "cc_paced",
+        "cc_saved_parity",
+        "cc_reports",
     ];
     std::array::from_fn(|i| (keys[i], COUNTS[i].load(Relaxed)))
 }
@@ -58,4 +65,26 @@ pub(super) fn rescued(n: usize) {
 }
 pub(super) fn opened() {
     add(10, 1);
+}
+
+pub(super) fn joined() {
+    add(12, 1)
+}
+pub(super) fn delivered(n: u64) {
+    COUNTS[13].fetch_add(n, Relaxed);
+}
+pub(super) fn sample() {
+    add(14, 1)
+}
+pub(super) fn pressure() {
+    add(15, 1)
+}
+pub(super) fn paced() {
+    add(16, 1)
+}
+pub(super) fn suppressed(n: usize) {
+    add(17, n)
+}
+pub(super) fn reported() {
+    add(18, 1)
 }

@@ -1,13 +1,13 @@
 [package]
 name = "sb-rust"
-version = "2.7.3"
+version = "2.7.4"
 edition = "2024"
 license = "GPL-3.0-or-later"
 default-run = "sb-rust"
 
 [workspace]
 resolver = "3"
-exclude = ["external","target/r23-blake3"]
+exclude = ["external","vendor/smoltcp","target/r23-blake3"]
 members = ["vendor/sb-cdn","vendor/clash-lib", "vendor/clash-dns", "vendor/clash-netstack", "vendor/core-reality", "vendor/sb-srs","vendor/sb-h2"]
 default-members = ["."]
 
@@ -67,6 +67,7 @@ lto = "thin"
 panic = "abort"
 
 [patch.crates-io]
+smoltcp = { path="vendor/smoltcp" }
 rustls = { path="external/rustls/rustls" }
 tokio-rustls = { path="external/tokio-rustls" }
 libyaml-rs = { path="external/libyaml-rs" }

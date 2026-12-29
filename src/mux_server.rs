@@ -78,7 +78,10 @@ impl DirectProfile {
         let auto = h.contains_key(sb_h2::AUTO_HEADER);
         let gap = h.contains_key(sb_h2::GAP_HEADER);
         let live = h.contains_key(sb_h2::ELASTIC_HEADER);
-        if !sb_h2::matches_elastic(h, live)
+        let delivery = h.contains_key(sb_h2::BUDGET_HEADER);
+        if (delivery && !(live || gap))
+            || !sb_h2::matches_budget(h, delivery)
+            || !sb_h2::matches_elastic(h, live)
             || (live && !(mux && auto && !fec && !gap && self.elastic.is_some()))
             || (gap && !(mux && fec && auto && self.feedback.is_some()))
             || !sb_h2::matches_gap(h, gap)
@@ -126,6 +129,12 @@ impl DirectProfile {
         if mux {
             h.insert(sb_h2::MUX_HEADER, HeaderValue::from_static(sb_h2::MUX_MODE));
         }
+        if req.headers().contains_key(sb_h2::BUDGET_HEADER) {
+            h.insert(
+                sb_h2::BUDGET_HEADER,
+                HeaderValue::from_static(sb_h2::BUDGET_MODE),
+            );
+        }
         if mode == Repair::Feedback {
             h.insert(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
         }
@@ -150,7 +159,12 @@ impl DirectProfile {
         Ok((sb_h2::Stream::new(req.into_body(), tx, self.fast), mode))
     }
 
-    async fn transfer(&self, stream: sb_h2::Stream, mode: Repair) -> Result<()> {
+    async fn transfer(
+        &self,
+        stream: sb_h2::Stream,
+        mode: Repair,
+        budgets: Option<super::fec_group::Budgets>,
+    ) -> Result<()> {
         let groups = match mode {
             Repair::Plain => None,
             Repair::Elastic => Some(
@@ -167,8 +181,8 @@ impl DirectProfile {
             ),
         };
         match &self.vision {
-            Some(inner) => relay_vision(stream, &self.users, inner, groups).await,
-            None => relay(stream, &self.users, groups).await,
+            Some(inner) => relay_vision(stream, &self.users, inner, groups, budgets).await,
+            None => relay(stream, &self.users, groups, budgets).await,
         }
     }
 
@@ -230,7 +244,7 @@ impl DirectProfile {
         } else {
             sb_h2::WindowUpdates::default()
         };
-        let transfer = self.transfer(stream, mode);
+        let transfer = self.transfer(stream, mode, None);
         tokio::pin!(transfer);
         loop {
             tokio::select! {
@@ -259,6 +273,7 @@ impl DirectProfile {
         jobs: &mut JoinSet<()>,
         mut post: Post,
         upload: Option<&sb_h2::UploadWindow>,
+        budgets: &super::fec_group::Budgets,
     ) -> Result<()> {
         // Count jobs as well as H2 streams. After a reset or END_STREAM a
         // target socket may still be winding down in its own task.
@@ -273,6 +288,11 @@ impl DirectProfile {
             post.1.send_reset(h2::Reason::REFUSED_STREAM);
             bail!("mux at capacity")
         };
+        let budgets = post
+            .0
+            .headers()
+            .contains_key(sb_h2::BUDGET_HEADER)
+            .then(|| budgets.clone());
         let (mut stream, mode) = self.start(post, true)?;
         if let Some(window) = upload {
             stream.track_mux_upload(window);
@@ -280,7 +300,7 @@ impl DirectProfile {
         let profile = self.clone();
         jobs.spawn(async move {
             let _permit = permit;
-            if let Err(e) = profile.transfer(stream, mode).await {
+            if let Err(e) = profile.transfer(stream, mode, budgets).await {
                 if std::env::var_os("SB_TEST_TRACE").is_some() {
                     eprintln!("SB-XHTTP mux stream: {e:#}");
                 }
@@ -307,7 +327,10 @@ impl DirectProfile {
         };
         // The client can open siblings before receiving its first reply.
         // A reset of that first POST must not abort the queued siblings.
-        let _ = self.submit(&mut jobs, first, upload.as_ref());
+        // The primary H2 connection owns one independent registry. Only
+        // authenticated POSTs from the same user can acquire the same budget.
+        let budgets = super::fec_group::Budgets::default();
+        let _ = self.submit(&mut jobs, first, upload.as_ref(), &budgets);
         let mut idle = Instant::now() + IDLE;
         loop {
             tokio::select! {
@@ -328,7 +351,7 @@ impl DirectProfile {
                 next = conn.accept() => match next {
                     Some(Ok(post)) => {
                         // A malformed POST or early RST is local to its stream.
-                        let _ = self.submit(&mut jobs, post, upload.as_ref());
+                        let _ = self.submit(&mut jobs, post, upload.as_ref(), &budgets);
                     }
                     Some(Err(e)) if e.is_reset() => continue,
                     Some(Err(e)) => return Err(e.into()),
@@ -369,6 +392,27 @@ mod tests {
         r.body(()).unwrap()
     }
 
+    #[test]
+    fn delivery_requires_feedback_transport_and_one_exact_offer() {
+        let server = profile(true, true);
+        let mut r = request(true, false, true);
+        let bad = Err(StatusCode::UPGRADE_REQUIRED);
+        let value = HeaderValue::from_static(sb_h2::BUDGET_MODE);
+        r.headers_mut().insert(sb_h2::BUDGET_HEADER, value.clone());
+        assert_eq!(server.check(&r, true), bad);
+        r.headers_mut().insert(
+            sb_h2::ELASTIC_HEADER,
+            HeaderValue::from_static(sb_h2::ELASTIC_MODE),
+        );
+        assert_eq!(server.check(&r, true), Ok(Repair::Elastic));
+        r.headers_mut().append(sb_h2::BUDGET_HEADER, value);
+        assert_eq!(server.check(&r, true), bad);
+        r.headers_mut().insert(
+            sb_h2::BUDGET_HEADER,
+            HeaderValue::from_static("unsupported"),
+        );
+        assert_eq!(server.check(&r, true), bad);
+    }
     #[test]
     fn elastic_requires_mux_auto_and_one_exact_offer() {
         let server = profile(true, true);

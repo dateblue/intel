@@ -22,7 +22,24 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Wire for T {}
 type Lane = Box<dyn Wire>;
 type Key = (Uuid, [u8; 32]);
 
+use sb_h2::fec::Budget;
+#[derive(Clone, Default)]
+pub(super) struct Budgets(Arc<Mutex<HashMap<Uuid, std::sync::Weak<Budget>>>>);
+impl Budgets {
+    fn acquire(&self, user: Uuid) -> Arc<Budget> {
+        let mut map = self.0.lock().unwrap();
+        if let Some(old) = map.get(&user).and_then(std::sync::Weak::upgrade) {
+            return old;
+        }
+        map.retain(|_, v| v.strong_count() != 0);
+        let new = Arc::new(Budget::default());
+        map.insert(user, Arc::downgrade(&new));
+        new
+    }
+}
+
 struct Group {
+    budget: Option<Arc<Budget>>,
     host: String,
     port: u16,
     deadline: Instant,
@@ -70,7 +87,21 @@ impl Groups {
     fn count(&self) -> usize {
         if self.2 { 4 } else { 3 }
     }
-    pub(super) async fn join<S>(&self, user: Uuid, host: String, port: u16, mut io: S) -> Result<()>
+    #[cfg(test)]
+    async fn join<S>(&self, user: Uuid, host: String, port: u16, io: S) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.join_with(user, host, port, io, None).await
+    }
+    pub(super) async fn join_with<S>(
+        &self,
+        user: Uuid,
+        host: String,
+        port: u16,
+        mut io: S,
+        budgets: Option<Budgets>,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -85,6 +116,11 @@ impl Groups {
             port,
             usize::from(header[32]),
             Box::new(io),
+            if header[32] == 0 {
+                budgets.map(|b| b.acquire(user))
+            } else {
+                None
+            },
             Instant::now() + JOIN_TIMEOUT,
         )
         .await
@@ -97,12 +133,13 @@ impl Groups {
         port: u16,
         index: usize,
         io: Lane,
+        budget: Option<Arc<Budget>>,
         deadline: Instant,
     ) -> Result<()> {
         ensure!(index < self.count(), "invalid SB-FEC lane");
         ensure!(!host.is_empty() && port != 0, "invalid SB-FEC destination");
         if let Some(entries) = &self.3 {
-            return elastic_join(entries, key, host, port, index, io).await;
+            return elastic_join(entries, key, host, port, index, io, budget).await;
         }
         let role = {
             let mut groups = self.0.lock().unwrap();
@@ -118,6 +155,9 @@ impl Groups {
                     .context("SB-FEC group already active")?;
                 ensure!(Instant::now() < group.deadline, "SB-FEC group expired");
                 ensure!(lanes[index].is_none(), "duplicate SB-FEC lane");
+                if index == 0 {
+                    group.budget = budget;
+                }
                 lanes[index] = Some(io);
                 if lanes[..self.count()].iter().all(Option::is_some) {
                     group.ready.notify_one();
@@ -134,6 +174,7 @@ impl Groups {
                 groups.insert(
                     key,
                     Group {
+                        budget,
                         host: host.clone(),
                         port,
                         deadline,
@@ -160,12 +201,12 @@ impl Groups {
             timeout_at(deadline, ready.notified())
                 .await
                 .context("SB-FEC group timeout")?;
-            let [a, b, c, mut control] = self
+            let ([a, b, c, mut control], budget) = self
                 .0
                 .lock()
                 .unwrap()
                 .get_mut(&key)
-                .and_then(|group| group.lanes.take())
+                .and_then(|group| group.lanes.take().map(|lanes| (lanes, group.budget.take())))
                 .context("missing SB-FEC group")?;
             let mut lanes = [
                 a.context("missing SB-FEC lane 0")?,
@@ -188,7 +229,7 @@ impl Groups {
             // The codec owns both half-closes. Do not cancel the reverse
             // direction when the request has ended but a reply is pending.
             if let Some(ctrl) = control {
-                sb_h2::fec::run_feedback(lanes, ctrl, remote, true, None).await
+                sb_h2::fec::run_feedback(lanes, ctrl, remote, true, None, budget).await
             } else if self.1 {
                 sb_h2::fec::run_auto(lanes, remote, true, None).await
             } else {
@@ -230,6 +271,7 @@ async fn elastic_join(
     port: u16,
     index: usize,
     mut io: Lane,
+    budget: Option<Arc<Budget>>,
 ) -> Result<()> {
     if index != 0 {
         let mut finished = {
@@ -297,7 +339,7 @@ async fn elastic_join(
         Ok(lanes)
     };
     let bits = Arc::new(std::sync::atomic::AtomicU8::new(sb_h2::fec::WIDE));
-    sb_h2::fec::run_elastic(io, remote, true, bits, attach).await?;
+    sb_h2::fec::run_elastic(io, remote, true, bits, budget, attach).await?;
     let _ = done.send(());
     Ok(())
 }
@@ -315,6 +357,19 @@ mod tests {
         io::{DuplexStream, duplex},
         net::TcpListener,
     };
+
+    #[test]
+    fn shared_only_with_same_authenticated_user_and_carrier() {
+        let a = Budgets::default();
+        let b = Budgets::default();
+        let pool = a.acquire(USER);
+        assert!(Arc::ptr_eq(&pool, &a.clone().acquire(USER)));
+        assert!(!Arc::ptr_eq(&pool, &a.acquire(Uuid::from_u128(2))));
+        assert!(!Arc::ptr_eq(&pool, &b.acquire(USER)));
+        let gone = Arc::downgrade(&pool);
+        drop(pool);
+        assert!(gone.upgrade().is_none());
+    }
 
     const USER: Uuid = Uuid::from_u128(1);
     const HOST: &str = "127.0.0.1";
@@ -449,6 +504,7 @@ mod tests {
                 port,
                 0,
                 Box::new(io),
+                None,
                 Instant::now(),
             )
             .await
@@ -474,6 +530,7 @@ mod tests {
                 80,
                 0,
                 Box::new(io),
+                None,
                 Instant::now() + JOIN_TIMEOUT,
             ));
             if n < MAX_PENDING {

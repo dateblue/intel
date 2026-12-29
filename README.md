@@ -1,4 +1,12 @@
-# sb-rust R2.7.3 · SB-XHTTP 已有连接动态纠错
+# sb-rust R2.7.4 · SB-XHTTP 多连接协同控制与 TUN BBRv3
+
+原来的 direct 节点继续用 `"fec": "auto"`。双端更新后，同一 XMUX 连接组的业务流按实际交付量协调发包和可选校验。用户态 TUN 的 TCP 连接自动使用 BBRv3，无需修改 JSON。HY2 保持原实现。
+
+Windows 新建节点连接时，若本机 TUN 以外存在可用 IPv4 但没有公网 IPv6 源地址，自动跳过无效的 IPv6 等待。恢复双栈后，新建连接继续 IPv6 优先。显式指定的地址族保持原样。
+
+[R2.7.4 配置、测试、限制与回退](docs/R2.7.4.md)
+
+## 沿用的 R2.7.3 动态纠错
 
 在 SB-XHTTP direct 双端的 `transport` 中保留 `"fec": "auto"` 即可。单路启动的 TCP 业务可以在传输中加路。辅助通道先补回短时停顿前尚未交付的数据，再为后续数据提供 2+1 纠错。链路恢复或出现共同排队时，后续数据可以退回主路，保留已建立的辅助通道。固定纠错和纯 XMUX 继续可用。
 
@@ -52,18 +60,19 @@
 
 ## 从 Windows 推送远程构建
 
-在已有的 D:\dev\sb-rust 工作树中保留 .git，先备份未提交的个人改动，解压覆盖发布包。个人配置继续保存在仓库外。不要混入 Go 版本目录。
+在已有的 D:\dev\sb-rust 工作树中保留 .git，先备份未提交的个人改动，解压覆盖发布包。个人配置继续保存在仓库外。不要混入 Go 版本目录。核对脚本和来源后，若 Windows 标记文件为网络下载，可单独解除该脚本的下载标记。若管理员要求签名，请遵循本机策略。
 
 ~~~powershell
 Set-Location 'D:\dev\sb-rust'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Push-R2.ps1
+Unblock-File -LiteralPath '.\Push-R2.ps1'
+.\Push-R2.ps1
 ~~~
 
-脚本检查当前分支和 origin，验证文件摘要，只暂存清单中的源码和清单本身，创建提交后普通推送至已有 sb-rust 分支。已有暂存改动时停止，保留现有历史。
+脚本检查当前分支和 origin，验证文件摘要，暂存清单中的源码和清单本身。若覆盖了第一份 2.7.4 包，脚本同时清理已停用的 TUN 源文件 cubic.rs，仅删除与旧包一致的文件。若该文件有本地编辑，脚本会保留文件并停止。随后创建提交并普通推送至已有 sb-rust 分支。已有暂存改动时停止，保留现有历史。
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R273-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R274-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

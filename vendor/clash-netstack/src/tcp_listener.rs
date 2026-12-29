@@ -1,7 +1,6 @@
 use crate::{
     Packet, device::NetstackDevice, kick::StackKick, packet::IpPacket,
-    ring_buffer::LockFreeRingBuffer, tcp_close_state::TcpCloseState,
-    tcp_stream::TcpStream,
+    ring_buffer::LockFreeRingBuffer, tcp_close_state::TcpCloseState, tcp_stream::TcpStream,
 };
 use bytes::{Buf, BytesMut};
 use futures::task::AtomicWaker;
@@ -42,7 +41,9 @@ fn new_tcp_socket() -> tcp::Socket<'static> {
     )));
     socket.set_ack_delay(Some(Duration::from_millis(10).into()));
     socket.set_nagle_enabled(false);
-    socket.set_congestion_control(tcp::CongestionControl::Cubic);
+    // The vendored socket constructor already owns its BBRv3 state.
+    // Both the initial SYN and the re-listen path use this factory.
+    debug_assert_eq!(socket.congestion_control(), tcp::CongestionControl::Bbr3);
     socket
 }
 
@@ -68,7 +69,11 @@ struct Registered {
 
 impl Registered {
     fn new(stream: Arc<TcpStreamHandle>) -> Self {
-        Self { stream, recent: 0, tick: 0 }
+        Self {
+            stream,
+            recent: 0,
+            tick: 0,
+        }
     }
 
     fn light(&mut self, tick: u64) -> bool {
@@ -110,9 +115,7 @@ impl Registered {
                 tail.advance(read);
             }
         }
-        while read < limit && socket.can_recv() && !rx.is_full()
-            && !tails.contains_key(&handle)
-        {
+        while read < limit && socket.can_recv() && !rx.is_full() && !tails.contains_key(&handle) {
             match socket.recv(|b| {
                 let n = rx.enqueue_slice(&b[..b.len().min(limit - read)]);
                 (n, n)
@@ -140,9 +143,9 @@ impl Registered {
         if written > 0 {
             self.stream.send_waker.wake();
         }
-        let more = (read == limit && !rx.is_full()
-            && (socket.can_recv() || tails.contains_key(&handle)))
-            || (written == limit && socket.can_send() && !tx.is_empty());
+        let more =
+            (read == limit && !rx.is_full() && (socket.can_recv() || tails.contains_key(&handle)))
+                || (written == limit && socket.can_send() && !tx.is_empty());
         self.account(read + written);
         more
     }
@@ -179,7 +182,10 @@ impl Ready {
         } else {
             usize::MAX
         };
-        self.light.drain(..).chain(self.bulk.drain(..)).map(move |h| (h, limit))
+        self.light
+            .drain(..)
+            .chain(self.bulk.drain(..))
+            .map(move |h| (h, limit))
     }
 }
 
@@ -203,13 +209,9 @@ impl TcpStreamHandle {
         Self {
             peer,
             dst,
-            recv_buffer: LockFreeRingBuffer::new(
-                DEFAULT_TCP_RECV_BUFFER_SIZE as usize,
-            ),
+            recv_buffer: LockFreeRingBuffer::new(DEFAULT_TCP_RECV_BUFFER_SIZE as usize),
             recv_waker: AtomicWaker::new(),
-            send_buffer: LockFreeRingBuffer::new(
-                DEFAULT_TCP_SEND_BUFFER_SIZE as usize,
-            ),
+            send_buffer: LockFreeRingBuffer::new(DEFAULT_TCP_SEND_BUFFER_SIZE as usize),
             send_waker: AtomicWaker::new(),
             close: TcpCloseState::new(),
         }
@@ -236,10 +238,7 @@ impl Drop for TcpListener {
 }
 
 impl TcpListener {
-    pub fn new(
-        inbound: mpsc::UnboundedReceiver<Packet>,
-        outbound: mpsc::Sender<Packet>,
-    ) -> Self {
+    pub fn new(inbound: mpsc::UnboundedReceiver<Packet>, outbound: mpsc::Sender<Packet>) -> Self {
         Self::with_mtu(inbound, outbound, 1500)
     }
 
@@ -251,14 +250,13 @@ impl TcpListener {
         let (new_socket_tx, new_socket_rx) = mpsc::unbounded_channel();
         let kick = Arc::new(StackKick::default());
 
-        let mut config =
-            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
+        let mut config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = rand::random();
         let mut device = NetstackDevice::with_mtu(outbound, mtu);
         let mut iface = smoltcp::iface::Interface::new(
             config,
             &mut device,
-            smoltcp::time::Instant::now(),
+            smoltcp::time::Instant::from_micros(0),
         );
         iface.set_any_ip(true);
         iface.update_ip_addrs(|ip_addrs| {
@@ -283,8 +281,7 @@ impl TcpListener {
             ))
             .expect("Failed to add default IPv6 route");
 
-        let (socket_stream_emitter, socket_stream) =
-            mpsc::unbounded_channel::<TcpStream>();
+        let (socket_stream_emitter, socket_stream) = mpsc::unbounded_channel::<TcpStream>();
 
         let task_handle = tokio::spawn(async move {
             let rv = tokio::select! {
@@ -311,8 +308,7 @@ impl TcpListener {
         tcp_stream_emitter: mpsc::UnboundedSender<TcpStream>,
     ) -> std::io::Result<()> {
         let mut packet_buf = Vec::with_capacity(32);
-        let mut syn_tracker: HashMap<(SocketAddr, SocketAddr), std::time::Instant> =
-            HashMap::new();
+        let mut syn_tracker: HashMap<(SocketAddr, SocketAddr), std::time::Instant> = HashMap::new();
         let mut last_prune_time = std::time::Instant::now();
 
         while let n = inbound.recv_many(&mut packet_buf, 32).await
@@ -320,8 +316,7 @@ impl TcpListener {
         {
             let now = std::time::Instant::now();
             if now.duration_since(last_prune_time) > SYN_TRACK_TTL {
-                syn_tracker
-                    .retain(|_, time| now.duration_since(*time) < SYN_TRACK_TTL);
+                syn_tracker.retain(|_, time| now.duration_since(*time) < SYN_TRACK_TTL);
                 last_prune_time = now;
             }
 
@@ -337,8 +332,7 @@ impl TcpListener {
                 };
 
                 // Specially handle icmp packet by TCP interface.
-                if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6)
-                {
+                if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6) {
                     match device_injector.send(frame) {
                         Ok(_) => injected = true,
                         Err(err) => warn!("Failed to send packet to device: {err}"),
@@ -377,9 +371,7 @@ impl TcpListener {
                         *time = now;
                         device_injector.send(frame).map_err(|e| {
                             error!("Failed to inject retransmitted SYN packet: {e}");
-                            std::io::Error::other(
-                                "Failed to inject retransmitted SYN packet",
-                            )
+                            std::io::Error::other("Failed to inject retransmitted SYN packet")
                         })?;
                         injected = true;
                         continue;
@@ -467,8 +459,7 @@ impl TcpListener {
         // are no longer in `socket_maps`; each is removed once smoltcp has
         // sent its RST (which clears the remote endpoint) or after
         // `RST_FLUSH_LIMIT`.
-        let mut aborted: HashMap<smoltcp::iface::SocketHandle, std::time::Instant> =
-            HashMap::new();
+        let mut aborted: HashMap<smoltcp::iface::SocketHandle, std::time::Instant> = HashMap::new();
         let tx_waiter = device.tx_waiter();
         let mut next_poll = None;
         // Poll on the next iteration even with no sockets (queued rx, or the TX
@@ -499,7 +490,7 @@ impl TcpListener {
                     false
                 }
             };
-            let now = smoltcp::time::Instant::now();
+            let now = smoltcp::time::Instant::from_micros(started.elapsed().as_micros() as i64);
 
             if should_poll_now {
                 trace!("Woke up to poll sockets");
@@ -570,9 +561,9 @@ impl TcpListener {
                         // destinations at once: match the full tuple.
                         let owner = fresh.iter().copied().find(|o| {
                             o != h
-                                && socket_maps.get(o).is_some_and(|c| {
-                                    c.stream.peer == actual && c.stream.dst == dst
-                                })
+                                && socket_maps
+                                    .get(o)
+                                    .is_some_and(|c| c.stream.peer == actual && c.stream.dst == dst)
                         });
                         if let Some(owner) = owner {
                             trace!(
@@ -580,8 +571,7 @@ impl TcpListener {
                                  {actual}"
                             );
                             let mine = socket_maps.remove(h).expect("present");
-                            let theirs =
-                                socket_maps.insert(owner, mine).expect("present");
+                            let theirs = socket_maps.insert(owner, mine).expect("present");
                             socket_maps.insert(*h, theirs);
                         } else if orphans_pass {
                             // No stream expects this client any more (its app
@@ -593,9 +583,7 @@ impl TcpListener {
                             // queued, is served. Otherwise that
                             // SYN would land on the next Listen socket for the
                             // destination and orphan it in turn.
-                            trace!(
-                                "Aborting TCP socket {h:?}: no stream for {actual}"
-                            );
+                            trace!("Aborting TCP socket {h:?}: no stream for {actual}");
                             sockets.get_mut::<tcp::Socket>(*h).abort();
                             aborted.insert(*h, std::time::Instant::now());
                             added_at.remove(h);
@@ -665,9 +653,7 @@ impl TcpListener {
                     // flags are one-way and would permanently break the stream.
                     let past_handshake = !matches!(
                         socket.state(),
-                        tcp::State::Listen
-                            | tcp::State::SynSent
-                            | tcp::State::SynReceived
+                        tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
                     );
 
                     // The peer has sent FIN, so nothing more will arrive, but
@@ -716,10 +702,7 @@ impl TcpListener {
                         socket.close();
                     }
 
-                    if past_handshake
-                        && !socket.may_send()
-                        && socket_control.close.send_closed()
-                    {
+                    if past_handshake && !socket.may_send() && socket_control.close.send_closed() {
                         socket_control.send_waker.wake();
                     }
 
@@ -758,8 +741,8 @@ impl TcpListener {
                     // the app-side ring. Keep the entry until they have been
                     // delivered (and the read EOF set), unless the app is
                     // gone and nobody will read them.
-                    let unread = rx_tails.contains_key(handle)
-                        && !socket_control.close.is_app_dropped();
+                    let unread =
+                        rx_tails.contains_key(handle) && !socket_control.close.is_app_dropped();
                     if socket.state() != tcp::State::Listen {
                         added_at.remove(handle);
                     }
@@ -781,8 +764,7 @@ impl TcpListener {
                     }
                 });
                 aborted.retain(|h, since| {
-                    let rst_sent =
-                        sockets.get::<tcp::Socket>(*h).remote_endpoint().is_none();
+                    let rst_sent = sockets.get::<tcp::Socket>(*h).remote_endpoint().is_none();
                     if rst_sent || since.elapsed() >= RST_FLUSH_LIMIT {
                         sockets.remove(*h);
                         false
@@ -818,8 +800,8 @@ impl TcpListener {
                 // A socket still waiting in Listen has no smoltcp timer, so
                 // wake up when its grace period ends to reap it.
                 if let Some(oldest) = added_at.values().min() {
-                    let left = LISTEN_GRACE.saturating_sub(oldest.elapsed())
-                        + Duration::from_millis(1);
+                    let left =
+                        LISTEN_GRACE.saturating_sub(oldest.elapsed()) + Duration::from_millis(1);
                     next_poll = next_poll.map(|d| d.min(left));
                 }
 
@@ -955,10 +937,137 @@ mod scheduling_tests {
         assert!(tails.is_empty());
     }
 
+    #[test]
+    fn bbr3_is_the_default_across_listen_abort_and_relisten() {
+        for _ in 0..2 {
+            let mut socket = new_tcp_socket();
+            assert_eq!(socket.congestion_control(), tcp::CongestionControl::Bbr3);
+            for _ in 0..2 {
+                socket.listen(443).unwrap();
+                assert_eq!(socket.congestion_control(), tcp::CongestionControl::Bbr3);
+                socket.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bbr3_ack_clock_dual_stack_loss_and_rto() {
+        for (v6, rto) in [(false, false), (true, true), (true, false), (false, true)] {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let (stack, mut listener, _udp) = crate::NetStack::with_mtu(1500);
+                let (mut input, mut output) = stack.split();
+                let packet = |ack: Option<u32>| {
+                    let ip = if v6 {
+                        PacketBuilder::ipv6(
+                            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                            64,
+                        )
+                    } else {
+                        PacketBuilder::ipv4([192, 0, 2, 1], [192, 0, 2, 2], 64)
+                    };
+                    let tcp = ip.tcp(41101, 443, if ack.is_some() { 101 } else { 100 }, 65535);
+                    let tcp = if let Some(n) = ack {
+                        tcp.ack(n)
+                    } else {
+                        tcp.syn()
+                    };
+                    let mut b = vec![];
+                    tcp.write(&mut b, &[]).unwrap();
+                    Packet::new(b)
+                };
+                let h = if v6 { 40 } else { 20 };
+                input.send(packet(None)).await.unwrap();
+                let syn = output.next().await.unwrap().unwrap();
+                let syn = TcpPacket::new_checked(&syn.data()[h..]).unwrap();
+                assert!(syn.syn() && syn.ack());
+                let base = (syn.seq_number().0 as u32).wrapping_add(1);
+                let mut sock = listener.next().await.unwrap();
+                input.send(packet(Some(base))).await.unwrap();
+                const SIZE: usize = 600_013;
+                let expected: Vec<u8> = (0..SIZE).map(|n| (n % 251) as u8).collect();
+                let send = async {
+                    sock.write_all(&expected).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                };
+                let recv = async {
+                    let mut bytes = vec![false; SIZE];
+                    let mut head = 0usize;
+                    let mut hole = None;
+                    let mut fixed = false;
+                    let mut fin = false;
+                    let mut partial = false;
+                    let mut unacked = 0;
+                    while !fin || head != SIZE {
+                        let frame = output.next().await.unwrap().unwrap();
+                        let tcp = TcpPacket::new_checked(&frame.data()[h..]).unwrap();
+                        assert!(!tcp.rst());
+                        let at = (tcp.seq_number().0 as u32).wrapping_sub(base) as usize;
+                        let end = at + tcp.payload().len();
+                        assert_eq!(tcp.payload(), &expected[at..end]);
+                        if !tcp.payload().is_empty() && hole.is_none() && at >= 64 * 1024 {
+                            // Drain the delayed ACK before simulating a complete
+                            // receive outage. Otherwise an earlier byte, not the
+                            // missing segment, remains at the sender's frontier.
+                            if unacked != 0 {
+                                input
+                                    .send(packet(Some(base.wrapping_add(head as u32))))
+                                    .await
+                                    .unwrap();
+                                unacked = 0;
+                            }
+                            hole = Some(at);
+                            continue;
+                        }
+                        if hole == Some(at) {
+                            fixed = true;
+                        }
+                        if rto && hole.is_some() && !fixed {
+                            continue;
+                        }
+                        bytes[at..end].fill(true);
+                        fin |= tcp.fin();
+                        while head < SIZE && bytes[head] {
+                            head += 1;
+                        }
+                        if head > 1 && !partial {
+                            input
+                                .send(packet(Some(base.wrapping_add(head as u32 - 1))))
+                                .await
+                                .unwrap();
+                            partial = true;
+                        }
+                        unacked += 1;
+                        if unacked >= 2 || fin || hole.is_some() || head == SIZE {
+                            input
+                                .send(packet(Some(base.wrapping_add(
+                                    (head + usize::from(fin && head == SIZE)) as u32,
+                                ))))
+                                .await
+                                .unwrap();
+                            unacked = 0;
+                        }
+                    }
+                    assert!(fixed && partial && fin);
+                };
+                tokio::join!(send, recv);
+            })
+            .await
+            .expect("BBRv3 recovery stalled");
+        }
+    }
     fn packet(port: u16, ack: Option<u32>) -> Packet {
-        let tcp = PacketBuilder::ipv4([192, 0, 2, 1], [192, 0, 2, 2], 64)
-            .tcp(port, 443, if ack.is_some() { 101 } else { 100 }, 65535);
-        let tcp = if let Some(n) = ack { tcp.ack(n) } else { tcp.syn() };
+        let tcp = PacketBuilder::ipv4([192, 0, 2, 1], [192, 0, 2, 2], 64).tcp(
+            port,
+            443,
+            if ack.is_some() { 101 } else { 100 },
+            65535,
+        );
+        let tcp = if let Some(n) = ack {
+            tcp.ack(n)
+        } else {
+            tcp.syn()
+        };
         let mut data = Vec::new();
         tcp.write(&mut data, &[]).unwrap();
         Packet::new(data)
@@ -966,8 +1075,15 @@ mod scheduling_tests {
 
     #[tokio::test]
     async fn competing_streams_send_every_byte_before_fin() {
+        competing(crate::NetStack::new()).await;
+    }
+    #[tokio::test]
+    async fn bbr3_concurrent_writers_and_both_fin_paths() {
+        competing(crate::NetStack::with_mtu(1280)).await;
+    }
+    async fn competing(stack_parts: (crate::NetStack, TcpListener, crate::UdpSocket)) {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (stack, mut listener, _udp) = crate::NetStack::new();
+            let (stack, mut listener, _udp) = stack_parts;
             let (mut input, mut output) = stack.split();
             let mut streams = Vec::new();
             let mut ack = [0u32; 2];
@@ -990,7 +1106,10 @@ mod scheduling_tests {
             streams[0].shutdown().await.unwrap();
             drop(streams.pop().unwrap());
             for (i, n) in ack.iter().enumerate() {
-                input.send(packet(40000 + i as u16, Some(*n))).await.unwrap();
+                input
+                    .send(packet(40000 + i as u16, Some(*n)))
+                    .await
+                    .unwrap();
             }
             let mut bytes = [0; 2];
             let mut done = [false; 2];
@@ -1007,8 +1126,13 @@ mod scheduling_tests {
                     done[i] = true;
                 }
                 ack[i] = ack[i].wrapping_add(tcp.payload().len() as u32 + tcp.fin() as u32);
-                input.send(packet(tcp.dst_port(), Some(ack[i]))).await.unwrap();
+                input
+                    .send(packet(tcp.dst_port(), Some(ack[i])))
+                    .await
+                    .unwrap();
             }
-        }).await.expect("competing streams stalled");
+        })
+        .await
+        .expect("competing streams stalled");
     }
 }

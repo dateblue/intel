@@ -32,3 +32,45 @@ The Rust service uses native crypto and compression dependencies including AWS-L
 ## R2.4 transport references
 
 The port range, hop timing and Gecko packet layout follow the supplied R5.2 sing-quic reference in third_party/sing-quic/hysteria2 and the published Hysteria 2 protocol. The Rust code uses the existing clash-lib packet socket, Salamander, Quinn and BLAKE2 dependencies. The Vision profile follows the supplied R5.2 transport/sbxhttp and VLESS framing conventions, with an explicit certificate-bound response. It uses clash-lib record readers, rcgen, rustls and tokio-rustls. There is no Go runtime and no added third-party binary. WutherCore was reviewed for scope, see docs/WutherCore.md.
+
+## R2.7.4 user-space TCP congestion control
+
+- [smoltcp 0.14.0](https://crates.io/crates/smoltcp/0.14.0), 0BSD. Vendored Rust library sources, build script and license in `vendor/smoltcp`. The manifest omits development targets. SB-Rust provides the default BBRv3 controller for TUN sockets, data emission and reset hooks, plus pacing in socket dispatch and polling. The vendored fork removes the CUBIC module and feature. Original notice follows.
+- [bbr 0.2.1](https://docs.rs/crate/bbr/0.2.1), MIT OR Apache-2.0, locked Cargo dependency. The TUN adapter uses the Rust v3 implementation. The third-party reference C test oracle is excluded from the product. The MIT notice follows.
+
+```text
+Copyright (C) smoltcp contributors
+
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
+OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+MIT License
+
+Copyright (c) 2025-2026 Zk2u
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

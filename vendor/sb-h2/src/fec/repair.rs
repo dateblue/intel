@@ -28,6 +28,7 @@ const SAVED: u8 = 3;
 const XOR: u8 = 4;
 const STEADY: u8 = 5;
 const PROFILE: u8 = 6;
+const DELIVERED: u8 = 7;
 const PROBE_LIMIT: usize = 2;
 const AHEAD: usize = 192 * 1024;
 const FAILED_PROBE: Duration = Duration::from_millis(350);
@@ -177,6 +178,8 @@ struct Suffix {
     bytes: usize,
 }
 struct Shared {
+    flow: Option<super::budget::Flow>,
+    connected: std::sync::atomic::AtomicBool,
     suffix: Mutex<Suffix>,
     history: Mutex<History>,
     local: Option<Arc<AtomicU8>>,
@@ -187,6 +190,9 @@ struct Shared {
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Shared>);
 impl Handle {
+    pub(super) fn flow(&self) -> Option<&super::budget::Flow> {
+        self.0.flow.as_ref()
+    }
     pub(super) fn floor(&self) -> u64 {
         self.0.floor.load(Ordering::Acquire)
     }
@@ -265,6 +271,8 @@ impl Handle {
     }
 }
 pub(super) struct Receiver {
+    delivered: u64,
+    last_report: Option<Instant>,
     handle: Handle,
     send: mpsc::Sender<[u8; HEADER]>,
     incoming: mpsc::Receiver<Piece>,
@@ -282,8 +290,17 @@ pub(super) struct Pump {
     outgoing: mpsc::Receiver<[u8; HEADER]>,
     incoming: mpsc::Sender<Piece>,
 }
+#[cfg(test)]
 pub(super) fn channel(mode: Option<Arc<AtomicU8>>) -> (Handle, Receiver, Pump) {
+    channel_for(mode, None)
+}
+pub(super) fn channel_for(
+    mode: Option<Arc<AtomicU8>>,
+    budget: Option<Arc<super::Budget>>,
+) -> (Handle, Receiver, Pump) {
     let handle = Handle(Arc::new(Shared {
+        flow: budget.map(super::budget::Flow::new),
+        connected: Default::default(),
         history: Mutex::default(),
         suffix: Mutex::default(),
         local: mode,
@@ -295,6 +312,8 @@ pub(super) fn channel(mode: Option<Arc<AtomicU8>>) -> (Handle, Receiver, Pump) {
     (
         handle.clone(),
         Receiver {
+            delivered: 0,
+            last_report: None,
             handle: handle.clone(),
             send,
             incoming: rx,
@@ -321,6 +340,33 @@ fn command(kind: u8, seq: u64) -> [u8; HEADER] {
     h
 }
 impl Receiver {
+    // Only in-order, de-duplicated data written to the consumer counts.
+    // Reserve queue space for urgent repairs; a later cumulative report
+    // subsumes every skipped sample. No timers run on idle flows.
+    pub(super) fn delivery(&mut self, n: usize) {
+        if self.handle.flow().is_none() {
+            return;
+        }
+        self.delivered = self.delivered.saturating_add(n as u64);
+        if !self.handle.0.connected.load(Ordering::Acquire) || self.send.capacity() < 3 {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_report
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(16))
+        {
+            return;
+        }
+        if self
+            .send
+            .try_send(command(DELIVERED, self.delivered))
+            .is_ok()
+        {
+            self.last_report = Some(now);
+            super::stats::reported();
+        }
+    }
     pub(super) fn active(&self) -> bool {
         !self.send.is_closed()
     }
@@ -424,6 +470,10 @@ impl Pump {
             mut outgoing,
             incoming,
         } = self;
+        handle.0.connected.store(true, Ordering::Release);
+        if handle.flow().is_some() && std::env::var_os("SB_TEST_TRACE").is_some() {
+            eprintln!("SB-CC delivery-v1 attached");
+        }
         let (mut rx, mut tx) = tokio::io::split(wire);
         let (send, mut reply) = mpsc::channel::<Vec<Saved>>(1);
         let read = async {
@@ -449,7 +499,15 @@ impl Pump {
                             Some((old & !11) | seq as u8)
                         });
                     }
+                    DELIVERED if n == 0 && handle.flow().is_some() => {
+                        handle.flow().unwrap().delivered(seq);
+                    }
                     ASK | COOL | SAVED | STEADY if n == 0 => {
+                        if h[1] == COOL
+                            && let Some(flow) = handle.flow()
+                        {
+                            flow.pressure();
+                        }
                         if h[1] == ASK && (handle.conservative() || send.capacity() == 0) {
                             continue;
                         }
@@ -517,6 +575,7 @@ impl Pump {
                     _=std::future::ready(()), if !queue.is_empty()=>{
                         let frame:Saved=queue.pop_front().unwrap();
                         timeout(STALL,tx.write_all(&frame.bytes)).await.map_err(expired)??;
+                        if let Some(flow)=handle.flow(){flow.overhead(frame.bytes.len());}
                         super::stats::reply(frame.bytes.len());
                     }
                 }

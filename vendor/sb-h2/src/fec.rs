@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 mod adaptive;
+mod budget;
+pub use budget::Budget;
 mod elastic;
 pub mod stats;
 pub use elastic::{WIDE, run_elastic};
@@ -357,6 +359,7 @@ async fn assemble<W: AsyncWrite + Unpin>(
             next = advance(next)?;
             if let Some(c) = rescue.as_mut() {
                 c.progress(next, true);
+                c.delivery(p.len);
             }
             continue;
         }
@@ -424,6 +427,7 @@ async fn assemble<W: AsyncWrite + Unpin>(
         next = advance(next)?;
         if let Some(ctrl) = rescue.as_mut() {
             ctrl.progress(next, missing == 2);
+            ctrl.delivery(len);
         }
     }
 }
@@ -559,12 +563,13 @@ pub async fn run_feedback<S, A>(
     app: A,
     server: bool,
     mode: Option<Arc<AtomicU8>>,
+    budget: Option<Arc<Budget>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let (handle, rx, pump) = repair::channel(mode.clone());
+    let (handle, rx, pump) = repair::channel_for(mode.clone(),budget);
     let mut policy =
         adaptive::Policy::new(Some(mode.unwrap_or_else(|| Arc::new(AtomicU8::new(0)))));
     policy.repairs = Some(handle);

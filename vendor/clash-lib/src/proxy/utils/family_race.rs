@@ -16,7 +16,32 @@ where
     with_budget(policy, PREFERRED_TIMEOUT, attempt).await
 }
 
-async fn with_budget<T, F, Fut>(policy: &str, budget: Duration, mut attempt: F) -> Result<T>
+// The URL-test deadline covers the HTTP exchange too. Scope the
+// reservation to this dial, never to other concurrent users of the node.
+tokio::task_local! {
+    pub(crate) static TEST_DEADLINE: tokio::time::Instant;
+}
+pub(crate) fn node_budget(windows_quic: bool) -> Duration {
+    // Leave the HY2 first-hop retry (3s) room to start before giving up
+    // on IPv6. A known v4-only uplink takes the strict v4 branch below.
+    let ceiling = if windows_quic {
+        Duration::from_millis(3500)
+    } else {
+        PREFERRED_TIMEOUT
+    };
+    TEST_DEADLINE
+        .try_with(|deadline| {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            ceiling.min(left * 7 / 10)
+        })
+        .unwrap_or(ceiling)
+}
+
+pub(crate) async fn with_budget<T, F, Fut>(
+    policy: &str,
+    budget: Duration,
+    mut attempt: F,
+) -> Result<T>
 where
     F: FnMut(bool) -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -45,6 +70,26 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn url_test_reserves_time_for_fallback_without_changing_other_dials() {
+        use tokio::time::Instant;
+        assert_eq!(node_budget(true), Duration::from_millis(3500));
+        assert_eq!(node_budget(false), PREFERRED_TIMEOUT);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        TEST_DEADLINE
+            .scope(deadline, async {
+                for windows_quic in [true, false] {
+                    let d = node_budget(windows_quic);
+                    assert!(d <= Duration::from_millis(3500));
+                    assert!(d > Duration::from_secs(3));
+                }
+                let other = tokio::spawn(async { node_budget(false) }).await.unwrap();
+                assert_eq!(other, PREFERRED_TIMEOUT);
+            })
+            .await;
+        assert_eq!(node_budget(false), PREFERRED_TIMEOUT);
+    }
 
     #[tokio::test]
     async fn timeout_releases_the_first_attempt_before_fallback() {

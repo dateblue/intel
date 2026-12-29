@@ -48,6 +48,7 @@ pub(super) struct Policy {
     full_since: [Option<Instant>; 3],
     isolate_until: Option<Instant>,
     conserve_until: Option<Instant>,
+    notified_conserve: bool,
 }
 
 impl Policy {
@@ -68,7 +69,12 @@ impl Policy {
     }
 
     fn conserve(&self, now: Instant) -> bool {
-        self.hint() == CONSERVE || self.conserve_until.is_some_and(|until| now < until)
+        self.repairs
+            .as_ref()
+            .and_then(|r| r.flow())
+            .is_some_and(|f| f.congested())
+            || self.hint() == CONSERVE
+            || self.conserve_until.is_some_and(|until| now < until)
     }
 
     fn protection(&mut self, now: Instant, full: [bool; 3], seq: u64, n: usize) -> Protection {
@@ -87,6 +93,9 @@ impl Policy {
             self.conserve_until = Some(now + HOLD);
             if let Some(r) = &self.repairs {
                 r.backoff();
+                if let Some(flow) = r.flow() {
+                    flow.pressure()
+                }
             }
         } else if blocked == 1 {
             self.isolate_until = Some(now + HOLD);
@@ -137,7 +146,14 @@ impl Policy {
                     && !self.conserve(Instant::now())
                     && let Ok(slot) = tx[2].try_reserve()
                 {
-                    slot.send(encode_lane(previous, &spare[..len], 2).into());
+                    if self
+                        .repairs
+                        .as_ref()
+                        .and_then(|r| r.flow())
+                        .is_none_or(|flow| flow.tail(len))
+                    {
+                        slot.send(encode_lane(previous, &spare[..len], 2).into());
+                    }
                 }
                 match read {
                     Ok(n) => n?,
@@ -146,6 +162,18 @@ impl Policy {
             } else {
                 app.read(&mut data).await?
             };
+            // A persistent profile hint can suppress parity for a long
+            // time. Arm the pacing hold once per transition. Only fresh
+            // delivery/queue evidence may renew it.
+            if n != 0
+                && let Some(flow) = self.repairs.as_ref().and_then(|r| r.flow())
+            {
+                let conserve = self.hint() == CONSERVE;
+                if conserve && !self.notified_conserve {
+                    flow.pressure();
+                }
+                self.notified_conserve = conserve;
+            }
             if let Some(link) = &self.attached {
                 let now_wide = n != 0
                     && link.load(Ordering::Acquire)
@@ -163,6 +191,11 @@ impl Policy {
                     }
                 }
                 if !now_wide {
+                    if n > 0
+                        && let Some(flow) = self.repairs.as_ref().and_then(|r| r.flow())
+                    {
+                        flow.admit(n, false, false, false).await;
+                    }
                     let mut frame = Vec::with_capacity(super::HEADER + n);
                     frame.extend_from_slice(&[b'S', 0x10]);
                     frame.extend_from_slice(&u64::to_be_bytes(seq));
@@ -195,17 +228,31 @@ impl Policy {
             }
             let now = Instant::now();
             let full = std::array::from_fn(|i| tx[i].capacity() == 0);
-            let plan = self.protection(now, full, seq, n);
+            let mut plan = self.protection(now, full, seq, n);
+            if let Some(flow) = self.repairs.as_ref().and_then(|r| r.flow()) {
+                let protect = self.hint() == PROTECT || self.isolate_until.is_some_and(|t| t > now);
+                let wants = plan == Protection::Full;
+                if !flow.admit(n, true, protect, wants).await && wants {
+                    plan = Protection::Pair;
+                }
+            }
+            // Count time waiting on the carriers only, never our own pacing.
+            let queued_at = Instant::now();
             let systematic = timeout(STALL, dispatch(&tx, seq, &data[..n], plan))
                 .await
                 .map_err(expired)??;
             // We wait only when at least two lanes are unavailable. Do not
             // reset the short-burst budget when the network itself stalled.
             let sent = Instant::now();
-            if sent.duration_since(now) >= BUSY && full.into_iter().filter(|b| *b).count() >= 2 {
+            if sent.duration_since(queued_at) >= BUSY
+                && full.into_iter().filter(|b| *b).count() >= 2
+            {
                 self.conserve_until = Some(sent + HOLD);
                 if let Some(r) = &self.repairs {
                     r.backoff();
+                    if let Some(flow) = r.flow() {
+                        flow.pressure()
+                    }
                 }
             }
             self.last = Some(sent);

@@ -1,6 +1,6 @@
 //! Establish the preferred transport before considering another family.
 //! No caller application data is written inside the retry boundary.
-use super::{family_race::sequential, quic_dial};
+use super::{family_race, quic_dial};
 use crate::app::dns::{ThreadSafeDNSResolver, proxy_server_resolver};
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -138,7 +138,7 @@ where
     F: Fn(SocketAddr) -> Fut + Sync,
     Fut: Future<Output = Result<T>>,
 {
-    dial_inner(resolver, tag, host, port, None, false, connect).await
+    dial_inner(resolver, tag, host, port, NodeDial::Tcp, connect).await
 }
 
 pub(crate) async fn dial_xhttp<T, F, Fut>(
@@ -156,8 +156,15 @@ where
     let stamp = quic_dial::epoch();
     on_link(
         &UPLINK, || stamp == quic_dial::epoch(),
-        dial_inner(resolver, tag, host, port, Some(peers), false, connect),
+        dial_inner(resolver, tag, host, port, NodeDial::Xhttp(peers), connect),
     ).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NodeDial<'a> {
+    Tcp,
+    Xhttp(&'a DirectPeers),
+    Quic { refresh_v6: bool },
 }
 
 pub(super) async fn dial_inner<T, F, Fut>(
@@ -165,8 +172,7 @@ pub(super) async fn dial_inner<T, F, Fut>(
     tag: &str,
     host: &str,
     port: u16,
-    peers: Option<&DirectPeers>,
-    refresh_v6:bool,
+    kind: NodeDial<'_>,
     connect: F,
 ) -> Result<(T, SocketAddr)>
 where
@@ -195,6 +201,17 @@ where
         .or_else(|| resolver.sb_plan())
         .map(|p| p.node_strategy(tag))
         .unwrap_or("auto");
+    // A virtual dual-stack TUN must not make an IPv4-only Windows uplink
+    // wait out the preferred QUIC handshake or a 60s IPv6 recheck. The
+    // snapshot is per dial, not cached with the node's DNS answer.
+    #[cfg(windows)]
+    let policy = super::win_family::effective(policy, host, || {
+        let v4_only = super::win_family::probe(crate::app::net::sys::is_receiving_tun);
+        if v4_only {
+            tracing::debug!("Windows node dial: IPv4 uplink, no public IPv6 source outside TUN");
+        }
+        v4_only
+    });
     let strict = matches!(policy, "ipv4_only" | "ipv6_only");
     // An OS resolver returns a complete address list in one lookup. The
     // ordered SB resolver instead asks only for the current family's records.
@@ -219,7 +236,7 @@ where
                 // application's DNS preference must not suppress node AAAA.
                 None => node.family_ips(host, v6, strict || v6).await?,
             };
-            if let Some(peers) = peers && ips.len() > 1 {
+            if let NodeDial::Xhttp(peers) = kind && ips.len() > 1 {
                 ensure!(ips.iter().all(|ip| ip.is_ipv6() == v6), "unexpected DNS family");
                 let mut unique = HashSet::new();
                 ips.retain(|ip| unique.insert(*ip));
@@ -247,10 +264,16 @@ where
             Err(last)
         }
     };
-    let ready = if refresh_v6 {
-        ensure!(matches!(policy,"prefer_ipv6"|"ipv6_only"|"auto"),"IPv6 is not preferred");
-        tokio::time::timeout(super::family_race::PREFERRED_TIMEOUT,attempt(true)).await??
-    }else{sequential(policy, attempt).await?};
+    let windows_quic = cfg!(windows)
+        && matches!(kind, NodeDial::Quic { .. })
+        && matches!(policy, "auto" | "prefer_ipv6");
+    let budget = family_race::node_budget(windows_quic);
+    let ready = if matches!(kind, NodeDial::Quic { refresh_v6: true }) {
+        ensure!(matches!(policy, "prefer_ipv6" | "ipv6_only" | "auto"), "IPv6 is not preferred");
+        tokio::time::timeout(budget, attempt(true)).await??
+    } else {
+        family_race::with_budget(policy, budget, attempt).await?
+    };
     current()?;
     Ok(ready)
 }
@@ -297,7 +320,7 @@ mod tests {
     async fn silent_primary_failed_backup_then_success_stays_ipv6() {
         let active = AtomicUsize::new(0);
         let [a, b, c] = v6();
-        let race = sequential("prefer_ipv6", |family| {
+        let race = family_race::sequential("prefer_ipv6", |family| {
             assert!(family, "speculative fallback to IPv4");
             stagger(vec![a,b,c], 443, Duration::from_millis(5), |addr| {
                 let n = active.fetch_add(1, SeqCst);

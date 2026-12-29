@@ -89,7 +89,12 @@ def run(exe):
         assert fetch(ctl, "/sb/transport")[0] == 401
         status, payload, _ = fetch(ctl, "/sb/transport", auth)
         assert status == 200 and json.loads(payload)["peers"] == []
-        assert "verified_40ms" in json.loads(payload)["fec"]
+        assert json.loads(payload)["quic_attempts"] == []
+        fec = json.loads(payload)["fec"]
+        assert "verified_40ms" in fec
+        for key in ("cc_streams", "cc_delivered", "cc_samples", "cc_backoffs",
+                    "cc_paced", "cc_saved_parity", "cc_reports"):
+            assert fec[key] == 0, key
         assert b"sb-transport.js" in body
         manifest = ROOT/"vendor/clash-lib/src/app/api/yacd-files.txt"
         for name in manifest.read_text().splitlines():

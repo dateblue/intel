@@ -11,7 +11,10 @@ pub use acceptor::{AllowLan, SourceFilter, TcpAcceptor};
 
 pub(crate) mod family_race;
 pub(crate) mod peer;
+#[cfg(windows)]
+mod win_family;
 pub(crate) mod quic_dial;
+pub(crate) mod dial_status;
 mod dial_cache;
 pub use dial_cache::DialCache;
 

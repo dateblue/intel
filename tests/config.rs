@@ -115,16 +115,31 @@ fn local_dns_listeners_are_explicit_and_loopback_only() {
         let yaml = serde_yaml::to_string(&plan.runtime).unwrap();
         let runtime = clash_lib::Config::Str(yaml).try_parse().unwrap();
         let listen = &runtime.dns.listen;
-        assert_eq!(listen.udp, udp.map(|s| s.parse::<std::net::SocketAddr>().unwrap()));
-        assert_eq!(listen.tcp, tcp.map(|s| s.parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(
+            listen.udp,
+            udp.map(|s| s.parse::<std::net::SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            listen.tcp,
+            tcp.map(|s| s.parse::<std::net::SocketAddr>().unwrap())
+        );
     }
     for invalid in [
-        json!({}), json!("0.0.0.0:53"), json!({"udp": v4, "tcp": "[::]:53"}),
-        json!({"udp": "192.168.1.1:53", "tcp": v6}), json!({"tcp": "127.0.0.1:0"}),
-        json!({"udp": null}), json!({"tcp": 53}), json!({"udp": v4, "dot": v6}),
+        json!({}),
+        json!("0.0.0.0:53"),
+        json!({"udp": v4, "tcp": "[::]:53"}),
+        json!({"udp": "192.168.1.1:53", "tcp": v6}),
+        json!({"tcp": "127.0.0.1:0"}),
+        json!({"udp": null}),
+        json!({"tcp": 53}),
+        json!({"udp": v4, "dot": v6}),
     ] {
         cfg["dns"]["listen"] = invalid;
-        assert!(translate(&cfg, None, true).is_err(), "{}", cfg["dns"]["listen"]);
+        assert!(
+            translate(&cfg, None, true).is_err(),
+            "{}",
+            cfg["dns"]["listen"]
+        );
     }
 }
 
@@ -150,7 +165,8 @@ fn lan_dns_is_explicit_and_router_only() {
 
 #[test]
 fn android_sharing_does_not_relax_imported_listeners() {
-    let mut r: serde_json::Value = serde_json::from_str(include_str!("../examples/android.json")).unwrap();
+    let mut r: serde_json::Value =
+        serde_json::from_str(include_str!("../examples/android.json")).unwrap();
     for ty in ["http", "socks", "mixed"] {
         let arr = r["inbounds"].as_array_mut().unwrap();
         let i = arr.len();
@@ -171,13 +187,18 @@ fn fec_requires_an_explicit_direct_profile() {
         node["transport"]["fec"] = serde_json::json!(mode);
         assert!(sb_rust::config::direct(&node).is_ok());
     }
-    for mode in [serde_json::json!("automatic"), serde_json::json!("xor-1+1"),
-        serde_json::json!(true), serde_json::json!(null), serde_json::json!(1)] {
+    for mode in [
+        serde_json::json!("automatic"),
+        serde_json::json!("xor-1+1"),
+        serde_json::json!(true),
+        serde_json::json!(null),
+        serde_json::json!(1),
+    ] {
         node["transport"]["fec"] = mode;
         assert!(sb_rust::config::direct(&node).is_err());
     }
     node["transport"]["fec"] = json!("auto");
-    for invalid in [json!(null),json!(false),json!(2),json!("true")] {
+    for invalid in [json!(null), json!(false), json!(2), json!("true")] {
         node["transport"]["xmux"] = invalid;
         assert!(sb_rust::config::direct(&node).is_err());
     }
@@ -186,4 +207,27 @@ fn fec_requires_an_explicit_direct_profile() {
     node["transport"]["fec"] = serde_json::json!("xor-2+1");
     node["transport"]["mode"] = serde_json::json!("cdn");
     assert!(sb_rust::config::direct(&node).is_err());
+}
+
+#[test]
+fn tun_bbrv3_needs_no_option_and_preserves_early_274_profiles() {
+    for (json, fd) in [
+        (include_str!("../examples/tun.json"), None),
+        (include_str!("../examples/android.json"), Some(42)),
+    ] {
+        let mut v: Value = serde_json::from_str(json).unwrap();
+        assert!(v["inbounds"][0].get("tcp_congestion_control").is_none());
+        let implicit = translate(&v, fd, true).unwrap();
+        assert_eq!(implicit.runtime["tun"]["enable"], true);
+        for option in [json!("bbrv3"), Value::Null] {
+            v["inbounds"][0]["tcp_congestion_control"] = option;
+            let explicit = translate(&v, fd, true).unwrap();
+            assert_eq!(explicit.runtime["tun"], implicit.runtime["tun"]);
+        }
+        for bad in [json!("cubic"), json!("typo"), json!(true), json!(0)] {
+            v["inbounds"][0]["tcp_congestion_control"] = bad;
+            let err = translate(&v, fd, true).err().expect("invalid TUN algorithm");
+            assert!(err.to_string().contains("Remove tcp_congestion_control"));
+        }
+    }
 }

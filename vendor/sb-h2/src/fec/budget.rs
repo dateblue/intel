@@ -1,0 +1,439 @@
+//! One directional shaper per authenticated XMUX bundle. The clock is shared
+//! across POSTs and covers all lanes. It never replaces TCP's own cwnd.
+//! Delivery reports contain only the cumulative bytes accepted by assemble().
+//! No peer can advertise a desired rate or grant credit for unsent bytes.
+use super::{HEADER, stats};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep_until};
+
+const SAMPLE: Duration = Duration::from_millis(48);
+const FRESH: Duration = Duration::from_millis(900);
+const HOLD: Duration = Duration::from_millis(550);
+const HEAD: usize = 96 * 1024;
+const MIN_RATE: u64 = 128 * 1024; // floor on this optional shaper, not a reservation
+const MAX_RATE: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Budget(Mutex<Model>);
+
+struct Model {
+    last: Option<Instant>,
+    start: Option<Instant>,
+    bytes: u64,
+    rate: u64,
+    sampled_at: Option<Instant>,
+    recent: [u64; 3],
+    queue_high: bool,
+    floor: Option<(Duration, Instant)>,
+    rising: u8,
+    drain: Option<Instant>,
+    clock: Option<Instant>,
+    credit: usize,
+    last_data: Option<Instant>,
+    traced_wait: bool,
+}
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            last: None,
+            start: None,
+            bytes: 0,
+            rate: 0,
+            sampled_at: None,
+            recent: [0; 3],
+            queue_high: false,
+            floor: None,
+            rising: 0,
+            drain: None,
+            clock: None,
+            credit: HEAD,
+            last_data: None,
+            traced_wait: false,
+        }
+    }
+}
+impl Model {
+    fn congested(&self, now: Instant) -> bool {
+        self.drain.is_some_and(|t| t > now)
+    }
+    fn pressure(&mut self, now: Instant) {
+        if !self.congested(now) {
+            stats::pressure();
+            if std::env::var_os("SB_TEST_TRACE").is_some() {
+                eprintln!("SB-CC shared backoff rate={}", self.rate);
+            }
+        }
+        self.drain = Some(now + HOLD);
+        self.credit = 0;
+    }
+    fn delivered(&mut self, now: Instant, n: u64, lag: Duration) {
+        if self
+            .last
+            .is_none_or(|t| now.saturating_duration_since(t) > FRESH)
+        {
+            self.start = Some(now);
+            self.bytes = 0;
+            self.rate = 0;
+            self.sampled_at = None;
+            self.recent.fill(0);
+            self.queue_high = false;
+            self.clock = None;
+            self.floor = None;
+            self.rising = 0;
+            self.last = Some(now);
+            // The first report may cover a long pre-activation interval.
+            return;
+        }
+        self.last = Some(now);
+        let base = self.floor.get_or_insert((lag, now));
+        if lag < base.0 || now.saturating_duration_since(base.1) > Duration::from_secs(15) {
+            *base = (lag, now);
+        }
+        let excess = lag.saturating_sub(base.0);
+        self.bytes = self.bytes.saturating_add(n);
+        let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
+        if elapsed < SAMPLE {
+            return;
+        }
+        let raw = (self.bytes.saturating_mul(1_000_000) / elapsed.as_micros().max(1) as u64)
+            .min(MAX_RATE);
+        // A short, application-limited response must not lower the cap for
+        // other streams. Reject sparse reports and reset after silence.
+        // A missing control report or an application pause says nothing
+        // about available capacity. Never divide the next burst by an outage.
+        let bulk = self.bytes >= 32 * 1024 && elapsed <= SAMPLE * 4;
+        self.start = Some(now);
+        self.bytes = 0;
+        if !bulk {
+            self.rising = 0;
+            return;
+        }
+        if self
+            .sampled_at
+            .is_none_or(|t| now.saturating_duration_since(t) > FRESH)
+        {
+            self.rate = 0;
+            self.recent.fill(0);
+            self.clock = None;
+            self.rising = 0;
+        }
+        self.sampled_at = Some(now);
+        self.recent.rotate_right(1);
+        self.recent[0] = raw;
+        self.queue_high = excess > Duration::from_millis(32).max(base.0 / 2);
+        let growing = self.queue_high && self.rate > 0 && raw <= self.rate * 11 / 10;
+        self.rising = if growing {
+            self.rising.saturating_add(1)
+        } else {
+            0
+        };
+        if self.rate == 0 && std::env::var_os("SB_TEST_TRACE").is_some() {
+            eprintln!("SB-CC sampled rate={raw}");
+        }
+        self.rate = if self.rate == 0 {
+            raw
+        } else if raw > self.rate {
+            (self.rate + raw) / 2
+        } else {
+            (self.rate * 3 + raw) / 4
+        };
+        if self.rising >= 2 {
+            self.pressure(now);
+            self.rising = 0;
+        }
+        stats::sample();
+    }
+    // Return the current shared serialization deadline. Burst only enough
+    // for timer granularity. FIN, fault recovery and control never wait.
+    fn pacing(&self, now: Instant) -> bool {
+        self.congested(now)
+            && self.rate > 0
+            && self
+                .sampled_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= FRESH)
+    }
+    fn charge(&mut self, now: Instant, bytes: usize) -> Option<Instant> {
+        if !self.pacing(now) {
+            self.clock = None;
+            return None;
+        }
+        // Small probing margin, decays automatically after HOLD. Use only
+        // measured delivery, never summed TCP writes or a user-supplied cap.
+        // While queues are high use the smoothed estimate. Once they
+        // drain, probe against a short delivery maximum so a paced sender
+        // cannot trap itself at the rate of a single slow application.
+        let rate = if self.queue_high {
+            self.rate * 105 / 100
+        } else {
+            let peak = self.recent.into_iter().max().unwrap_or(0);
+            self.rate.max(peak.min(self.rate * 3 / 2)) * 110 / 100
+        }
+        .clamp(MIN_RATE, MAX_RATE);
+        let quantum = Duration::from_micros((bytes as u64 * 1_000_000).div_ceil(rate));
+        let ready = self.clock.unwrap_or(now).max(now);
+        // Bound accumulated debt if multiple uploads race with a rate drop.
+        self.clock = Some((ready + quantum).min(now + HOLD));
+        if ready.saturating_duration_since(now) < Duration::from_millis(2) {
+            return None;
+        }
+        if !self.traced_wait {
+            self.traced_wait = true;
+            if std::env::var_os("SB_TEST_TRACE").is_some() {
+                eprintln!("SB-CC paced");
+            }
+        }
+        Some(ready)
+    }
+    fn permit(&mut self, now: Instant, n: usize, protect: bool, wants: bool) -> bool {
+        let cold = self
+            .last_data
+            .is_none_or(|t| now.saturating_duration_since(t) > FRESH);
+        self.last_data = Some(now);
+        if self.congested(now) {
+            return false;
+        }
+        // Only one initial redundancy burst across all competing streams.
+        // Isolated confirmed recovery can protect full rate. Otherwise earn
+        // one extra byte per 16 useful bytes, up to one burst in reserve.
+        if cold {
+            self.credit = HEAD
+        }
+        self.credit = (self.credit + n / 16).min(HEAD);
+        if !wants {
+            return false;
+        }
+        let cost = n.div_ceil(2);
+        if !protect && self.credit < cost {
+            return false;
+        }
+        self.credit = self.credit.saturating_sub(cost);
+        true
+    }
+}
+
+#[derive(Default)]
+struct Ledger {
+    sent: u64,
+    acked: u64,
+    stamps: VecDeque<(u64, Instant)>,
+}
+pub(super) struct Flow {
+    budget: Arc<Budget>,
+    ledger: Mutex<Ledger>,
+}
+impl Flow {
+    pub(super) fn new(budget: Arc<Budget>) -> Self {
+        stats::joined();
+        Self {
+            budget,
+            ledger: Mutex::default(),
+        }
+    }
+    pub(super) fn pressure(&self) {
+        self.budget.0.lock().unwrap().pressure(Instant::now())
+    }
+    pub(super) fn congested(&self) -> bool {
+        self.budget.0.lock().unwrap().congested(Instant::now())
+    }
+    pub(super) fn delivered(&self, total: u64) {
+        let now = Instant::now();
+        let (delta, at) = {
+            let mut l = self.ledger.lock().unwrap();
+            if total <= l.acked || total > l.sent {
+                return;
+            }
+            let delta = total - l.acked;
+            l.acked = total;
+            while l.stamps.front().is_some_and(|s| s.0 < total) {
+                l.stamps.pop_front();
+            }
+            let Some(&(_, at)) = l.stamps.front() else {
+                return;
+            };
+            (delta, at)
+        };
+        stats::delivered(delta);
+        self.budget
+            .0
+            .lock()
+            .unwrap()
+            .delivered(now, delta, now.saturating_duration_since(at));
+    }
+    fn mark(&self, n: usize) {
+        let mut l = self.ledger.lock().unwrap();
+        l.sent = l.sent.saturating_add(n as u64);
+        let end = l.sent;
+        let now = Instant::now();
+        if let Some(s) = l.stamps.back_mut()
+            && now.saturating_duration_since(s.1) < Duration::from_millis(4)
+        {
+            s.0 = end;
+            return;
+        }
+        if l.stamps.len() >= 128 {
+            l.stamps.pop_front();
+        }
+        l.stamps.push_back((end, now));
+    }
+    // A quiet tail is optional traffic too. A burst of small application
+    // writes must not bypass the shared parity limit by crossing TAIL.
+    pub(super) fn tail(&self, n: usize) -> bool {
+        let mut m = self.budget.0.lock().unwrap();
+        let now = Instant::now();
+        let cost = n.div_ceil(2);
+        if m.congested(now) || m.credit < cost {
+            stats::suppressed(cost);
+            return false;
+        }
+        m.credit -= cost;
+        true
+    }
+    pub(super) fn overhead(&self, n: usize) {
+        // Urgent catch-up and repair count against subsequent data, but must
+        // never queue behind a stalled data stream on this or another POST.
+        let mut m = self.budget.0.lock().unwrap();
+        let now = Instant::now();
+        m.credit = m.credit.saturating_sub(n);
+        let before = m.clock.unwrap_or(now);
+        m.charge(now, n);
+        if let Some(clock) = &mut m.clock {
+            *clock = (*clock).min(before.max(now + Duration::from_millis(120)))
+        }
+    }
+    pub(super) async fn admit(&self, n: usize, wide: bool, protect: bool, wants: bool) -> bool {
+        let (extra, due) = {
+            let now = Instant::now();
+            let mut m = self.budget.0.lock().unwrap();
+            let extra = m.permit(now, n, protect, wants);
+            let bytes = if wide {
+                (n.div_ceil(2) + HEADER) * if extra { 3 } else { 2 }
+            } else {
+                n + HEADER
+            };
+            let due = m.charge(now, bytes);
+            (extra, due)
+        };
+        if wants && !extra {
+            stats::suppressed(n.div_ceil(2))
+        }
+        if let Some(t) = due {
+            // A sleeping writer owns neither the group lock nor any H2
+            // credit. Re-check every 40 ms so stale feedback cannot pin it.
+            loop {
+                let now = Instant::now();
+                if t <= now || !self.budget.0.lock().unwrap().pacing(now) {
+                    break;
+                }
+                stats::paced();
+                sleep_until(t.min(now + Duration::from_millis(40))).await;
+            }
+        }
+        self.mark(n);
+        extra
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_clock_per_bundle_and_no_fabricated_delivery() {
+        let pool = Arc::new(Budget::default());
+        let a = Flow::new(pool.clone());
+        let b = Flow::new(pool.clone());
+        a.mark(3000);
+        a.delivered(4000);
+        assert!(pool.0.lock().unwrap().last.is_none());
+        a.delivered(2500);
+        a.delivered(2300);
+        b.delivered(2500);
+        assert_eq!(a.ledger.lock().unwrap().acked, 2500);
+        assert_eq!(b.ledger.lock().unwrap().acked, 0);
+        let t = Instant::now();
+        let mut m = pool.0.lock().unwrap();
+        m.sampled_at = Some(t);
+        m.rate = 1_000_000;
+        m.pressure(t);
+        assert_eq!(m.charge(t, 32_000), None);
+        assert!(m.charge(t, 32_000).unwrap() >= t + Duration::from_millis(29));
+        assert!(!m.permit(t, 8192, true, true));
+        assert!(m.charge(t + FRESH, 8192).is_none());
+        assert!(m.permit(t + FRESH, 8192, true, true));
+    }
+    #[test]
+    fn stale_delivery_and_accumulated_debt_are_bounded() {
+        let mut m = Model::default();
+        let now = Instant::now();
+        m.sampled_at = Some(now);
+        m.rate = MIN_RATE;
+        m.pressure(now);
+        for _ in 0..200 {
+            assert!(m.charge(now, 32768).is_none_or(|t| t <= now + HOLD));
+        }
+        let stale = now + FRESH + Duration::from_millis(1);
+        m.pressure(stale);
+        assert!(!m.pacing(stale));
+        assert_eq!(m.charge(stale, 8192), None);
+        assert!(m.clock.is_none());
+    }
+    #[test]
+    fn quiet_interval_and_tiny_reports_do_not_pin_a_low_rate() {
+        let mut m = Model::default();
+        let t = Instant::now();
+        let lag = Duration::from_millis(20);
+        m.delivered(t, 1, lag);
+        m.delivered(t + SAMPLE, 192 * 1024, lag);
+        let rate = m.rate;
+        m.delivered(t + SAMPLE * 14, 64 * 1024, lag);
+        assert_eq!(rate, m.rate);
+        for i in 15..24 {
+            m.delivered(t + SAMPLE * i, 1024, lag);
+        }
+        let expired = t + SAMPLE * 24;
+        m.pressure(expired);
+        assert!(!m.pacing(expired));
+        m.delivered(expired, 96 * 1024, lag);
+        assert!(m.pacing(expired));
+        assert_eq!(m.rate, rate / 2);
+    }
+    #[test]
+    fn growth_needs_repeated_delay_and_non_growing_throughput() {
+        let mut m = Model::default();
+        let t = Instant::now();
+        for i in 0..5 {
+            let at = t + SAMPLE * i;
+            m.delivered(
+                at,
+                96 * 1024,
+                Duration::from_millis(if i < 3 { 12 } else { 85 }),
+            );
+            assert_eq!(m.congested(at), i == 4);
+        }
+        assert!(!m.congested(t + Duration::from_secs(2)));
+    }
+    #[test]
+    fn idle_tail_cannot_spend_sibling_credit_twice() {
+        let pool = Arc::new(Budget::default());
+        let a = Flow::new(pool.clone());
+        let b = Flow::new(pool.clone());
+        for _ in 0..6 {
+            assert!(a.tail(32768));
+        }
+        assert!(!b.tail(1));
+        pool.0.lock().unwrap().credit = HEAD;
+        a.pressure();
+        assert!(!b.tail(16));
+    }
+    #[test]
+    fn only_one_head_when_siblings_open() {
+        let mut m = Model::default();
+        let t = Instant::now();
+        let passes = (0..48).filter(|_| m.permit(t, 32768, false, true)).count();
+        assert!(passes >= 6 && passes < 16);
+        assert!(m.permit(t, 32768, true, true));
+    }
+}

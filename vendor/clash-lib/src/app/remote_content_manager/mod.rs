@@ -701,8 +701,11 @@ impl ProxyHealth {
 
             let (stream, connect_delay) = tokio::time::timeout_at(
                 deadline,
-                TimedFuture::new(
-                    outbound.connect_stream(&sess, dns_resolver.clone()),
+                crate::proxy::utils::family_race::TEST_DEADLINE.scope(
+                    deadline,
+                    TimedFuture::new(
+                        outbound.connect_stream(&sess, dns_resolver.clone()),
+                    ),
                 ),
             )
             .await

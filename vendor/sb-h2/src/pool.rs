@@ -426,6 +426,9 @@ impl MuxConn {
                 http::HeaderValue::from_static(super::GAP_MODE),
             );
         }
+        if offer || elastic {
+            req.headers_mut().insert(super::BUDGET_HEADER, http::HeaderValue::from_static(super::BUDGET_MODE));
+        }
         if elastic {
             self.0.state.elastic.store(true, Ordering::Relaxed);
         }
@@ -450,7 +453,12 @@ impl MuxConn {
         if (accepted && !elastic) || !super::matches_elastic(r.headers(), accepted) {
             return Err(invalid("unexpected elastic capability"));
         }
+        let coordinated = r.headers().contains_key(super::BUDGET_HEADER);
+        if (coordinated && !(accepted || r_gap)) || !super::matches_budget(r.headers(), coordinated) {
+            return Err(invalid("unexpected delivery feedback capability"));
+        }
         let mut stream = Stream::new(r.into_body(), tx, self.0.state.progress.fast);
+        stream.coordinated = coordinated;
         stream.pooled = Some(permit);
         Ok((stream, cert, r_gap, accepted))
     }

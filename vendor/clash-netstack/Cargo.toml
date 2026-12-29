@@ -22,7 +22,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-icmp",
     "auto-icmp-echo-reply",
     "async",
-    "socket-tcp-cubic",
+    "socket-tcp-bbr3",
     "assembler-max-segment-count-16",
 ]}
 bytes = "1.11"

@@ -18,6 +18,7 @@ pub async fn run_elastic<S, A, F>(
     app: A,
     server: bool,
     mode: Arc<AtomicU8>,
+    budget: Option<Arc<Budget>>,
     attach: F,
 ) -> io::Result<()>
 where
@@ -26,7 +27,7 @@ where
     F: Future<Output = io::Result<[S; 3]>> + Send,
 {
     stats::opened();
-    let (handle, rx, pump) = repair::channel(Some(mode.clone()));
+    let (handle, rx, pump) = repair::channel_for(Some(mode.clone()), budget);
     let attached = Arc::new(AtomicBool::new(false));
     let mut policy = adaptive::Policy::new(Some(mode.clone()));
     policy.attached = Some(attached.clone());
@@ -88,6 +89,14 @@ where
         .await
         .map_err(expired)??;
         let history = Arc::new(handle.suffix(start));
+        if let Some(flow) = handle.flow() {
+            flow.overhead(
+                history
+                    .iter()
+                    .map(|s| 2 * (s.data.len().div_ceil(2) + HEADER))
+                    .sum(),
+            );
+        }
         let (r1, w1) = tokio::io::split(b);
         let (r2, w2) = tokio::io::split(c);
         attached.store(true, Ordering::Release);
@@ -147,11 +156,18 @@ mod tests {
         let mirror = Arc::new(AtomicU8::new(0));
         let gate = Arc::new(tokio::sync::Notify::new());
         let wait = gate.clone();
-        let left = tokio::spawn(run_elastic(a, local, false, state.clone(), async move {
-            wait.notified().await;
-            Ok([a1, a2, a3])
-        }));
-        let right = tokio::spawn(run_elastic(b, remote, true, mirror.clone(), async {
+        let left = tokio::spawn(run_elastic(
+            a,
+            local,
+            false,
+            state.clone(),
+            None,
+            async move {
+                wait.notified().await;
+                Ok([a1, a2, a3])
+            },
+        ));
+        let right = tokio::spawn(run_elastic(b, remote, true, mirror.clone(), None, async {
             Ok([b1, b2, b3])
         }));
         timeout(Duration::from_secs(7), async {
@@ -191,10 +207,10 @@ mod tests {
         let (mut target, remote) = duplex(128);
         let (a, b) = duplex(128);
         let state = Arc::new(AtomicU8::new(WIDE));
-        let left = tokio::spawn(run_elastic(a, local, false, state.clone(), async {
+        let left = tokio::spawn(run_elastic(a, local, false, state.clone(), None, async {
             Err(lost_reader())
         }));
-        let right = tokio::spawn(run_elastic(b, remote, true, state, pending()));
+        let right = tokio::spawn(run_elastic(b, remote, true, state, None, pending()));
         timeout(Duration::from_secs(2), async {
             client.write_all(b"once").await.unwrap();
             client.shutdown().await.unwrap();

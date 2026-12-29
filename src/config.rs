@@ -526,7 +526,7 @@ fn route_step(spec: &mut clash_lib::sb_dns::Plan, idx: usize, v: &J) -> Result<(
 fn tun(v: &J, rt: &mut J, fd: Option<i32>, ipv6: bool, detect: bool) -> Result<()> {
     only(
         v,
-        "tag type address mtu interface_name auto_route auto_redirect strict_route route_address route_exclude_address dns_mode dns_address lan_dns_redirect",
+        "tag type address mtu interface_name auto_route auto_redirect strict_route route_address route_exclude_address dns_mode dns_address lan_dns_redirect tcp_congestion_control",
     )?;
     ensure!(
         v["dns_mode"].is_null() || v["dns_mode"] == "hijack",
@@ -751,6 +751,14 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
                     {
                         lan_dns = Some(crate::lan_dns::Policy::parse(v, &nets, &tun_dns)?);
                     }
+                }
+                // Older 2.7.4 profiles could opt in explicitly. This is
+                // now a compatibility assertion, never a runtime switch.
+                if let Some(value) = v.get("tcp_congestion_control") {
+                    ensure!(
+                        value.is_null() || value.as_str() == Some("bbrv3"),
+                        "TUN uses BBRv3 automatically. Remove tcp_congestion_control"
+                    );
                 }
                 has_tun = true;
             }

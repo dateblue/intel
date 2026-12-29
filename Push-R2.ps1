@@ -30,7 +30,23 @@ foreach ($line in $expected) {
     $pathList += $item
 }
 if ($pathList.Count -eq 0) { throw 'Empty manifest.' }
-# Stage only the files listed in the original package, never local configs.
+# A ZIP overlay cannot delete the early 2.7.4 TUN controller. Remove only
+# a byte-identical stock copy (LF or CRLF). Leave edited files untouched.
+$retired = 'vendor/smoltcp/src/socket/tcp/congestion/cubic.rs'
+if (Test-Path -LiteralPath $retired) {
+    $known = @(
+        '048778a2b6196d3d2ba43cf07fce2ae58cdd438d9cb4577ff07b306170f9bfb3',
+        'b6fce9f99cc123fcb10c72fba19918df6735ed432184abaaa091146829880ffe'
+    )
+    if ($known -notcontains (Get-FileHash -LiteralPath $retired -Algorithm SHA256).Hash) {
+        throw "Local edits detected in $retired. Kept the file and stopped before staging."
+    }
+    Remove-Item -LiteralPath $retired
+}
+if (@(Invoke-PreviewGit ls-files -- $retired).Count -gt 0) {
+    Invoke-PreviewGit add -u -- $retired
+}
+# Stage only the verified package and the single retired source.
 Invoke-PreviewGit add -- SOURCE-SHA256.txt
 for ($offset=0; $offset -lt $pathList.Count; $offset+=50) {
     $end = [Math]::Min($offset+49, $pathList.Count-1)
@@ -42,6 +58,6 @@ Invoke-PreviewGit diff --cached --stat
 & git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'sb-rust R2.7.3 - live FEC, IPv6 transport preference and API recovery'
+Invoke-PreviewGit commit -m 'sb-rust R2.7.4 - make BBRv3 the sole TUN TCP controller'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'

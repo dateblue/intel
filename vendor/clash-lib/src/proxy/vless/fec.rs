@@ -28,7 +28,7 @@ async fn register(lane: &mut AnyStream, mut ticket: [u8; 33], index: u8) -> io::
 }
 
 pub(super) async fn client(lanes: [AnyStream; 3]) -> io::Result<AnyStream> {
-    client_profile(lanes, None, None, None).await
+    client_profile(lanes, None, None, None, None).await
 }
 
 pub(super) async fn client_profile(
@@ -36,6 +36,7 @@ pub(super) async fn client_profile(
     mode: Option<Arc<AtomicU8>>,
     slot: Option<super::xmux::Lease>,
     mut control: Option<AnyStream>,
+    budget: Option<Arc<sb_h2::fec::Budget>>,
 ) -> io::Result<AnyStream> {
     let mut ticket = [0u8; 33];
     rustls::crypto::aws_lc_rs::default_provider()
@@ -65,7 +66,7 @@ pub(super) async fn client_profile(
         // when the application has already observed both half-closes.
         let _slot = slot;
         let result = if let Some(ctrl) = control {
-            sb_h2::fec::run_feedback(lanes, ctrl, &mut bridge, false, mode).await
+            sb_h2::fec::run_feedback(lanes, ctrl, &mut bridge, false, mode, budget).await
         } else if let Some(mode) = mode {
             sb_h2::fec::run_auto(lanes, &mut bridge, false, Some(mode)).await
         } else {
@@ -92,6 +93,7 @@ pub(super) async fn elastic<F>(
     mode: Arc<AtomicU8>,
     activate: Arc<tokio::sync::Notify>,
     slot: super::xmux::Lease,
+    budget: Option<Arc<sb_h2::fec::Budget>>,
     open: F,
 ) -> io::Result<AnyStream>
 where
@@ -132,7 +134,9 @@ where
             })
             .await?
         };
-        if let Err(err) = sb_h2::fec::run_elastic(primary, &mut bridge, false, mode, attach).await {
+        if let Err(err) =
+            sb_h2::fec::run_elastic(primary, &mut bridge, false, mode, budget, attach).await
+        {
             flag.store(true, Ordering::Release);
             tracing::debug!(%err,"live SB-FEC stopped");
         }

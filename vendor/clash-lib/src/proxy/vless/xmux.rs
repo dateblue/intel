@@ -83,6 +83,7 @@ struct Group {
     changed: Arc<Notify>,
     lanes: [AsyncMutex<Option<Carrier>>; 3],
     feedback: Mutex<Feedback>,
+    budget: Arc<sb_h2::fec::Budget>,
     path: Arc<Mutex<quality::Path>>,
     activate: Arc<Notify>,
     auto: bool,
@@ -130,6 +131,7 @@ impl Group {
         Arc::new(Self {
             scope,
             path,
+            budget: Default::default(),
             activate: Default::default(),
             active: AtomicUsize::new(0),
             changed,
@@ -343,6 +345,7 @@ struct Lane {
     chain: Vec<String>,
     feedback: bool,
     elastic: bool,
+    coordinated: bool,
 }
 struct Extra {
     b: AnyStream,
@@ -398,7 +401,9 @@ impl Handler {
             chain,
             feedback,
             elastic,
+            coordinated,
         } = first;
+        let budget = coordinated.then(|| slot.group.budget.clone());
         let io: AnyStream = if coded {
             let Extra { b, c, control } = match extra {
                 Some(e) if e.control.is_some() == feedback => e,
@@ -414,7 +419,14 @@ impl Handler {
             slot.group
                 .capability
                 .store(if feedback { 2 } else { 1 }, Ordering::Release);
-            fec::client_profile([primary, b, c], slot.flag.clone(), Some(slot), control).await?
+            fec::client_profile(
+                [primary, b, c],
+                slot.flag.clone(),
+                Some(slot),
+                control,
+                budget,
+            )
+            .await?
         } else if elastic {
             let handler = Self::from_shared(self.opts.clone());
             let session = sess.clone();
@@ -450,6 +462,7 @@ impl Handler {
                 mode,
                 slot.group.activate.clone(),
                 slot,
+                budget,
                 Box::pin(open),
             )
             .await?
@@ -662,6 +675,7 @@ impl Handler {
                     Err(e) => return Err(e),
                 }
             };
+            let coordinated = h2.coordinated();
             let io: AnyStream = if vision {
                 let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;
                 sb_vision::client(h2, cert, &self.opts.uuid, &d.sess.destination, d.udp).await?
@@ -679,6 +693,7 @@ impl Handler {
                 chain,
                 feedback,
                 elastic,
+                coordinated,
             })
         })
     }

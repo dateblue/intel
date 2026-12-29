@@ -189,7 +189,8 @@ pub(crate) fn transport_stats()->serde_json::Value{
     let sessions:Vec<_>=TRANSPORT.lock().unwrap().iter().filter(|(_,v)|v.0==current)
         .map(|(tag,(_,family,at))|serde_json::json!({"node":tag,"family":family,"age_s":at.elapsed().as_secs()})).collect();
     let fec:std::collections::BTreeMap<_,_>=sb_h2::fec::stats::snapshot().into_iter().collect();
-    serde_json::json!({"peers":sessions,"fec":fec})
+    let attempts = crate::proxy::utils::dial_status::snapshot(current);
+    serde_json::json!({"peers":sessions,"fec":fec,"quic_attempts":attempts})
 }
 pub(crate) fn peer_ready(stamp:u64, tag:&str, addr:std::net::SocketAddr) {
     if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
