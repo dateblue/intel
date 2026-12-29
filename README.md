@@ -74,7 +74,7 @@ Unblock-File -LiteralPath '.\Push-R2.ps1'
 |---|---|
 | resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R274-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
-| linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统 |
+| linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统，含 SB-XHTTP FEC 双进程和半关闭测试 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
 | android | API 26+，arm64-v8a，独立应用 net.sbx.rust，原生 Java VpnService 绑定 Rust 内核 |
 | tests | Rust 传输、规则与配置的测试 |

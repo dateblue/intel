@@ -122,11 +122,13 @@ jobs:
       - name: Check HY2 and TUIC v5 IPv4 datagrams on loopback
         timeout-minutes: 3
         run: python -B scripts/quic_family.py "./dist/sb-rust${{ matrix.ext }}"
+      - name: Check SB-XHTTP FEC and half-close on Linux
+        if: runner.os == 'Linux'
+        run: python3 -B scripts/fec_loopback.py ./dist/sb-rust
       - name: Isolated two-process protocol tests
         if: matrix.name == 'linux-amd64-musl'
         run: |
           python3 -B scripts/loopback.py ./dist/sb-rust
-          python3 -B scripts/fec_loopback.py ./dist/sb-rust
           python3 -B scripts/mux_loopback.py ./dist/sb-rust
           python3 -B scripts/auto_loopback.py ./dist/sb-rust
           python3 -B scripts/elastic_loopback.py ./dist/sb-rust
@@ -196,7 +198,7 @@ jobs:
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
-      - run: cargo test --locked -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust -p watfaq-netstack --lib --tests
+      - run: cargo test --locked -p core-reality -p sb-cdn -p sb-h2 -p sb-srs -p sb-rust -p watfaq-netstack --lib --tests
       - name: Check XMUX routing keys and Windows HY2 size policy on Linux
         run: cargo test --locked -p clash-lib --features tun,tuic --test mtu_budget --test xmux_scope --test win_family -- --nocapture
       - name: Compare H2 receive windows on a memory loopback

@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
@@ -493,6 +493,7 @@ impl RealityServer {
         let (application, pump_side) =
             tokio::io::duplex(self.config.limits.application_buffer_bytes);
         let idle_timeout = self.config.limits.idle_timeout;
+        let (drained, drain) = oneshot::channel();
         tokio::spawn(run_crypto_pump(
             client,
             pump_side,
@@ -500,10 +501,12 @@ impl RealityServer {
             cancellation,
             idle_timeout,
             permit,
+            drained,
         ));
 
         Ok(AcceptedRealityStream {
             stream: application,
+            shutdown: WriteShutdown::Waiting(drain),
             server_name: hello.server_name().to_owned(),
             client_version: authenticated.version,
             short_id: authenticated.short_id,
@@ -585,8 +588,17 @@ async fn forward_recorded_suffix<W: AsyncWrite + Unpin + ?Sized>(
     target.flush().await
 }
 
+// The owner may cancel the connection worker immediately after H2 closes.
+// Closing the in-memory pipe only queues EOF behind its buffered bytes.
+// Wait for the pump to flush those bytes and close the network write half.
+enum WriteShutdown {
+    Waiting(oneshot::Receiver<io::Result<()>>),
+    Complete(Result<(), io::ErrorKind>),
+}
+
 pub struct AcceptedRealityStream {
     stream: DuplexStream,
+    shutdown: WriteShutdown,
     server_name: String,
     client_version: [u8; 3],
     short_id: [u8; 8],
@@ -640,7 +652,21 @@ impl AsyncWrite for AcceptedRealityStream {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+        let result = match &mut self.shutdown {
+            WriteShutdown::Complete(result) => return Poll::Ready(result.map_err(io::Error::from)),
+            WriteShutdown::Waiting(rx) => {
+                std::task::ready!(Pin::new(rx).poll(cx)).unwrap_or_else(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "REALITY writer stopped before shutdown",
+                    ))
+                })
+            }
+        };
+        self.shutdown =
+            WriteShutdown::Complete(result.as_ref().map(|_| ()).map_err(io::Error::kind));
+        Poll::Ready(result)
     }
 }
 
@@ -1062,6 +1088,7 @@ async fn run_crypto_pump<S>(
     cancellation: CancellationToken,
     idle_timeout: Duration,
     _permit: OwnedSemaphorePermit,
+    drained: oneshot::Sender<io::Result<()>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1069,9 +1096,9 @@ async fn run_crypto_pump<S>(
     let mut network_buffer = vec![0u8; MAX_TLS13_RECORD + 5];
     let mut application_buffer = vec![0u8; 32 * 1024];
     let mut network_open = true;
-    let mut application_open = true;
+    let mut drained = Some(drained);
 
-    while network_open || application_open {
+    while network_open || drained.is_some() {
         let plaintext = match take_plaintext(&mut crypto) {
             Ok(plaintext) => plaintext,
             Err(_) => break,
@@ -1096,7 +1123,7 @@ async fn run_crypto_pump<S>(
             tokio::select! {
                 _ = cancellation.cancelled() => PumpEvent::Cancelled,
                 result = network_read.read(&mut network_buffer), if network_open => PumpEvent::Network(result),
-                result = application.read(&mut application_buffer), if application_open => PumpEvent::Application(result),
+                result = application.read(&mut application_buffer), if drained.is_some() => PumpEvent::Application(result),
             }
         }).await;
         let Ok(event) = event else { break };
@@ -1124,17 +1151,21 @@ async fn run_crypto_pump<S>(
                     break;
                 }
             }
-            PumpEvent::Application(Ok(0)) | PumpEvent::Application(Err(_)) => {
-                application_open = false;
+            PumpEvent::Application(Err(_)) => break,
+            PumpEvent::Application(Ok(0)) => {
+                let Some(done) = drained.take() else { break };
                 crypto.send_close_notify();
-                let _ = flush_crypto_with_timeout(
-                    &mut network_write,
-                    &mut crypto,
-                    &cancellation,
-                    idle_timeout,
-                )
-                .await;
-                let _ = tokio::time::timeout(idle_timeout, network_write.shutdown()).await;
+                let result = tokio::time::timeout(idle_timeout, async {
+                    flush_crypto(&mut network_write, &mut crypto, &cancellation).await?;
+                    network_write.shutdown().await
+                })
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                let failed = result.is_err();
+                let _ = done.send(result);
+                if failed {
+                    break;
+                }
             }
             PumpEvent::Application(Ok(n)) => {
                 let write = crypto.writer().write_all(&application_buffer[..n]);
@@ -1299,6 +1330,70 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::io::AsyncWriteExt;
+
+    fn shutdown_pair() -> (
+        AcceptedRealityStream,
+        DuplexStream,
+        oneshot::Sender<io::Result<()>>,
+    ) {
+        let (stream, pump) = tokio::io::duplex(256 * 1024);
+        let (done, drain) = oneshot::channel();
+        (
+            AcceptedRealityStream {
+                stream,
+                shutdown: WriteShutdown::Waiting(drain),
+                server_name: String::new(),
+                client_version: [0; 3],
+                short_id: [0; 8],
+                hybrid_key_exchange: false,
+                mldsa65: false,
+            },
+            pump,
+            done,
+        )
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_network_writer_and_preserves_reverse_reads() {
+        let (mut stream, mut pump, done) = shutdown_pair();
+        let tail = vec![0xa5; 3 * 32768 + 91];
+        stream.write_all(&tail).await.unwrap();
+        // Poll exactly once before the pump runs. The owner would cancel
+        // the worker immediately if this returned Ready.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        let mut bytes = Vec::new();
+        pump.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, tail);
+        // The final network write can still be blocked after pipe EOF.
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        done.send(Ok(())).unwrap();
+        stream.shutdown().await.unwrap();
+        stream.shutdown().await.unwrap();
+        pump.write_all(b"ok").await.unwrap();
+        pump.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"ok");
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_failed_or_cancelled_writer() {
+        let (mut stream, _pump, done) = shutdown_pair();
+        done.send(Err(io::ErrorKind::TimedOut.into())).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                stream.shutdown().await.unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        let (mut stream, _pump, done) = shutdown_pair();
+        drop(done);
+        assert_eq!(
+            stream.shutdown().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[test]
     fn proxy_v1_ipv4_golden() {

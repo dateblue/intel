@@ -288,7 +288,7 @@ def transfer(sock, target, ctl):
 
 
 def trial(exe, legacy, name, *, tx=True, rx=True, stall=False, vision=False, shared=False,
-          target_first=None, udp_only=False):
+          target_first=None, udp_only=False, reply_size=3*MIB + 91):
     rates = None
     print(f"Running {name}", flush=True)
     with contextlib.ExitStack() as st:
@@ -306,7 +306,7 @@ def trial(exe, legacy, name, *, tx=True, rx=True, stall=False, vision=False, sha
         else:
             target = Local(st, HalfCloseTarget, target_first=target_first, finished=Future(),
                            upload=os.urandom(3*MIB + 37),
-                           download=os.urandom(113 if target_first else 3*MIB + 91))
+                           download=os.urandom(113 if target_first else reply_size))
         cover = lb.serve(st, lb.Cover)
         link = Local(st, Link, control=ctl, join_timeout=2 if target_first is None else 32)
         link.origin = lb.port()
@@ -314,6 +314,10 @@ def trial(exe, legacy, name, *, tx=True, rx=True, stall=False, vision=False, sha
         while socks == link.origin:
             socks = lb.port()
         server, client = pair(exe, link.origin, cover, link.port, socks, vision, tx, rx)
+        if target_first is not None:
+            # Include worker errors in the failure report, even when SOCKS
+            # teardown later logs a normal listener shutdown.
+            client["log"]["level"] = "debug"
         with patch.dict(os.environ, {"SB_TEST_TRACE": "1"}):
             procs = [lb.start(st, legacy if tx and not rx else exe, server, "origin.json"),
                      lb.start(st, legacy if not tx and rx else exe, client, "client.json")]
@@ -399,13 +403,19 @@ def main():
             trial(exe, legacy, "2+1 shared bottleneck", shared=True)
             trial(exe, legacy, "2+1 target FIN before upload", target_first=True)
             trial(exe, legacy, "2+1 client FIN before reply", target_first=False)
+            trial(exe, legacy, "2+1 client FIN before large reply",
+                  target_first=False, reply_size=12*MIB + 91)
             trial(exe, legacy, "Vision 2+1 target FIN before upload", vision=True, target_first=True)
             trial(exe, legacy, "Vision 2+1 client FIN before reply", vision=True, target_first=False)
             trial(exe, legacy, "ordinary UDP on 2+1 profile", udp_only=True)
             trial(exe, legacy, "Vision UDP on 2+1 profile", udp_only=True, vision=True)
         except Exception:
             for f in Path().glob("*.log"):
-                print(f.name, f.read_text(errors="replace")[-1600:], file=sys.stderr)
+                log = f.read_text(errors="replace")
+                for line in log[:-1600].splitlines():
+                    if "SB-FEC stopped" in line or "SB-FEC transfer failed" in line:
+                        print(f.name, line, file=sys.stderr)
+                print(f.name, log[-1600:], file=sys.stderr)
             raise
 
 
