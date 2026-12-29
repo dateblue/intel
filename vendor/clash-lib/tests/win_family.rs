@@ -62,17 +62,37 @@ fn explicit_policies_and_localhost_are_preserved() {
 
 #[tokio::test]
 async fn no_silent_v6_wait_then_immediate_v6_preference_on_restore() {
-    for v4_only in [true, false] {
-        let chosen = effective("prefer_ipv6", "node.test", || v4_only);
-        let mut attempts = Vec::new();
-        let result = family_race::sequential(chosen, |v6| {
-            attempts.push(v6);
-            std::future::ready(Ok::<_, anyhow::Error>(v6))
-        })
-        .await
-        .unwrap();
-        assert_eq!(result, !v4_only);
-        assert_eq!(attempts, [!v4_only]);
+    // A loopback listener and an IPv6 TUN do not make the WAN dual-stack.
+    // Restore and then lose physical IPv6 in the same test process.
+    let mut sources = vec![
+        (1, ip("::1")),
+        (4, ip("192.168.1.10")),
+        (4, ip("fe80::1")),
+        (9, ip("240e:1::1")),
+    ];
+    for dual in [false, true, false] {
+        if dual {
+            sources.push((4, ip("240e:2::1")));
+        }
+        for policy in ["auto", "prefer_ipv6"] {
+            for (name, first_v6) in [("node.test", dual), ("node.localhost", true)] {
+                let chosen = effective(policy, name, || {
+                    only_v4(sources.iter().copied(), |i| i == 9)
+                });
+                let mut attempts = Vec::new();
+                let result = family_race::sequential(chosen, |v6| {
+                    attempts.push(v6);
+                    std::future::ready(Ok::<_, anyhow::Error>(v6))
+                })
+                .await
+                .unwrap();
+                assert_eq!(result, first_v6, "{policy}, {name}, dual={dual}");
+                assert_eq!(attempts, [first_v6], "{policy}, {name}, dual={dual}");
+            }
+        }
+        if dual {
+            sources.pop();
+        }
     }
 }
 

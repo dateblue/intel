@@ -1,6 +1,6 @@
-//! Real SB-XHTTP over loopback. Supply dual-stack evidence even on IPv4-only CI.
+//! Real SB-XHTTP over IPv4/IPv6 loopback, independent of the runner's WAN.
 #![cfg(target_os = "linux")]
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use sb_rust::{config::translate, server::Server};
 use serde_json::{Value, json};
@@ -153,7 +153,10 @@ async fn slow_ipv6_then_failure_then_recovery() -> Result<()> {
     srv["tls"]["server_name"] = json!("localhost");
     srv["tls"]["reality"]["private_key"] = json!(B64.encode(sk));
     srv["tls"]["reality"]["handshake"] = json!({"server":"127.0.0.1","server_port":cover.port()});
-    node["server"] = json!("node.test");
+    // The two listeners live on loopback, even if the physical uplink is
+    // IPv4-only. Use the existing local-name policy. Keep the UDP resolver
+    // below, so AAAA delay and the order of A/AAAA queries are exercised.
+    node["server"] = json!("node.localhost");
     node["server_port"] = json!(node_port);
     node["tls"]["server_name"] = json!("localhost");
     node["tls"]["reality"]["public_key"] = json!(B64.encode(pk));
@@ -190,10 +193,20 @@ async fn slow_ipv6_then_failure_then_recovery() -> Result<()> {
         for case in ["slow", "eof", "timeout", "recovered"] {
             let started = Instant::now();
             let exchange = tokio::spawn(transfer(local, target));
-            let (six, _) = timeout(Duration::from_secs(3), v6.accept()).await??;
+            let (six, _) = timeout(Duration::from_secs(3), v6.accept())
+                .await
+                .with_context(|| {
+                    format!(
+                        "{case}: no IPv6 connection on [::1]:{node_port} in 3s, next DNS type {:?} (28=AAAA, 1=A)",
+                        questions.try_recv().ok()
+                    )
+                })??;
             let mut inbound = match case {
                 "slow" => {
-                    ensure!(questions.recv().await == Some(28));
+                    ensure!(
+                        questions.try_recv().ok() == Some(28),
+                        "slow: expected the mock resolver to receive AAAA first"
+                    );
                     sleep(Duration::from_millis(3350)).await;
                     // A delayed UDP answer may cause an AAAA retransmission.
                     // No A question is permitted before an IPv6 failure.
@@ -204,7 +217,9 @@ async fn slow_ipv6_then_failure_then_recovery() -> Result<()> {
                 }
                 "eof" => {
                     drop(six);
-                    let (four, _) = timeout(Duration::from_secs(2), v4.accept()).await??;
+                    let (four, _) = timeout(Duration::from_secs(2), v4.accept())
+                        .await
+                        .context("eof: IPv4 fallback missing after the IPv6 peer closed")??;
                     loop {
                         match questions.recv().await {
                             Some(28) => continue,
@@ -215,7 +230,9 @@ async fn slow_ipv6_then_failure_then_recovery() -> Result<()> {
                     four
                 }
                 "timeout" => {
-                    let (four, _) = timeout(Duration::from_secs(11), v4.accept()).await??;
+                    let (four, _) = timeout(Duration::from_secs(11), v4.accept())
+                        .await
+                        .context("timeout: IPv4 fallback missing after a silent IPv6 peer")??;
                     ensure!(
                         started.elapsed() >= Duration::from_millis(7900),
                         "early IPv4 attempt"
@@ -228,13 +245,15 @@ async fn slow_ipv6_then_failure_then_recovery() -> Result<()> {
             let mut origin = TcpStream::connect(server_addr).await?;
             let pump =
                 tokio::spawn(async move { copy_bidirectional(&mut inbound, &mut origin).await });
-            timeout(Duration::from_secs(5), exchange).await???;
+            timeout(Duration::from_secs(5), exchange)
+                .await
+                .with_context(|| format!("{case}: timed out during the SB-XHTTP echo"))???;
             pump.abort();
             ensure!(
                 timeout(Duration::from_millis(70), v4.accept())
                     .await
                     .is_err(),
-                "unexpected IPv4"
+                "{case}: unexpected IPv4 connection"
             );
             eprintln!("PASS {case} in {:?}", started.elapsed());
         }
