@@ -22,14 +22,42 @@ def port():
         return sock.getsockname()[1]
 
 
-def fetch(p, path, headers=None, host=H):
+def request(p, path, headers=None, host=H, method="GET"):
     conn = http.client.HTTPConnection(host, p, timeout=5)
     try:
-        conn.request("GET", path, headers=headers or {})
+        conn.request(method, path, headers=headers or {})
         response = conn.getresponse()
-        return response.status, response.read(), response.getheader("Content-Encoding")
+        return response.status, response.read(), response.headers
     finally:
         conn.close()
+
+
+def fetch(p, path, headers=None, host=H):
+    status, data, reply = request(p, path, headers, host)
+    return status, data, reply.get("Content-Encoding")
+
+
+HTML = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+NAV = {**HTML, "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+
+def check_root(ctl, auth, host=H):
+    # http.client does not follow redirects. The fragment belongs in Location.
+    for headers in (HTML, NAV, {"Accept": "TEXT/HTML; q=0.8"}):
+        status, _, reply = request(ctl, "/", headers, host)
+        assert status == 307 and reply.get("Location") == "/ui/#/proxies"
+        assert reply.get("Cache-Control") == "no-store"
+    for headers in ({}, {"Accept": "*/*"}, {"Accept": "application/json"},
+                    {"Accept": "text/html;q=0.0,*/*"}, {"Accept": "text/htmlish"},
+                    {**HTML, "Sec-Fetch-Mode": "cors"}, {**NAV, "Sec-Fetch-Dest": "iframe"},
+                    {**NAV, "Authorization": "Bearer invalid"}):
+        assert fetch(ctl, "/", headers, host)[0] == 401
+    assert request(ctl, "/", NAV, host, "HEAD")[0] == 401
+    assert fetch(ctl, "/?token=test", NAV, host)[0] == 401
+    assert fetch(ctl, "/proxies", NAV, host)[0] == 401
+    for headers in (auth, {**NAV, **auth}):
+        code, payload, _ = fetch(ctl, "/", headers, host)
+        assert code == 200 and json.loads(payload) == {"hello": "clash-rs"}
 
 
 @contextlib.contextmanager
@@ -83,6 +111,7 @@ def run(exe):
     with launch(exe, cfg) as p:
         status, body, _ = wait_ui(p, ctl)
         assert status == 200 and body == index
+        check_root(ctl, auth)
         assert fetch(ctl, "/ui")[0] in (301, 302, 303, 307, 308)
         assert fetch(ctl, "/version")[0] == 401
         assert fetch(ctl, "/proxies", auth)[0] == 200
@@ -93,7 +122,8 @@ def run(exe):
         fec = json.loads(payload)["fec"]
         assert "verified_40ms" in fec
         for key in ("cc_streams", "cc_delivered", "cc_samples", "cc_backoffs",
-                    "cc_paced", "cc_saved_parity", "cc_reports"):
+                    "cc_paced", "cc_saved_parity", "cc_reports",
+                    "standby_ready", "standby_failed", "cc_first_grants"):
             assert fec[key] == 0, key
         assert b"sb-transport.js" in body
         manifest = ROOT/"vendor/clash-lib/src/app/api/yacd-files.txt"
@@ -114,6 +144,7 @@ def run(exe):
         api.update(external_controller=f"{H}:{ctl}")
     with launch(exe, cfg) as p:
         assert wait_ui(p, ctl)[1] == index
+        check_root(ctl, auth)
         print("PASS incomplete external UI fallback", flush=True)
     ui = pathlib.Path("ui")
     ui.mkdir()
@@ -124,12 +155,14 @@ def run(exe):
     api.update(external_controller=f"[::]:{ctl}", external_ui="../ui")
     with launch(exe, cfg) as p:
         assert wait_ui(p, ctl)[1] == b"<title>custom UI</title>"
+        assert fetch(ctl, "/", NAV)[0] == 401
         assert fetch(ctl, "/ui/private.json")[0] == 404
         assert fetch(ctl, "/version")[0] == 401
         assert fetch(ctl, "/version", auth)[0] == 200
         assert fetch(ctl, "/ui/", {"Host": "untrusted.invalid"})[0] == 403
         assert fetch(ctl, "/version", dict(auth, Origin="https://untrusted.invalid"))[0] == 403
         assert fetch(ctl, "/version", dict(auth, Origin=f"http://{H}:{ctl}"))[0] == 200
+        ipv6 = False
         try:
             test6 = socket.socket(socket.AF_INET6)
             with test6:
@@ -138,7 +171,32 @@ def run(exe):
             print("SKIP IPv6 loopback not installed")
         else:
             assert fetch(ctl, "/version", auth, "::1")[0] == 200
+            ipv6 = True
         print("PASS desktop [::] controller, ../ui, origin and private file guards", flush=True)
+
+    # External Yacd can live in ../ui. Retain wildcard listener restrictions.
+    (ui/"index.html").write_bytes(b"<title>Yacd</title>")
+    if os.name == "nt":
+        ctl = port()
+        api.update(external_controller=f"[::]:{ctl}")
+    with launch(exe, cfg) as p:
+        assert wait_ui(p, ctl)[1] == b"<title>Yacd</title>"
+        check_root(ctl, auth)
+        if ipv6:
+            check_root(ctl, auth, "::1")
+        assert fetch(ctl, "/", dict(NAV, Host="untrusted.invalid"))[0] == 403
+        assert fetch(ctl, "/", dict(NAV, Origin="https://untrusted.invalid"))[0] == 403
+        print("PASS Yacd browser entry with Host, Origin and API checks", flush=True)
+
+    api.pop("external_ui")
+    if os.name == "nt":
+        ctl = port()
+    api.update(external_controller=f"{H}:{ctl}")
+    with launch(exe, cfg) as p:
+        wait_ui(p, ctl)
+        assert fetch(ctl, "/", NAV)[0] == 401
+        assert json.loads(fetch(ctl, "/", auth)[1]) == {"hello": "clash-rs"}
+        print("PASS controller without a dashboard retains API root", flush=True)
 
     if os.name == "nt":
         return

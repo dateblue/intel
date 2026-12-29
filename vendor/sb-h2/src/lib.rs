@@ -35,6 +35,14 @@ pub fn matches_auto(headers: &HeaderMap, enabled: bool) -> bool {
 
 pub const ELASTIC_HEADER:&str="x-sbxhttp-elastic";
 pub const ELASTIC_MODE:&str="xor-v1";
+// Optional on elastic POSTs. Only an exact echo authorizes the authenticated
+// standby ticket. It neither starts a target connection nor requests parity.
+pub const STANDBY_HEADER: &str = "x-sbxhttp-standby";
+pub const STANDBY_MODE: &str = "ticket-v1";
+pub const STANDBY_LANE: u8 = 4;
+pub fn matches_standby(headers: &HeaderMap, enabled: bool) -> bool {
+    matches_mode(headers, STANDBY_HEADER, STANDBY_MODE, enabled)
+}
 pub fn matches_elastic(headers:&HeaderMap,enabled:bool)->bool{
     matches_mode(headers,ELASTIC_HEADER,ELASTIC_MODE,enabled)
 }
@@ -214,9 +222,15 @@ pub struct Stream {
     driver: Option<Driver>,
     pooled: Option<pool::Permit>,
     coordinated: bool,
+    standby: bool,
 }
 impl Stream {
     pub fn coordinated(&self) -> bool { self.coordinated }
+    pub fn standby(&self) -> bool { self.standby }
+    pub fn with_standby(mut self, negotiated: bool) -> Self {
+        self.standby = negotiated;
+        self
+    }
     pub fn stall_timeout(&self) -> Duration {
         self.send.stall
     }
@@ -253,6 +267,7 @@ impl Stream {
             driver: None,
             pooled: None,
             coordinated: false,
+            standby: false,
         }
     }
 }

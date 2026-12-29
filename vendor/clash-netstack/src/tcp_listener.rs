@@ -490,8 +490,6 @@ impl TcpListener {
                     false
                 }
             };
-            let now = smoltcp::time::Instant::from_micros(started.elapsed().as_micros() as i64);
-
             if should_poll_now {
                 trace!("Woke up to poll sockets");
 
@@ -522,6 +520,9 @@ impl TcpListener {
                 // earlier one would keep the `tx_waiter` branch firing on a
                 // channel that has room, spinning just the same.
                 device.reset_tx_full();
+                let poll_start = std::time::Instant::now();
+                let now = smoltcp::time::Instant::from_micros(
+                    poll_start.duration_since(started).as_micros() as i64);
                 iface.poll(now, device, &mut sockets);
 
                 // smoltcp binds a listener to the local endpoint only and
@@ -797,6 +798,13 @@ impl TcpListener {
                     // a stashed RX tail into a ring the app is not draining.
                     None => Some(Duration::MAX),
                 };
+                // The stack's deadline is relative to poll_start. Charge
+                // socket processing and the scheduler yield to the same wait.
+                tokio::task::yield_now().await;
+                if let Some(delay) = next_poll.filter(|d| *d != Duration::MAX) {
+                    let left = delay.saturating_sub(poll_start.elapsed());
+                    next_poll = (!left.is_zero()).then_some(left);
+                }
                 // A socket still waiting in Listen has no smoltcp timer, so
                 // wake up when its grace period ends to reap it.
                 if let Some(oldest) = added_at.values().min() {
@@ -805,16 +813,6 @@ impl TcpListener {
                     next_poll = next_poll.map(|d| d.min(left));
                 }
 
-                // Yield to the tokio scheduler so that other tasks (e.g.
-                // StackSplitStream draining the tx packet channel) get a chance
-                // to run between iface.poll() calls.  Without this yield, a
-                // sustained smoltcp poll_delay == ZERO response (which occurs
-                // whenever packets are waiting to be transmitted) creates a
-                // tight synchronous loop that starves
-                // StackSplitStream, preventing the
-                // consumer from receiving data and sending ACKs back.  That
-                // starvation fills smoltcp's send window and triggers RTO.
-                tokio::task::yield_now().await;
             } else {
                 tokio::select! {
                     Some((socket, handle)) = new_socket_rx.recv() => {

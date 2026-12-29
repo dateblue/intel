@@ -20,6 +20,8 @@ use tokio::{
 
 const MAX_AGE: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(45);
+// Below the server's 90 s idle limit. Idle health checks never extend it.
+const WARM_IDLE: Duration = Duration::from_secs(75);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_REQUESTS: usize = 1024;
 const MAX_ACTIVE: usize = 16;
@@ -33,13 +35,18 @@ struct Admission {
     requests: usize,
     active: usize,
     idle_since: Instant,
+    warm: bool,
 }
 
 impl Admission {
+    fn idle_limit(&self) -> Duration {
+        if self.warm { WARM_IDLE } else { IDLE }
+    }
+
     fn expire(&mut self, born: Instant) {
         if self.requests >= MAX_REQUESTS
             || born.elapsed() >= MAX_AGE
-            || (self.active == 0 && self.idle_since.elapsed() >= IDLE)
+            || (self.active == 0 && self.idle_since.elapsed() >= self.idle_limit())
         {
             self.sender.take();
         }
@@ -173,7 +180,7 @@ impl State {
                 } else {
                     let age = self.progress.start + MAX_AGE;
                     Some(if a.active == 0 {
-                        age.min(a.idle_since + IDLE)
+                        age.min(a.idle_since + a.idle_limit())
                     } else {
                         age
                     })
@@ -299,6 +306,7 @@ impl MuxConn {
                 requests: 0,
                 active: 0,
                 idle_since: Instant::now(),
+                warm: false,
             }),
             changed: Notify::new(),
             lease: Mutex::new(Some(lease)),
@@ -413,6 +421,10 @@ impl MuxConn {
                 return Err(invalid("invalid elastic offer"));
             }
             req.headers_mut().insert(
+                super::STANDBY_HEADER,
+                http::HeaderValue::from_static(super::STANDBY_MODE),
+            );
+            req.headers_mut().insert(
                 super::ELASTIC_HEADER,
                 http::HeaderValue::from_static(super::ELASTIC_MODE),
             );
@@ -427,7 +439,10 @@ impl MuxConn {
             );
         }
         if offer || elastic {
-            req.headers_mut().insert(super::BUDGET_HEADER, http::HeaderValue::from_static(super::BUDGET_MODE));
+            req.headers_mut().insert(
+                super::BUDGET_HEADER,
+                http::HeaderValue::from_static(super::BUDGET_MODE),
+            );
         }
         if elastic {
             self.0.state.elastic.store(true, Ordering::Relaxed);
@@ -454,11 +469,20 @@ impl MuxConn {
             return Err(invalid("unexpected elastic capability"));
         }
         let coordinated = r.headers().contains_key(super::BUDGET_HEADER);
-        if (coordinated && !(accepted || r_gap)) || !super::matches_budget(r.headers(), coordinated) {
+        if (coordinated && !(accepted || r_gap)) || !super::matches_budget(r.headers(), coordinated)
+        {
             return Err(invalid("unexpected delivery feedback capability"));
+        }
+        let standby = r.headers().contains_key(super::STANDBY_HEADER);
+        if (standby && !accepted) || !super::matches_standby(r.headers(), standby) {
+            return Err(invalid("unexpected standby capability"));
         }
         let mut stream = Stream::new(r.into_body(), tx, self.0.state.progress.fast);
         stream.coordinated = coordinated;
+        stream.standby = standby;
+        if stream.standby {
+            self.0.state.admission.lock().unwrap().warm = true;
+        }
         stream.pooled = Some(permit);
         Ok((stream, cert, r_gap, accepted))
     }
@@ -694,6 +718,18 @@ mod tests {
             let (conn, mut rx) = pair(&Hint::default(), MIB).await;
             drop(open(&conn, &mut rx).await);
             conn.0.state.admission.lock().unwrap().idle_since = Instant::now() - IDLE;
+            conn.0.state.changed.notify_one();
+            assert!(rx.recv().await.is_none());
+            assert!(!conn.reusable());
+            let (conn, mut rx) = pair(&Hint::default(), MIB).await;
+            drop(open(&conn, &mut rx).await);
+            {
+                let mut a = conn.0.state.admission.lock().unwrap();
+                a.warm = true;
+                a.idle_since = Instant::now() - IDLE;
+            }
+            assert!(conn.reusable());
+            conn.0.state.admission.lock().unwrap().idle_since = Instant::now() - WARM_IDLE;
             conn.0.state.changed.notify_one();
             assert!(rx.recv().await.is_none());
             assert!(!conn.reusable());

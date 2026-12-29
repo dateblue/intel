@@ -19,6 +19,7 @@ pub async fn serve_tcp(
     auth_secret: String,
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
+    has_yacd: bool,
 ) -> Result<(), crate::Error> {
     let mut failure = 0u32;
     loop {
@@ -33,6 +34,7 @@ pub async fn serve_tcp(
                     auth_secret.clone(),
                     cors_allow_origins.clone(),
                     origin_policy.clone(),
+                    has_yacd,
                 )
                 .await?;
                 if result.is_ok() {
@@ -94,6 +96,7 @@ async fn run_listener(
     auth_secret: String,
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
+    has_yacd: bool,
 ) -> Result<std::io::Result<()>, crate::Error> {
     let local_addr = listener.local_addr()?;
     let is_loopback = local_addr.ip().is_loopback();
@@ -124,9 +127,15 @@ async fn run_listener(
         ));
     }
     let guard = RequestGuard::new(origin_policy, is_loopback, !auth_secret.is_empty());
-    let app = router
-        .route_layer(AuthMiddlewareLayer::new(auth_secret))
-        .layer(middleware::from_fn_with_state(guard, guard_request));
+    let app = router.route_layer(AuthMiddlewareLayer::new(auth_secret));
+    // Peer, Host and Origin checks wrap even the public dashboard redirect.
+    // Every request reaching the API (including GET /) still goes through auth.
+    let app = if has_yacd {
+        app.route_layer(middleware::from_fn(super::sb_ui::redirect_browser))
+    } else {
+        app
+    };
+    let app = app.layer(middleware::from_fn_with_state(guard, guard_request));
     let app = if local_addr.ip().is_unspecified() {
         app.layer(middleware::from_fn_with_state(
             local_addr.port(),

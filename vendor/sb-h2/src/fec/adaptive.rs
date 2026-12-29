@@ -160,7 +160,15 @@ impl Policy {
                     Err(_) => app.read(&mut data).await?,
                 }
             } else {
-                app.read(&mut data).await?
+                let limit = if seq == 0 {
+                    self.repairs
+                        .as_ref()
+                        .and_then(|r| r.flow())
+                        .map_or(STRIPE, |f| f.first_limit())
+                } else {
+                    STRIPE
+                };
+                app.read(&mut data[..limit]).await?
             };
             // A persistent profile hint can suppress parity for a long
             // time. Arm the pacing hold once per transition. Only fresh

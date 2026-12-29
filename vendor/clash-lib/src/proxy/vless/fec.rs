@@ -27,6 +27,15 @@ async fn register(lane: &mut AnyStream, mut ticket: [u8; 33], index: u8) -> io::
     Ok(())
 }
 
+pub(super) async fn standby(mut lane: AnyStream, ticket: [u8; 33]) -> io::Result<()> {
+    register(&mut lane, ticket, sb_h2::STANDBY_LANE).await?;
+    lane.shutdown().await?;
+    if lane.read(&mut [0; 1]).await? != 0 {
+        return Err(io::Error::other("unexpected standby payload"));
+    }
+    Ok(())
+}
+
 pub(super) async fn client(lanes: [AnyStream; 3]) -> io::Result<AnyStream> {
     client_profile(lanes, None, None, None, None).await
 }
@@ -88,16 +97,16 @@ pub(super) async fn client_profile(
 
 // Streaming upgrade. The auxiliary POSTs are created only on a fresh
 // path signal, and never before the primary has passed VLESS authentication.
-pub(super) async fn elastic<F>(
+pub(super) async fn elastic<F, Fut>(
     mut primary: AnyStream,
     mode: Arc<AtomicU8>,
-    activate: Arc<tokio::sync::Notify>,
     slot: super::xmux::Lease,
     budget: Option<Arc<sb_h2::fec::Budget>>,
     open: F,
 ) -> io::Result<AnyStream>
 where
-    F: std::future::Future<Output = io::Result<[AnyStream; 3]>> + Send + 'static,
+    F: FnOnce([u8; 33]) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = io::Result<[AnyStream; 3]>> + Send + 'static,
 {
     let mut ticket = [0u8; 33];
     rustls::crypto::aws_lc_rs::default_provider()
@@ -110,18 +119,9 @@ where
     let flag = failed.clone();
     let worker = tokio::spawn(async move {
         let _slot = slot;
-        let state = mode.clone();
         let attach = async move {
-            loop {
-                let signal = activate.notified();
-                let current = state.load(Ordering::Acquire);
-                if current & sb_h2::fec::WIDE != 0 && current & 3 != 2 {
-                    break;
-                }
-                signal.await;
-            }
+            let mut sides = open(ticket).await?;
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let mut sides = open.await?;
                 let [b, c, ctrl] = &mut sides;
                 tokio::try_join!(
                     register(b, ticket, 1),

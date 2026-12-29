@@ -3,8 +3,9 @@
 use axum::{
     Router,
     body::Body,
-    extract::Path as UrlPath,
-    http::{HeaderMap, StatusCode, header},
+    extract::{Path as UrlPath, Request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -78,7 +79,7 @@ fn web_path(root: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn external(cwd: &str, dir: &str) -> Option<PathBuf> {
+fn external(cwd: &str, dir: &str) -> Option<(PathBuf, bool)> {
     if cfg!(target_os = "android") {
         return None;
     }
@@ -111,19 +112,23 @@ fn external(cwd: &str, dir: &str) -> Option<PathBuf> {
             web_path(&path, local)?;
         }
     }
-    Some(path)
+    // A custom dashboard in ../ui need not understand Yacd's hash routes.
+    let yacd = html.contains("assets/index.171f553a.js")
+        || html.contains(r#"name="application-name" content="yacd""#)
+        || html.to_ascii_lowercase().contains("<title>yacd</title>");
+    Some((path, yacd))
 }
 
-pub(super) fn mount(router: Router, cwd: &str, dir: &str) -> Router {
-    let root = external(cwd, dir);
-    if let Some(path) = &root {
+pub(super) fn mount(router: Router, cwd: &str, dir: &str) -> (Router, bool) {
+    let (root, has_yacd) = if let Some((path, yacd)) = external(cwd, dir) {
         tracing::info!("serving external UI from {}", path.display());
+        (Some(std::sync::Arc::new(path)), yacd)
     } else {
         tracing::info!("serving bundled Yacd at /ui/");
-    }
-    let root = root.map(std::sync::Arc::new);
+        (None, true)
+    };
     let assets = root.clone();
-    router
+    let router = router
         .route("/ui", get(|| async { Redirect::to("/ui/") }))
         .route(
             "/ui/",
@@ -136,7 +141,56 @@ pub(super) fn mount(router: Router, cwd: &str, dir: &str) -> Router {
                     serve(assets.as_deref(), &name, &h).await
                 },
             ),
-        )
+        );
+    (router, has_yacd)
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
+    // Plain HTTP on a LAN may omit Fetch Metadata. Require explicit HTML
+    // support even then, so curl's */* and API probes keep their response.
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            let media = parts.next().unwrap_or_default().trim();
+            media.eq_ignore_ascii_case("text/html")
+                && parts.all(|param| match param.split_once('=') {
+                    Some((key, value)) if key.trim().eq_ignore_ascii_case("q") => {
+                        value.trim().parse::<f32>().is_ok_and(|q| q > 0.0 && q <= 1.0)
+                    }
+                    _ => true,
+                })
+        })
+}
+
+pub(super) async fn redirect_browser(req: Request, next: Next) -> Response {
+    let h = req.headers();
+    if req.method() == Method::GET
+        && req.uri().path() == "/"
+        && req.uri().query().is_none()
+        && !h.contains_key(header::AUTHORIZATION)
+        && !h.contains_key(header::UPGRADE)
+        && h.get("sec-fetch-mode")
+            .is_none_or(|v| v.as_bytes() == b"navigate")
+        && h.get("sec-fetch-dest")
+            .is_none_or(|v| v.as_bytes() == b"document")
+        && accepts_html(h)
+    {
+        // Never reflect a Host, query string or secret in Location.
+        let mut response = Redirect::temporary("/ui/#/proxies").into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("Accept, Sec-Fetch-Mode, Sec-Fetch-Dest, Authorization"),
+        );
+        return response;
+    }
+    next.run(req).await
 }
 
 async fn serve(root: Option<&PathBuf>, name: &str, h: &HeaderMap) -> Response {

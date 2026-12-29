@@ -58,6 +58,6 @@ Invoke-PreviewGit diff --cached --stat
 & git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'sb-rust R2.7.4 fix1 - drain REALITY writes before closing SB-XHTTP'
+Invoke-PreviewGit commit -m 'sb-rust R2.7.5 - primary-first XMUX, adaptive FEC standby, TUN pacing, uplink selection and Yacd entry'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'

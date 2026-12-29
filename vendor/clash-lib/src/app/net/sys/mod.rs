@@ -44,6 +44,8 @@ pub(crate) mod netlink {
 
 #[cfg(any(target_os="linux",windows))]
 pub(crate) use platform::for_family;
+#[cfg(target_os="linux")]
+pub(crate) use platform::route_snapshot;
 pub use platform::{
     EventSource, carries_outbound, default_interface, route_interface,
 };

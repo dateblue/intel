@@ -16,9 +16,11 @@ public final class LinkFamilyTest {
         int v4=src("192.168.1.5"),v6=src("2409:abcd:1:2::1234");
         check(v4==1 && v6==2,"physical addresses");
         for(String literal:new String[]{"fe80::5","fd00::1","2001:db8::4","::1","127.0.0.1",
+                                       "2001:2::1","3fff:123::1","3ffe::1","2001:0::1","2002::1",
                                        "169.254.0.1","224.0.0.1","::","0.0.0.0"})
             check(src(literal)==0,"ignore "+literal);
         InetAddress a=InetAddress.getByName("2606:4700::1");
+        check(src("2001:470::1")==2 && src("2603:c024::1")==2,"native IPv6 sources");
         check(LinkFamily.source(a,64)==0 && LinkFamily.source(a,8)==0,"DAD incomplete");
 
         // A VPN ULA and the Wi-Fi link-local address must not turn IPv4 into dual-stack.

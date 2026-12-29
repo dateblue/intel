@@ -58,6 +58,11 @@
       }
       line('h3','本进程累计 · 全部节点')
       line('p','动态会话 / 加路失败', f.live_opened+' / '+f.attach_failed)
+      if (f.standby_ready !== undefined) {
+        line('p','辅助路预热成功 / 失败', f.standby_ready+' / '+f.standby_failed)
+        line('p','首块优先发送',f.cc_first_grants+' 次')
+        line('small','预热指两条辅助路完成确认。首块优先只统计降载时实际跳过等待的业务。')
+      }
       line('p','发送升档 / 退回单路', f.wide_tx+' / '+f.solo_tx)
       line('p','单路 / 分片发送', bytes(f.whole_bytes)+' / '+bytes(f.data_piece_bytes))
       line('p','XOR 片 / 按需补发',bytes(f.xor_piece_bytes)+' / '+bytes(f.repair_bytes))

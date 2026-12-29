@@ -75,6 +75,7 @@ struct Feedback {
     monitoring: bool,
     quality: Quality,
     modes: Vec<Weak<AtomicU8>>,
+    warm_at: Option<Instant>,
 }
 
 struct Group {
@@ -86,9 +87,11 @@ struct Group {
     budget: Arc<sb_h2::fec::Budget>,
     path: Arc<Mutex<quality::Path>>,
     activate: Arc<Notify>,
+    standby: Notify,
     auto: bool,
     // Last authenticated adaptive POST on this group. 0 unknown, 1 legacy,
-    // 2 negotiated a duplex side stream on the existing parity carrier.
+    // 2 negotiated a duplex side stream on the existing parity carrier,
+    // 3 supports authenticated standby and primary-first elastic flows.
     capability: AtomicU8,
     released: Mutex<Option<Instant>>,
 }
@@ -133,6 +136,7 @@ impl Group {
             path,
             budget: Default::default(),
             activate: Default::default(),
+            standby: Notify::new(),
             active: AtomicUsize::new(0),
             changed,
             auto,
@@ -201,11 +205,15 @@ impl Group {
     fn update(&self, header: Option<(usize, usize)>) -> (bool, u8) {
         let mut f = self.feedback.lock().unwrap();
         let now = Instant::now();
+        let mut bulk = false;
         for (i, lane) in self.lanes.iter().enumerate() {
             if let Ok(slot) = lane.try_lock()
                 && let Some(c) = slot.as_ref()
             {
                 f.quality.ping(i, c.conn.sample(), c.conn.stalled(), now);
+                if i == 0 {
+                    bulk = c.conn.bulk_active();
+                }
             }
         }
         if let Some((i, ms)) = header {
@@ -230,6 +238,18 @@ impl Group {
         }
         if decision.0 {
             self.activate.notify_waiters();
+        } else if bulk
+            && decision.1 != 2
+            && self.capability.load(Ordering::Acquire) == 3
+            && self.scope.epoch == quic_dial::epoch()
+        {
+            // Use the existing group monitor. Only a sustained transfer earns
+            // two standby dials, never an idle dashboard or a URL test.
+            let when = f.warm_at.get_or_insert(now + Duration::from_millis(400));
+            if now >= *when {
+                *when = now + Duration::from_secs(45);
+                self.standby.notify_one();
+            }
         }
         decision
     }
@@ -346,6 +366,7 @@ struct Lane {
     feedback: bool,
     elastic: bool,
     coordinated: bool,
+    standby: bool,
 }
 struct Extra {
     b: AnyStream,
@@ -402,6 +423,7 @@ impl Handler {
             feedback,
             elastic,
             coordinated,
+            standby,
         } = first;
         let budget = coordinated.then(|| slot.group.budget.clone());
         let io: AnyStream = if coded {
@@ -428,6 +450,9 @@ impl Handler {
             )
             .await?
         } else if elastic {
+            if standby {
+                slot.group.capability.store(3, Ordering::Release);
+            }
             let handler = Self::from_shared(self.opts.clone());
             let session = sess.clone();
             let resolver = resolver.clone();
@@ -436,7 +461,8 @@ impl Handler {
                 .flag
                 .clone()
                 .ok_or_else(|| io::Error::other("missing live state"))?;
-            let open = async move {
+            let state = mode.clone();
+            let open = move |ticket| async move {
                 check_epoch(stamp)?;
                 let Some(TransportLayer::Xhttp(x)) = handler.opts.transport.as_ref() else {
                     return Err(io::Error::other("live requires XHTTP"));
@@ -449,22 +475,67 @@ impl Handler {
                     stamp,
                     udp: false,
                 };
-                let (b, c, ctrl) = tokio::try_join!(
-                    handler.lane(d, &group, 1, false, false, true),
-                    handler.lane(d, &group, 2, false, false, true),
-                    handler.lane(d, &group, 2, false, true, true)
-                )?;
+                // Register the primary before waiting here. WIDE preempts any
+                // optional warm-up, including a slow auxiliary handshake.
+                let promote = async {
+                    loop {
+                        let signal = group.activate.notified();
+                        let bits = state.load(Ordering::Acquire);
+                        if bits & sb_h2::fec::WIDE != 0 && bits & 3 != 2 {
+                            return;
+                        }
+                        signal.await;
+                    }
+                };
+                let warm = async {
+                    loop {
+                        group.standby.notified().await;
+                        if !standby
+                            || check_epoch(stamp).is_err()
+                            || state.load(Ordering::Acquire) & 3 == 2
+                            || group.budget.congested()
+                            || !group.lanes[0].try_lock().is_ok_and(|slot| {
+                                slot.as_ref()
+                                    .is_some_and(|c| c.conn.bulk_active() && !c.conn.stalled())
+                            })
+                        {
+                            continue;
+                        }
+                        let probe = async |i| {
+                            // Optional probes are not evidence of data-path delay.
+                            let lane = handler.lane(d, &group, i, false, true, true).await?;
+                            if !lane.standby {
+                                return Err(io::Error::other("standby not negotiated"));
+                            }
+                            fec::standby(lane.io, ticket).await
+                        };
+                        let result = tokio::time::timeout(Duration::from_secs(5), async {
+                            tokio::try_join!(probe(1), probe(2))
+                        })
+                        .await;
+                        let ok = matches!(result, Ok(Ok(_)));
+                        sb_h2::fec::stats::standby(ok);
+                        if std::env::var_os("SB_TEST_TRACE").is_some() {
+                            eprintln!("SB-AUTO standby ready={ok} result={result:?}");
+                        }
+                    }
+                };
+                tokio::select! { biased; _ = promote => {}, _ = warm => unreachable!() }
                 check_epoch(stamp)?;
-                Ok([b.io, c.io, ctrl.io])
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let (b, c, ctrl) = tokio::try_join!(
+                        handler.lane(d, &group, 1, false, false, true),
+                        handler.lane(d, &group, 2, false, false, true),
+                        handler.lane(d, &group, 2, false, true, true)
+                    )?;
+                    check_epoch(stamp)?;
+                    Ok([b.io, c.io, ctrl.io])
+                })
+                .await?
             };
-            fec::elastic(
-                primary,
-                mode,
-                slot.group.activate.clone(),
-                slot,
-                budget,
-                Box::pin(open),
-            )
+            fec::elastic(primary, mode, slot, budget, move |ticket| {
+                Box::pin(open(ticket))
+            })
             .await?
         } else {
             Box::new(Tracked {
@@ -545,10 +616,15 @@ impl Handler {
                     .push(Arc::downgrade(&flag));
                 slot.flag = Some(flag);
             }
+            let cap = slot.group.capability.load(Ordering::Acquire);
+            let primary_first = share && (cap == 3 || cap == 0);
             if std::env::var_os("SB_TEST_TRACE").is_some() {
-                eprintln!("SB-AUTO lanes={} mode={mode}", if coded { 3 } else { 1 });
+                eprintln!(
+                    "SB-AUTO lanes={} mode={mode} primary_first={primary_first}",
+                    if coded { 3 } else { 1 }
+                );
             }
-            coded
+            coded && !primary_first
         } else {
             d.x.fec
         };
@@ -612,7 +688,9 @@ impl Handler {
                 let carrier = {
                     let mut slot = group.lanes[index].lock().await;
                     check_epoch(d.stamp)?;
-                    if let Some(c) = slot.as_ref().filter(|c| c.conn.reusable()) {
+                    if let Some(c) = slot.as_ref().filter(|c| {
+                        c.conn.reusable() && !(index == 0 && group.auto && c.conn.stalled())
+                    }) {
                         c.clone()
                     } else {
                         let started = Instant::now();
@@ -676,6 +754,10 @@ impl Handler {
                 }
             };
             let coordinated = h2.coordinated();
+            let standby = h2.standby();
+            if index == 0 && offer_live && !standby {
+                group.capability.store(1, Ordering::Release);
+            }
             let io: AnyStream = if vision {
                 let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;
                 sb_vision::client(h2, cert, &self.opts.uuid, &d.sess.destination, d.udp).await?
@@ -694,6 +776,7 @@ impl Handler {
                 feedback,
                 elastic,
                 coordinated,
+                standby,
             })
         })
     }

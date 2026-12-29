@@ -14,11 +14,20 @@ const SAMPLE: Duration = Duration::from_millis(48);
 const FRESH: Duration = Duration::from_millis(900);
 const HOLD: Duration = Duration::from_millis(550);
 const HEAD: usize = 96 * 1024;
+// A new flow may advance a small first write, but shares the allowance
+// with every sibling. Replenish from delivered bytes, never from new opens.
+pub(super) const FIRST: usize = 8 * 1024;
+const FIRST_POOL: usize = FIRST * 2;
 const MIN_RATE: u64 = 128 * 1024; // floor on this optional shaper, not a reservation
 const MAX_RATE: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Budget(Mutex<Model>);
+impl Budget {
+    pub fn congested(&self) -> bool {
+        self.0.lock().unwrap().congested(Instant::now())
+    }
+}
 
 struct Model {
     last: Option<Instant>,
@@ -33,6 +42,7 @@ struct Model {
     drain: Option<Instant>,
     clock: Option<Instant>,
     credit: usize,
+    first_credit: usize,
     last_data: Option<Instant>,
     traced_wait: bool,
 }
@@ -51,6 +61,7 @@ impl Default for Model {
             drain: None,
             clock: None,
             credit: HEAD,
+            first_credit: FIRST_POOL,
             last_data: None,
             traced_wait: false,
         }
@@ -83,12 +94,17 @@ impl Model {
             self.queue_high = false;
             self.clock = None;
             self.floor = None;
+            self.first_credit = FIRST_POOL;
             self.rising = 0;
             self.last = Some(now);
             // The first report may cover a long pre-activation interval.
             return;
         }
         self.last = Some(now);
+        self.first_credit = self
+            .first_credit
+            .saturating_add((n / 16).min(FIRST_POOL as u64) as usize)
+            .min(FIRST_POOL);
         let base = self.floor.get_or_insert((lag, now));
         if lag < base.0 || now.saturating_duration_since(base.1) > Duration::from_secs(15) {
             *base = (lag, now);
@@ -237,7 +253,15 @@ impl Flow {
         self.budget.0.lock().unwrap().pressure(Instant::now())
     }
     pub(super) fn congested(&self) -> bool {
-        self.budget.0.lock().unwrap().congested(Instant::now())
+        self.budget.congested()
+    }
+    pub(super) fn first_limit(&self) -> usize {
+        let m = self.budget.0.lock().unwrap();
+        if m.first_credit != 0 && m.pacing(Instant::now()) {
+            FIRST.min(m.first_credit)
+        } else {
+            super::STRIPE
+        }
     }
     pub(super) fn delivered(&self, total: u64) {
         let now = Instant::now();
@@ -314,7 +338,19 @@ impl Flow {
             } else {
                 n + HEADER
             };
-            let due = m.charge(now, bytes);
+            // Always charge the normal shared clock, including frame headers.
+            // No ledger holder waits on the model lock (see delivered).
+            let mut due = m.charge(now, bytes);
+            if due.is_some()
+                && n > 0
+                && n <= FIRST
+                && n <= m.first_credit
+                && self.ledger.lock().unwrap().sent == 0
+            {
+                m.first_credit -= n;
+                due = None;
+                stats::first_grant();
+            }
             (extra, due)
         };
         if wants && !extra {
@@ -340,6 +376,46 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn first_request_can_pass_bulk_but_reopens_cannot_reset_its_budget() {
+        let pool = Arc::new(Budget::default());
+        let t = Instant::now();
+        {
+            let mut m = pool.0.lock().unwrap();
+            m.pressure(t);
+            m.sampled_at = Some(t);
+            m.rate = 256 * 1024;
+            m.clock = Some(t + Duration::from_millis(400));
+        }
+        for wide in [false, true] {
+            let flow = Flow::new(pool.clone());
+            assert_eq!(flow.first_limit(), FIRST);
+            let before = pool.0.lock().unwrap().clock.unwrap();
+            let grant = flow.admit(FIRST, wide, true, true);
+            assert!(
+                !tokio::time::timeout(Duration::from_millis(50), grant)
+                    .await
+                    .unwrap()
+            );
+            assert!(pool.0.lock().unwrap().clock.unwrap() > before);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), flow.admit(1, wide, false, false))
+                    .await
+                    .is_err()
+            );
+        }
+        let third = Flow::new(pool.clone());
+        assert_eq!(third.first_limit(), super::super::STRIPE);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(5),
+                third.admit(1, false, false, false)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(pool.0.lock().unwrap().first_credit, 0);
+    }
     #[test]
     fn one_clock_per_bundle_and_no_fabricated_delivery() {
         let pool = Arc::new(Budget::default());

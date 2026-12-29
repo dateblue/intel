@@ -201,11 +201,14 @@ impl Runner for ApiRunner {
                 );
             }
 
+            let has_yacd;
             if let Some(external_ui) = controller_cfg
                 .external_ui
                 .filter(|path| !path.trim().is_empty())
             {
-                router = super::sb_ui::mount(router, &cwd, &external_ui);
+                (router, has_yacd) = super::sb_ui::mount(router, &cwd, &external_ui);
+            } else {
+                has_yacd = false;
             }
 
             // Create display strings before moving values
@@ -231,6 +234,7 @@ impl Runner for ApiRunner {
                     auth_secret,
                     cors_allow_origins,
                     origin_policy,
+                    has_yacd,
                 )
             });
             // Handle IPC listening

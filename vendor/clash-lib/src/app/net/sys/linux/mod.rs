@@ -6,7 +6,7 @@
 mod netlink_msg;
 
 #[cfg(target_os = "linux")]
-pub(crate) use imp::for_family;
+pub(crate) use imp::{for_family, route_snapshot};
 #[cfg(target_os = "linux")]
 pub use imp::{EventSource, carries_outbound, default_interface, route_interface};
 #[cfg(all(target_os = "linux", feature = "tun"))]
@@ -38,14 +38,21 @@ mod imp {
     }
 
     pub(crate) fn for_family(v6: bool) -> Option<OutboundInterface> {
+        route_snapshot(v6).ok().flatten()
+    }
+
+    // Distinguish a successful dump with no matching default from a failed
+    // OS query or a disappearing interface during handover.
+    pub(crate) fn route_snapshot(v6: bool) -> io::Result<Option<OutboundInterface>> {
         let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
         let dump = dump(msg::RTM_GETROUTE, family)
-            .inspect_err(|e| debug!("failed to read the routing table: {e}"))
-            .ok()?;
-        let index = msg::primary_interface_where(&dump, |index| {
+            .inspect_err(|e| debug!("failed to read the routing table: {e}"))?;
+        let Some(index) = msg::primary_interface_where(&dump, |index| {
             !crate::app::net::sys::is_receiving_tun(index)
-        })?;
+        }) else { return Ok(None) };
         find_interface(|iface| iface.index == index)
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     pub fn carries_outbound(_: &OutboundInterface) -> bool {

@@ -1,7 +1,7 @@
 //! Process totals. No destination, payload, user or ticket is recorded.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
-pub fn snapshot() -> [(&'static str, u64); 19] {
+static COUNTS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+pub fn snapshot() -> [(&'static str, u64); 22] {
     let keys = [
         "whole_bytes",
         "data_piece_bytes",
@@ -22,6 +22,9 @@ pub fn snapshot() -> [(&'static str, u64); 19] {
         "cc_paced",
         "cc_saved_parity",
         "cc_reports",
+        "standby_ready",
+        "standby_failed",
+        "cc_first_grants",
     ];
     std::array::from_fn(|i| (keys[i], COUNTS[i].load(Relaxed)))
 }
@@ -87,4 +90,10 @@ pub(super) fn suppressed(n: usize) {
 }
 pub(super) fn reported() {
     add(18, 1)
+}
+pub fn standby(ready: bool) {
+    add(if ready { 19 } else { 20 }, 1)
+}
+pub(super) fn first_grant() {
+    add(21, 1)
 }

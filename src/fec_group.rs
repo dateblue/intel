@@ -92,7 +92,7 @@ impl Groups {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.join_with(user, host, port, io, None).await
+        self.join_with(user, host, port, io, None, false).await
     }
     pub(super) async fn join_with<S>(
         &self,
@@ -101,6 +101,7 @@ impl Groups {
         port: u16,
         mut io: S,
         budgets: Option<Budgets>,
+        standby: bool,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -110,6 +111,10 @@ impl Groups {
             .await
             .context("SB-FEC lane header timeout")??;
         let token = header[..32].try_into().unwrap();
+        ensure!(
+            standby || header[32] != sb_h2::STANDBY_LANE,
+            "standby not negotiated"
+        );
         self.join_lane(
             (user, token),
             host,
@@ -136,8 +141,33 @@ impl Groups {
         budget: Option<Arc<Budget>>,
         deadline: Instant,
     ) -> Result<()> {
-        ensure!(index < self.count(), "invalid SB-FEC lane");
         ensure!(!host.is_empty() && port != 0, "invalid SB-FEC destination");
+        if index == usize::from(sb_h2::STANDBY_LANE) {
+            let entries = self.3.as_ref().context("standby requires elastic")?;
+            {
+                let guard = entries.lock().unwrap();
+                let g = guard.get(&key).context("unknown standby ticket")?;
+                ensure!(
+                    g.host == host && g.port == port && g.ready.is_some(),
+                    "invalid standby target or completed attachment"
+                );
+            }
+            // No target dial, payload, feedback slot or modification of the
+            // active group. Both sides close just this short-lived H2 POST.
+            let mut io = io;
+            timeout_at(deadline, async {
+                ack(&mut io).await?;
+                // Keep the receive side alive until the initiator has seen
+                // the ACK. Dropping it earlier can schedule an H2 reset.
+                if io.read(&mut [0; 1]).await? != 0 {
+                    return Err(std::io::Error::other("unexpected standby payload"));
+                }
+                io.shutdown().await
+            })
+            .await??;
+            return Ok(());
+        }
+        ensure!(index < self.count(), "invalid SB-FEC lane");
         if let Some(entries) = &self.3 {
             return elastic_join(entries, key, host, port, index, io, budget).await;
         }
@@ -373,6 +403,66 @@ mod tests {
 
     const USER: Uuid = Uuid::from_u128(1);
     const HOST: &str = "127.0.0.1";
+
+    #[tokio::test]
+    async fn standby_checks_the_live_ticket_and_reserves_no_attachment_slot() {
+        let groups = Groups::elastic();
+        let target = TcpListener::bind((HOST, 0)).await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let (mut client, primary) = pair(0).await;
+        let mut live = Box::pin(groups.join_with(USER, HOST.into(), port, primary, None, true));
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                r = &mut live => panic!("early end {r:?}"),
+                r = client.read_u8() => assert_eq!(r.unwrap(), 0xa7),
+            }
+        })
+        .await
+        .unwrap();
+        let (_target, _) = target.accept().await.unwrap();
+        for (user, name, negotiated) in [
+            (USER, HOST, false),
+            (Uuid::from_u128(2), HOST, true),
+            (USER, "other.test", true),
+        ] {
+            let (_c, io) = pair(sb_h2::STANDBY_LANE).await;
+            assert!(
+                groups
+                    .join_with(user, name.into(), port, io, None, negotiated)
+                    .await
+                    .is_err()
+            );
+        }
+        for _ in 0..2 {
+            let (mut c, io) = pair(sb_h2::STANDBY_LANE).await;
+            let server = groups.join_with(USER, HOST.into(), port, io, None, true);
+            let peer = async {
+                assert_eq!(c.read_u8().await.unwrap(), 0xa7);
+                c.shutdown().await.unwrap();
+                assert_eq!(c.read(&mut [0; 1]).await.unwrap(), 0);
+            };
+            let (result, ()) = tokio::join!(server, peer);
+            result.unwrap();
+        }
+        {
+            let map = groups.3.as_ref().unwrap().lock().unwrap();
+            let pending = map.get(&(USER, [42; 32])).unwrap();
+            assert!(pending.ready.is_some() && pending.lanes.iter().all(Option::is_none));
+        }
+        assert!(
+            timeout(Duration::from_millis(20), target.accept())
+                .await
+                .is_err()
+        );
+        drop(live);
+        let (_c, io) = pair(sb_h2::STANDBY_LANE).await;
+        assert!(
+            groups
+                .join_with(USER, HOST.into(), port, io, None, true)
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn elastic_unknown_ticket_or_bad_lane_cannot_dial() {

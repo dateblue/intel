@@ -53,6 +53,9 @@ fn explicit_policies_and_localhost_are_preserved() {
     }
     for mode in ["auto", "prefer_ipv6"] {
         assert_eq!(effective(mode, "LOCALHOST.", || true), mode);
+        assert_eq!(effective(mode, "api.localhost", || true), mode);
+        assert_eq!(effective(mode, "service.LOCAL.", || true), mode);
+        assert_eq!(effective(mode, "node.test", || true), "ipv4_only");
         assert_eq!(effective(mode, "example.test", || false), mode);
     }
 }

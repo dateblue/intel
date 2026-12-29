@@ -114,6 +114,16 @@ def run(exe):
                     ctl.delay = set(delay)
             lb.request(sock, 1, target.port)
             mux.roundtrip(sock, 16385)
+            # An elastic flow may finish its echo before the auxiliaries
+            # even return headers. Require traffic on both ahead of the
+            # next decision, without serializing the primary in production.
+            if lanes == 3 and delay:
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    with ctl.lock:
+                        if not ctl.delay:
+                            break
+                    time.sleep(.01)
             with ctl.lock:
                 assert not ctl.delay, ("missing downstream traffic", ctl.delay)
             expected.append(str(lanes))
@@ -143,9 +153,16 @@ def run(exe):
         assert len(target.accepted) == 2, "live promotion redialed the target"
         protected = open_flow(3)
         open_flow(3, delay=(0, 1, 2))
+        # The first echo no longer waits on delayed auxiliary headers.
+        # Exercise the existing flow until the newly returned measurements
+        # cause a real demotion before checking the next new session.
+        deadline = time.monotonic() + 4
+        while "SB-FEC live wide=false" not in trace() and time.monotonic() < deadline:
+            mux.roundtrip(warm, 101)
+            time.sleep(.02)
+        assert "SB-FEC live wide=false" in trace(), "shared queue did not demote original flow"
         open_flow(1)
         mux.roundtrip(warm, 32769)
-        assert "SB-FEC live wide=false" in trace(), "shared queue did not demote original flow"
         mux.roundtrip(protected, 32769)
         print("PASS auto promotion, XOR recovery, shared slowdown and live siblings", flush=True)
 

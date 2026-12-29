@@ -10,12 +10,65 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tokio::{sync::Notify, time::{Instant, sleep}};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep},
+};
 
 static UPLINK: Notify = Notify::const_new();
 
 pub(super) fn uplink_changed() {
     UPLINK.notify_waiters();
+}
+
+// A URL-test batch can open many streams at once. Share only a brief OS
+// snapshot, never a node's DNS result or a prior successful address family.
+#[cfg(any(target_os = "linux", windows))]
+fn physical_v4_only(stamp: u64, tun: &str) -> bool {
+    struct Sample {
+        epoch: u64,
+        tun: String,
+        at: Instant,
+        v4_only: bool,
+    }
+    static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+    let now = Instant::now();
+    {
+        let last = LAST.lock().unwrap();
+        if let Some(s) = last.as_ref()
+            && s.epoch == stamp
+            && s.tun == tun
+            && now.saturating_duration_since(s.at) < Duration::from_secs(1)
+        {
+            return s.v4_only;
+        }
+    }
+    #[cfg(windows)]
+    let v4_only = super::uplink::probe(crate::app::net::sys::is_receiving_tun);
+    #[cfg(target_os = "linux")]
+    let v4_only = {
+        use crate::app::net::sys::route_snapshot;
+        let (Ok(Some(four)), Ok(six)) = (route_snapshot(false), route_snapshot(true)) else {
+            return false;
+        };
+        if four.name.eq_ignore_ascii_case(tun)
+            || six
+                .as_ref()
+                .is_some_and(|i| i.name.eq_ignore_ascii_case(tun))
+        {
+            return false;
+        }
+        let v4 = four.addr_v4.map(|ip| (four.index, IpAddr::V4(ip)));
+        let v6 = six.and_then(|i| i.addr_v6.map(|ip| (i.index, IpAddr::V6(ip))));
+        super::uplink::only_v4(v4.into_iter().chain(v6), |_| false)
+    };
+    *LAST.lock().unwrap() = Some(Sample {
+        epoch: stamp,
+        tun: tun.into(),
+        at: now,
+        v4_only,
+    });
+    v4_only
 }
 
 // No task survives the dial. Register before checking the generation so a
@@ -58,7 +111,8 @@ impl DirectPeers {
     fn order(&self, ips: &mut [IpAddr], link: u64) -> Duration {
         let hint = self.0.lock().unwrap()[ips[0].is_ipv6() as usize];
         if let Some(h) = hint
-            && h.link == link && h.at.elapsed() < Duration::from_secs(120)
+            && h.link == link
+            && h.at.elapsed() < Duration::from_secs(120)
             && let Some(i) = ips.iter().position(|ip| *ip == h.ip)
         {
             ips[..=i].rotate_right(1);
@@ -72,7 +126,12 @@ impl DirectPeers {
         let mut hints = self.0.lock().unwrap();
         let hint = &mut hints[ip.is_ipv6() as usize];
         if hint.is_none_or(|old| old.link <= link) {
-            *hint = Some(Success { ip, link, at: Instant::now(), handshake });
+            *hint = Some(Success {
+                ip,
+                link,
+                at: Instant::now(),
+                handshake,
+            });
         }
     }
 }
@@ -155,9 +214,11 @@ where
 {
     let stamp = quic_dial::epoch();
     on_link(
-        &UPLINK, || stamp == quic_dial::epoch(),
+        &UPLINK,
+        || stamp == quic_dial::epoch(),
         dial_inner(resolver, tag, host, port, NodeDial::Xhttp(peers), connect),
-    ).await
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -196,21 +257,35 @@ where
     }
 
     let node = proxy_server_resolver(resolver);
-    let policy = node
-        .sb_plan()
-        .or_else(|| resolver.sb_plan())
-        .map(|p| p.node_strategy(tag))
-        .unwrap_or("auto");
-    // A virtual dual-stack TUN must not make an IPv4-only Windows uplink
-    // wait out the preferred QUIC handshake or a 60s IPv6 recheck. The
-    // snapshot is per dial, not cached with the node's DNS answer.
-    #[cfg(windows)]
-    let policy = super::win_family::effective(policy, host, || {
-        let v4_only = super::win_family::probe(crate::app::net::sys::is_receiving_tun);
-        if v4_only {
-            tracing::debug!("Windows node dial: IPv4 uplink, no public IPv6 source outside TUN");
+    let plan = node.sb_plan().or_else(|| resolver.sb_plan());
+    let policy = plan.map(|p| p.node_strategy(tag)).unwrap_or("auto");
+    let policy = super::uplink::effective(policy, host, || {
+        // Private/loopback node mappings need no public default route.
+        if plan
+            .and_then(|p| {
+                p.hosts
+                    .get(&host.trim_end_matches('.').to_ascii_lowercase())
+            })
+            .is_some_and(|ips| {
+                ips.iter()
+                    .any(|ip| ip.is_ipv6() && crate::app::dns::sb::private(*ip))
+            })
+        {
+            return false;
         }
-        v4_only
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            physical_v4_only(stamp, plan.map_or("", |p| p.tun_name.as_str()))
+        }
+        #[cfg(target_os = "android")]
+        {
+            plan.and_then(|p| p.events.as_ref())
+                .is_some_and(|rx| *rx.borrow() == 1)
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
+        {
+            false
+        }
     });
     let strict = matches!(policy, "ipv4_only" | "ipv6_only");
     // An OS resolver returns a complete address list in one lookup. The
@@ -232,12 +307,17 @@ where
                     .copied()
                     .filter(|ip| ip.is_ipv6() == v6)
                     .collect(),
-                // A stale interface mask (RA arrived after startup) or the
-                // application's DNS preference must not suppress node AAAA.
+                // Selection already excluded AAAA on a confirmed v4-only
+                // uplink. A stale start-up mask cannot block restored IPv6.
                 None => node.family_ips(host, v6, strict || v6).await?,
             };
-            if let NodeDial::Xhttp(peers) = kind && ips.len() > 1 {
-                ensure!(ips.iter().all(|ip| ip.is_ipv6() == v6), "unexpected DNS family");
+            if let NodeDial::Xhttp(peers) = kind
+                && ips.len() > 1
+            {
+                ensure!(
+                    ips.iter().all(|ip| ip.is_ipv6() == v6),
+                    "unexpected DNS family"
+                );
                 let mut unique = HashSet::new();
                 ips.retain(|ip| unique.insert(*ip));
                 if ips.len() > 1 {
@@ -245,7 +325,8 @@ where
                     let (ready, addr, elapsed) = stagger(ips, port, delay, |addr| async move {
                         current()?;
                         connect(addr).await
-                    }).await?;
+                    })
+                    .await?;
                     current()?;
                     peers.remember(addr.ip(), stamp, elapsed);
                     return Ok((ready, addr));
@@ -269,7 +350,10 @@ where
         && matches!(policy, "auto" | "prefer_ipv6");
     let budget = family_race::node_budget(windows_quic);
     let ready = if matches!(kind, NodeDial::Quic { refresh_v6: true }) {
-        ensure!(matches!(policy, "prefer_ipv6" | "ipv6_only" | "auto"), "IPv6 is not preferred");
+        ensure!(
+            matches!(policy, "prefer_ipv6" | "ipv6_only" | "auto"),
+            "IPv6 is not preferred"
+        );
         tokio::time::timeout(budget, attempt(true)).await??
     } else {
         family_race::with_budget(policy, budget, attempt).await?
@@ -322,7 +406,7 @@ mod tests {
         let [a, b, c] = v6();
         let race = family_race::sequential("prefer_ipv6", |family| {
             assert!(family, "speculative fallback to IPv4");
-            stagger(vec![a,b,c], 443, Duration::from_millis(5), |addr| {
+            stagger(vec![a, b, c], 443, Duration::from_millis(5), |addr| {
                 let n = active.fetch_add(1, SeqCst);
                 let lease = Active(&active);
                 async move {
@@ -336,7 +420,10 @@ mod tests {
                 }
             })
         });
-        let (stream, selected, _) = timeout(Duration::from_secs(1), race).await.unwrap().unwrap();
+        let (stream, selected, _) = timeout(Duration::from_secs(1), race)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stream, 123);
         assert_eq!(selected.ip(), c);
         assert_eq!(active.load(SeqCst), 0);
@@ -345,12 +432,20 @@ mod tests {
     #[tokio::test]
     async fn immediate_failure_advances_without_delay_and_success_stops() {
         let [a, b, c] = v6();
-        let race = stagger(vec![a,b,c], 443, Duration::from_secs(8), |addr| async move {
-            assert_ne!(addr.ip(), c, "unexpected extra handshake");
-            ensure!(addr.ip() == b, "first address failed");
-            Ok(())
-        });
-        let (_, selected, _) = timeout(Duration::from_secs(1), race).await.unwrap().unwrap();
+        let race = stagger(
+            vec![a, b, c],
+            443,
+            Duration::from_secs(8),
+            |addr| async move {
+                assert_ne!(addr.ip(), c, "unexpected extra handshake");
+                ensure!(addr.ip() == b, "first address failed");
+                Ok(())
+            },
+        );
+        let (_, selected, _) = timeout(Duration::from_secs(1), race)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(selected.ip(), b);
     }
 
@@ -372,7 +467,12 @@ mod tests {
             }
         });
         let task = on_link(&signals, || live.load(SeqCst), race);
-        assert!(timeout(Duration::from_secs(1), task).await.unwrap().is_err());
+        assert!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .is_err()
+        );
         assert!(!live.load(SeqCst));
         assert_eq!(active.load(SeqCst), 0);
     }

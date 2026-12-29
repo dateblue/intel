@@ -18,12 +18,19 @@ struct Path {
     cwnd: u32,
     mss: u32,
     rate: u64,
+    next: u64,
     srtt: Option<u32>,
     min: Option<u32>,
     state: CongestionState,
     limited: Option<u64>,
     blocked: bool,
     random: u32,
+}
+impl Path {
+    fn eligible(&self) -> u64 {
+        let lead = (2_000_000 * self.mss as u64 / self.rate.max(1)).clamp(1000, 10_000);
+        self.next.saturating_sub(lead)
+    }
 }
 impl Transport for Path {
     fn now_us(&self) -> u64 {
@@ -55,6 +62,14 @@ impl Transport for Path {
     }
     fn max_pacing_rate(&self) -> u64 {
         RATE_LIMIT
+    }
+    fn next_departure_us(&self) -> u64 {
+        self.now.max(self.eligible())
+    }
+    fn send_quantum(&self, _: Option<u32>) -> u32 {
+        // TUN coalesces sub-millisecond departures. Don't let a compressed
+        // local ACK train inflate BBR's minimum window without bound.
+        (self.rate / (1000 * u64::from(self.mss.max(1)))).clamp(1, 16) as u32
     }
     fn is_cwnd_limited(&self) -> bool {
         self.blocked
@@ -102,7 +117,7 @@ pub(crate) struct Bbr3 {
     losses: u32,
     ambiguous: usize,
     rewound: bool,
-    next: u64,
+    rto_progress: bool,
     active: bool,
 }
 
@@ -134,7 +149,7 @@ impl Bbr3 {
             losses: 0,
             ambiguous: 0,
             rewound: false,
-            next: 0,
+            rto_progress: false,
             active: false,
         }
     }
@@ -165,7 +180,8 @@ impl Bbr3 {
         // Karn: don't infer RTT/bandwidth from an ACK covering retransmits.
         self.rewound |= state == CongestionState::Loss;
         self.ambiguous = self.outstanding;
-        self.next = 0;
+        self.rto_progress = false;
+        self.path.next = 0;
     }
 }
 impl Controller for Bbr3 {
@@ -174,7 +190,7 @@ impl Controller for Bbr3 {
     }
     fn window(&self) -> usize {
         let p = &self.path;
-        if p.state == CongestionState::Loss {
+        if p.state == CongestionState::Loss && !self.rto_progress {
             // smoltcp rewinds its frontier on timeout. Allow the first
             // retransmission even when all original samples are occupied.
             return self.outstanding.min(p.mss as usize).max(1);
@@ -201,9 +217,7 @@ impl Controller for Bbr3 {
     }
     fn pace_at(&self, now: Instant) -> Option<Instant> {
         // A bounded send quantum absorbs sub-ms timer resolution on TUN.
-        let lead =
-            (1_000_000u64 * 2 * self.path.mss as u64 / self.path.rate.max(1)).clamp(1000, 10_000);
-        let depart = self.next.saturating_sub(lead);
+        let depart = self.path.eligible();
         (depart > us(now)).then(|| Instant::from_micros(depart.min(i64::MAX as u64) as i64))
     }
     fn on_data(&mut self, now: Instant, offset: usize, len: usize, mss: usize, more: bool) {
@@ -226,10 +240,7 @@ impl Controller for Bbr3 {
         }
         // Charge retransmissions too, without counting their bytes twice.
         let spacing = (len as u64 * 1_000_000).div_ceil(p.rate.max(1));
-        self.next = self
-            .next
-            .max(t.saturating_sub(1000))
-            .saturating_add(spacing);
+        p.next = p.next.max(t.saturating_sub(1000)).saturating_add(spacing);
         let end = offset.saturating_add(len);
         if end <= self.outstanding {
             return;
@@ -259,7 +270,14 @@ impl Controller for Bbr3 {
             limited: p.is_app_limited(),
         });
     }
-    fn on_ack(&mut self, now: Instant, len: usize, _flight: usize, _rtt: &RttEstimator) {
+    fn on_ack(&mut self, now: Instant, len: usize, _flight: usize, rtt: &RttEstimator) {
+        // smoltcp cancels ambiguous samples on retransmit. Only take a
+        // measured handshake RTT, never the initial RTO or a VPS RTT.
+        if !self.active && len == 0 && rtt.have_measurement && self.path.srtt.is_none() {
+            let sample = rtt.srtt.max(1).saturating_mul(1000);
+            self.path.srtt = Some(sample);
+            self.path.min = Some(sample);
+        }
         if len == 0 || self.outstanding == 0 {
             return;
         }
@@ -286,8 +304,12 @@ impl Controller for Bbr3 {
             count += 1;
         }
         self.path.now = t;
-        if self.path.state == CongestionState::Loss || self.ambiguous == 0 {
+        if self.ambiguous == 0 {
             self.change(CongestionState::Open)
+        } else if self.rewound {
+            // Partial progress allows bounded retransmission, not a new
+            // startup sample while the pre-RTO sequence space is unresolved.
+            self.rto_progress = true;
         }
         let Some(s) = last else { return };
         let p = &mut self.path;
@@ -327,7 +349,13 @@ impl Controller for Bbr3 {
             tx_in_flight: s.flight,
             lost: self.lost.saturating_sub(s.lost),
             is_app_limited: s.limited,
-            is_ack_delayed: count > 1,
+            // A cumulative ACK of a full train is not itself evidence of
+            // delayed ACK. Flag plausible tail delays on a small flight.
+            is_ack_delayed: prior <= 2
+                && p.inflight == 0
+                && rtt_us
+                    .zip(p.min)
+                    .is_some_and(|(r, base)| r > base.saturating_add(4_000)),
             ..Default::default()
         };
         self.model.update(p, &sample);

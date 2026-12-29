@@ -1,4 +1,4 @@
-//! Physical uplink check for a *new* Windows node handshake. The virtual
+//! Physical uplink check for a new node handshake. The virtual
 //! tunnel can have a working IPv6 route even on a strictly IPv4 network.
 //! Never infer loss of connectivity from a cached mask or a failed OS call.
 use std::net::{IpAddr, Ipv6Addr};
@@ -38,6 +38,7 @@ pub(crate) fn effective<'a>(policy: &'a str, host: &str, probe: impl FnOnce() ->
     if matches!(policy, "prefer_ipv6" | "auto")
         && !name.eq_ignore_ascii_case("localhost")
         && !name.to_ascii_lowercase().ends_with(".localhost")
+        && !name.to_ascii_lowercase().ends_with(".local")
         && probe()
     {
         "ipv4_only"
@@ -50,13 +51,46 @@ pub(crate) fn effective<'a>(policy: &'a str, host: &str, probe: impl FnOnce() ->
 pub(crate) fn probe(receiving_tun: impl Fn(u32) -> bool) -> bool {
     use windows::Win32::{
         NetworkManagement::IpHelper::{
-            FreeMibTable, GetIpInterfaceEntry, GetUnicastIpAddressTable, MIB_IPINTERFACE_ROW,
+            FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable,
+            MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
             MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
         },
         Networking::WinSock::{
             AF_INET, AF_INET6, AF_UNSPEC, IpDadStateDeprecated, IpDadStatePreferred,
         },
     };
+    struct Routes(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for Routes {
+        fn drop(&mut self) {
+            // SAFETY: owned successful GetIpForwardTable2 snapshot.
+            unsafe {
+                FreeMibTable(self.0.cast());
+            }
+        }
+    }
+    let mut routes = std::ptr::null_mut();
+    // SAFETY: the out pointer lives until the Routes guard assumes ownership.
+    if unsafe { GetIpForwardTable2(AF_UNSPEC, &mut routes) }.is_err() || routes.is_null() {
+        return false;
+    }
+    let guard = Routes(routes);
+    // SAFETY: the snapshot contains NumEntries rows and remains owned here.
+    let routes = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*guard.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*guard.0).NumEntries as usize,
+        )
+    };
+    let defaults: Vec<_> = routes
+        .iter()
+        .filter(|r| r.ValidLifetime != 0 && r.DestinationPrefix.PrefixLength == 0)
+        // SAFETY: si_family is the shared discriminator of SOCKADDR_INET.
+        .map(|r| {
+            (r.InterfaceIndex, unsafe {
+                r.DestinationPrefix.Prefix.si_family
+            })
+        })
+        .collect();
     struct Table(*mut MIB_UNICASTIPADDRESS_TABLE);
     impl Drop for Table {
         fn drop(&mut self) {
@@ -100,8 +134,12 @@ pub(crate) fn probe(receiving_tun: impl Fn(u32) -> bool) -> bool {
             {
                 return None;
             }
+            let family = if ip.is_ipv6() { AF_INET6 } else { AF_INET };
+            if !defaults.contains(&(row.InterfaceIndex, family)) {
+                return None;
+            }
             let mut iface = MIB_IPINTERFACE_ROW {
-                Family: if ip.is_ipv6() { AF_INET6 } else { AF_INET },
+                Family: family,
                 InterfaceIndex: row.InterfaceIndex,
                 ..Default::default()
             };

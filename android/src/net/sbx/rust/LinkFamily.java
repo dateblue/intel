@@ -16,7 +16,12 @@ final class LinkFamily {
         if (!(a instanceof Inet6Address)) return 0;
         byte[] b = a.getAddress();
         if ((b[0] & 0xe0) != 0x20) return 0;
-        if (b[0] == 0x20 && b[1] == 1 && b[2] == 13 && (b[3]&255) == 184) return 0;
+        // Keep the native public source test in sync with the desktop core.
+        int hi = ((b[0]&255)<<8) | (b[1]&255);
+        int lo = ((b[2]&255)<<8) | (b[3]&255);
+        if (hi == 0x2002 || hi == 0x3ffe || (hi == 0x3fff && lo <= 0x0fff)) return 0;
+        if (hi == 0x2001 && (lo == 0 || lo == 0xdb8 ||
+                (lo == 2 && b[4] == 0 && b[5] == 0))) return 0;
         return 2;
     }
     // A missing route for one family cannot erase a valid path for the other.

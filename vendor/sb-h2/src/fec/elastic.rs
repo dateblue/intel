@@ -99,6 +99,9 @@ where
         }
         let (r1, w1) = tokio::io::split(b);
         let (r2, w2) = tokio::io::split(c);
+        if std::env::var_os("SB_TEST_TRACE").is_some() {
+            eprintln!("SB-FEC elastic feedback attached");
+        }
         attached.store(true, Ordering::Release);
         let data = async {
             tokio::try_join!(

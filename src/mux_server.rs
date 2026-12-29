@@ -79,7 +79,10 @@ impl DirectProfile {
         let gap = h.contains_key(sb_h2::GAP_HEADER);
         let live = h.contains_key(sb_h2::ELASTIC_HEADER);
         let delivery = h.contains_key(sb_h2::BUDGET_HEADER);
+        let standby = h.contains_key(sb_h2::STANDBY_HEADER);
         if (delivery && !(live || gap))
+            || (standby && !live)
+            || !sb_h2::matches_standby(h, standby)
             || !sb_h2::matches_budget(h, delivery)
             || !sb_h2::matches_elastic(h, live)
             || (live && !(mux && auto && !fec && !gap && self.elastic.is_some()))
@@ -139,6 +142,12 @@ impl DirectProfile {
             h.insert(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
         }
         if mode == Repair::Elastic {
+            if req.headers().contains_key(sb_h2::STANDBY_HEADER) {
+                h.insert(
+                    sb_h2::STANDBY_HEADER,
+                    HeaderValue::from_static(sb_h2::STANDBY_MODE),
+                );
+            }
             h.insert(
                 sb_h2::ELASTIC_HEADER,
                 HeaderValue::from_static(sb_h2::ELASTIC_MODE),
@@ -156,7 +165,11 @@ impl DirectProfile {
             inner.decorate(h);
         }
         let tx = reply.send_response(res, false)?;
-        Ok((sb_h2::Stream::new(req.into_body(), tx, self.fast), mode))
+        let standby = mode == Repair::Elastic && req.headers().contains_key(sb_h2::STANDBY_HEADER);
+        Ok((
+            sb_h2::Stream::new(req.into_body(), tx, self.fast).with_standby(standby),
+            mode,
+        ))
     }
 
     async fn transfer(
@@ -413,6 +426,26 @@ mod tests {
         );
         assert_eq!(server.check(&r, true), bad);
     }
+    #[test]
+    fn standby_requires_an_exact_single_offer_on_an_elastic_stream() {
+        let server = profile(true, true);
+        let bad = Err(StatusCode::UPGRADE_REQUIRED);
+        let mut r = request(true, false, true);
+        let v = HeaderValue::from_static(sb_h2::STANDBY_MODE);
+        r.headers_mut().insert(sb_h2::STANDBY_HEADER, v.clone());
+        assert_eq!(server.check(&r, true), bad);
+        r.headers_mut().insert(
+            sb_h2::ELASTIC_HEADER,
+            HeaderValue::from_static(sb_h2::ELASTIC_MODE),
+        );
+        assert_eq!(server.check(&r, true), Ok(Repair::Elastic));
+        r.headers_mut().append(sb_h2::STANDBY_HEADER, v);
+        assert_eq!(server.check(&r, true), bad);
+        r.headers_mut()
+            .insert(sb_h2::STANDBY_HEADER, HeaderValue::from_static("unknown"));
+        assert_eq!(server.check(&r, true), bad);
+    }
+
     #[test]
     fn elastic_requires_mux_auto_and_one_exact_offer() {
         let server = profile(true, true);

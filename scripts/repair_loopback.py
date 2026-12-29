@@ -97,7 +97,9 @@ def repair(client_bin, server_bin, vision=False, compatible=False):
         assert len(link.accepted) == 3 and len(target.accepted) == 1
         if not compatible:
             assert not ctl.resumed.is_set()
-            assert 'SB-FEC feedback active' in auto.trace()
+            # With standby support, even a promoted business starts on a
+            # primary and attaches the same feedback path asynchronously.
+            assert 'SB-FEC elastic feedback attached' in auto.trace()
             assert 'SB-FEC gap filled' in auto.trace(), "sparse recovery was not exercised"
             ctl.release.set()
         else:
@@ -161,6 +163,11 @@ def saturated(exe, vision):
             ctl.delay = {0}
         second = st.enter_context(mux.connect(socks, echo, None))
         third = st.enter_context(mux.connect(socks, echo, None))
+        attached = "SB-FEC elastic feedback attached"
+        until = time.monotonic() + 5
+        while auto.trace().count(attached) < 3 and time.monotonic() < until:
+            time.sleep(.02)
+        assert auto.trace().count(attached) == 3, auto.trace()[-1000:]
         first.close()
         second.close()
         with echo.finished:
@@ -172,7 +179,11 @@ def saturated(exe, vision):
             for job in [pool.submit(mux.roundtrip, c, 247729) for c in conns]:
                 job.result(10)
         assert len(link.accepted) == 3 and len(echo.accepted) == 10
-        assert auto.trace().count("SB-FEC feedback active") == 8
+        until = time.monotonic() + 5
+        while auto.trace().count(attached) < 10 and time.monotonic() < until:
+            time.sleep(.02)
+        # Two retired siblings plus eight live protected streams.
+        assert auto.trace().count(attached) == 10, auto.trace()[-1000:]
         print("PASS 8 simultaneous auto flows, 16 parity-carrier streams, 3 TCP, Vision", vision, flush=True)
 
 

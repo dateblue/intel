@@ -355,13 +355,14 @@ async fn relay_vision(
     stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor, groups: Option<&Groups>, budgets: Option<fec_group::Budgets>,
 ) -> Result<()> {
     let stall = stream.stall_timeout();
+    let standby = stream.standby();
     let mut inner = acceptor.accept(stream).await?;
     let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
     if let Some(groups) = groups {
         ensure!(!udp, "SB-FEC requires TCP");
         inner.write_all(&[0, 0]).await?;
         inner.flush().await?;
-        return groups.join_with(user, host, port, inner.frame_server(*user.as_bytes()), budgets).await;
+        return groups.join_with(user, host, port, inner.frame_server(*user.as_bytes()), budgets, standby).await;
     }
     if udp {
         inner.write_all(&[0, 0]).await?;
@@ -382,7 +383,8 @@ async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>, groups: Option<&Gro
         ensure!(!udp, "SB-FEC requires TCP");
         io.write_all(&[0, 0]).await?;
         io.flush().await?;
-        return groups.join_with(user, host, port, io, budgets).await;
+        let standby = io.standby();
+        return groups.join_with(user, host, port, io, budgets, standby).await;
     }
     if !udp {
         let mut remote = timeout(sb_h2::DIAL, egress::tcp(&host, port)).await??;
