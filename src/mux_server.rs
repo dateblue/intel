@@ -80,7 +80,10 @@ impl DirectProfile {
         let live = h.contains_key(sb_h2::ELASTIC_HEADER);
         let delivery = h.contains_key(sb_h2::BUDGET_HEADER);
         let standby = h.contains_key(sb_h2::STANDBY_HEADER);
-        if (delivery && !(live || gap))
+        let timed = h.contains_key(sb_h2::TIMING_HEADER);
+        if (timed && !(live && delivery))
+            || !sb_h2::matches_timing(h, timed)
+            || (delivery && !(live || gap))
             || (standby && !live)
             || !sb_h2::matches_standby(h, standby)
             || !sb_h2::matches_budget(h, delivery)
@@ -137,6 +140,9 @@ impl DirectProfile {
                 sb_h2::BUDGET_HEADER,
                 HeaderValue::from_static(sb_h2::BUDGET_MODE),
             );
+        }
+        if req.headers().contains_key(sb_h2::TIMING_HEADER) {
+            h.insert(sb_h2::TIMING_HEADER, HeaderValue::from_static(sb_h2::TIMING_MODE));
         }
         if mode == Repair::Feedback {
             h.insert(sb_h2::GAP_HEADER, HeaderValue::from_static(sb_h2::GAP_MODE));
@@ -305,7 +311,7 @@ impl DirectProfile {
             .0
             .headers()
             .contains_key(sb_h2::BUDGET_HEADER)
-            .then(|| budgets.clone());
+            .then(|| budgets.for_post(post.0.headers().contains_key(sb_h2::TIMING_HEADER)));
         let (mut stream, mode) = self.start(post, true)?;
         if let Some(window) = upload {
             stream.track_mux_upload(window);
@@ -403,6 +409,23 @@ mod tests {
             r = r.header(sb_h2::AUTO_HEADER, sb_h2::AUTO_MODE);
         }
         r.body(()).unwrap()
+    }
+
+    #[test]
+    fn arrival_requires_elastic_delivery_and_single_exact_offer() {
+        let server = profile(true, true);
+        let mut r = request(true, false, true);
+        let bad = Err(StatusCode::UPGRADE_REQUIRED);
+        let v = HeaderValue::from_static(sb_h2::TIMING_MODE);
+        r.headers_mut().insert(sb_h2::TIMING_HEADER, v.clone());
+        r.headers_mut().insert(sb_h2::ELASTIC_HEADER, HeaderValue::from_static(sb_h2::ELASTIC_MODE));
+        assert_eq!(server.check(&r, true), bad);
+        r.headers_mut().insert(sb_h2::BUDGET_HEADER, HeaderValue::from_static(sb_h2::BUDGET_MODE));
+        assert_eq!(server.check(&r, true), Ok(Repair::Elastic));
+        r.headers_mut().append(sb_h2::TIMING_HEADER, v);
+        assert_eq!(server.check(&r, true), bad);
+        r.headers_mut().insert(sb_h2::TIMING_HEADER, HeaderValue::from_static("unknown"));
+        assert_eq!(server.check(&r, true), bad);
     }
 
     #[test]

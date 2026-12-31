@@ -65,6 +65,8 @@ pub struct DelayHistory {
 pub struct UrlHealth {
     alive: bool,
     history: VecDeque<DelayHistory>,
+    #[serde(skip)]
+    last_probe: u64,
 }
 
 fn push_delay(history: &mut VecDeque<DelayHistory>, delay: DelayHistory) {
@@ -76,6 +78,8 @@ fn push_delay(history: &mut VecDeque<DelayHistory>, delay: DelayHistory) {
 
 struct ProxyState {
     alive: bool,
+    last_probe: u64,
+    manual_probe: Option<Box<Probe>>,
     /// Tests against any URL.
     delay_history: VecDeque<DelayHistory>,
     url_health: hashlink::LruCache<String, UrlHealth>,
@@ -103,12 +107,105 @@ impl Default for ProxyState {
         Self {
             // Until a test fails.
             alive: true,
+            last_probe: 0,
+            manual_probe: None,
             delay_history: VecDeque::new(),
             url_health: hashlink::LruCache::new(MAX_TEST_URLS),
             consecutive_failures: 0,
             last_test_round: 0,
             rounds_since_test: 0,
             last_round_at: None,
+        }
+    }
+}
+
+// Allocate before waiting for permits. A delayed old check must never
+// overwrite a newer completed check, including across a provider refresh.
+static NEXT_PROBE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct Probe {
+    id: u64,
+    network: u64,
+    start: std::time::Instant,
+    stage: &'static str,
+    // Cumulative boundaries. A missing boundary means the stage failed
+    // or was never reached. No URL, socket address or error string is stored.
+    connected: Option<Duration>,
+    http_start: Option<Duration>,
+    total: Duration,
+    status: &'static str,
+}
+
+impl Probe {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            network: crate::proxy::utils::quic_dial::epoch(),
+            start: std::time::Instant::now(),
+            stage: "setup",
+            connected: None,
+            http_start: None,
+            total: Duration::ZERO,
+            status: "failed",
+        }
+    }
+
+    fn snapshot(&self, node: &str) -> serde_json::Value {
+        let connect = self.connected.unwrap_or(self.total);
+        let ready = self.http_start.unwrap_or(self.total);
+        serde_json::json!({
+            "node": node, "status": self.status, "stage": self.stage,
+            "connect_ms": connect.as_millis(),
+            "tls_ms": ready.saturating_sub(connect).as_millis(),
+            "http_ms": self.total.saturating_sub(ready).as_millis(),
+            "total_ms": self.total.as_millis(),
+            "age_s": self.start.elapsed().saturating_sub(self.total).as_secs(),
+        })
+    }
+}
+
+impl ProxyState {
+    fn record(
+        &mut self,
+        id: u64,
+        alive: bool,
+        automatic: bool,
+        test: Option<(&str, DelayHistory)>,
+    ) {
+        let newest = id > self.last_probe;
+        if newest {
+            self.last_probe = id;
+            self.alive = alive;
+            if alive {
+                self.consecutive_failures = 0;
+            } else if automatic {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            }
+        }
+        let Some((url, delay)) = test else {
+            return;
+        };
+        if newest {
+            push_delay(&mut self.delay_history, delay.clone());
+        }
+        // Different URLs have independent histories, even on the same node.
+        if let Some(by_url) = self.url_health.get_mut(url) {
+            if id > by_url.last_probe {
+                by_url.last_probe = id;
+                by_url.alive = alive;
+                push_delay(&mut by_url.history, delay);
+            }
+        } else if newest || self.url_health.len() < MAX_TEST_URLS {
+            let history = VecDeque::from([delay]);
+            self.url_health.insert(
+                url.to_owned(),
+                UrlHealth {
+                    alive,
+                    history,
+                    last_probe: id,
+                },
+            );
         }
     }
 }
@@ -516,6 +613,7 @@ impl ProxyHealth {
     }
 
     /// `test` is the URL and delay of the test that found `alive`.
+    #[cfg(test)]
     pub async fn report_alive(
         &self,
         proxy: &AnyOutboundHandler,
@@ -524,23 +622,37 @@ impl ProxyHealth {
     ) {
         let mut state = self.proxy_state.write().await;
         let mut entry = state.entry(proxy);
-        entry.alive = alive;
-        // Reset consecutive failures on success
-        if alive {
-            entry.consecutive_failures = 0;
-        }
-        if let Some((url, delay)) = test {
-            push_delay(&mut entry.delay_history, delay.clone());
-            if let Some(by_url) = entry.url_health.get_mut(url) {
-                by_url.alive = alive;
-                push_delay(&mut by_url.history, delay);
-            } else {
-                let history = VecDeque::from([delay]);
-                entry
-                    .url_health
-                    .insert(url.to_owned(), UrlHealth { alive, history });
+        entry.record(
+            NEXT_PROBE.fetch_add(1, Ordering::Relaxed),
+            alive,
+            false,
+            test,
+        );
+    }
+
+    pub(crate) async fn manual_probes(&self) -> serde_json::Value {
+        let network = crate::proxy::utils::quic_dial::epoch();
+        let state = self.proxy_state.read().await;
+        let mut rows = std::collections::BTreeMap::new();
+        for (proxy, shared) in state.0.values() {
+            let entry = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(sample) = &entry.manual_probe
+                && sample.network == network
+                && let Some(proxy) = proxy.upgrade()
+            {
+                rows.insert(sample.id, (proxy, sample.clone()));
+                if rows.len() > 64 {
+                    rows.pop_first();
+                }
             }
         }
+        drop(state);
+        serde_json::Value::Array(
+            rows.into_values()
+                .rev()
+                .map(|(proxy, sample)| sample.snapshot(proxy.name()))
+                .collect(),
+        )
     }
 
     #[cfg(test)]
@@ -610,6 +722,7 @@ impl ProxyHealth {
         max_age: Duration,
         force: bool,
     ) -> UrlTestResult {
+        let id = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
         let queued = std::time::Instant::now();
         let semaphore = if force {
             &self.manual_semaphore
@@ -633,15 +746,9 @@ impl ProxyHealth {
         self.url_tests
             .work(key.clone(), || async move {
                 let result = self
-                    .run_url_test(&outbound, &key.1, key.2)
+                    .run_url_test(&outbound, &key.1, key.2, id, force)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()));
-                if result.is_err() && !force {
-                    let mut state = self.proxy_state.write().await;
-                    let mut entry = state.entry(&outbound);
-                    entry.consecutive_failures =
-                        entry.consecutive_failures.saturating_add(1);
-                }
                 let mut finished = self
                     .finished_url_tests
                     .lock()
@@ -664,13 +771,16 @@ impl ProxyHealth {
         outbound: &AnyOutboundHandler,
         url: &str,
         timeout: Duration,
+        id: u64,
+        manual: bool,
     ) -> std::io::Result<(Duration, Duration)> {
         trace!("started");
+        let mut sample = Probe::new(id);
         let name = outbound.name();
         let deadline = tokio::time::Instant::now() + timeout;
 
         let dns_resolver = self.dns_resolver.clone();
-        let tester = async move {
+        let tester = async {
             let uri = url
                 .parse::<http::Uri>()
                 .map_err(|e| new_io_error(format!("invalid url: {url}: {e}")))?;
@@ -699,6 +809,7 @@ impl ProxyHealth {
                 ..Default::default()
             };
 
+            sample.stage = "connect";
             let (stream, connect_delay) = tokio::time::timeout_at(
                 deadline,
                 crate::proxy::utils::family_race::TEST_DEADLINE.scope(
@@ -726,6 +837,7 @@ impl ProxyHealth {
                 }
             };
 
+            sample.connected = Some(sample.start.elapsed());
             let unified = self.unified_delay.load(Ordering::Relaxed);
             let request = || {
                 let target = uri.path_and_query().map_or("/", |p| p.as_str());
@@ -749,6 +861,7 @@ impl ProxyHealth {
             let stream: AnyStream = match uri.scheme_str() {
                 Some("http") => stream,
                 Some("https") => {
+                    sample.stage = "tls";
                     let mut tls_config = rustls::ClientConfig::builder()
                         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                         .with_no_client_auth();
@@ -779,6 +892,12 @@ impl ProxyHealth {
                 }
             };
 
+            sample.http_start = if tls_handshake_delay.is_some() {
+                Some(sample.start.elapsed())
+            } else {
+                sample.connected
+            };
+            sample.stage = "http";
             let (mut sender, conn) = tokio::time::timeout_at(
                 deadline,
                 hyper::client::conn::http1::handshake(TokioIo::new(stream)),
@@ -834,21 +953,24 @@ impl ProxyHealth {
 
         let result = tester.await;
 
-        self.report_alive(
-            outbound,
-            result.is_ok(),
-            Some((
-                url,
-                DelayHistory {
-                    time: Utc::now(),
-                    delay: result
-                        .as_ref()
-                        .map(|(actual, _)| *actual)
-                        .unwrap_or_default(),
-                },
-            )),
-        )
-        .await;
+        sample.total = sample.start.elapsed();
+        if result.is_ok() {
+            sample.status = "ok";
+        } else if sample.total >= timeout
+            || result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            sample.status = "timeout";
+        }
+        let history = DelayHistory {
+            time: Utc::now(),
+            delay: result.as_ref().map(|(actual, _)| *actual).unwrap_or_default(),
+        };
+        let mut state = self.proxy_state.write().await;
+        let mut entry = state.entry(outbound);
+        entry.record(id, result.is_ok(), !manual, Some((url, history)));
+        if manual && entry.manual_probe.as_ref().is_none_or(|last| last.id < id) {
+            entry.manual_probe = Some(Box::new(sample));
+        }
 
         result
     }

@@ -11,6 +11,7 @@ use std::{
 };
 mod adaptive;
 mod budget;
+mod timing;
 pub use budget::Budget;
 mod elastic;
 pub mod stats;
@@ -122,6 +123,7 @@ async fn split_input<R: AsyncRead + Unpin>(
     loop {
         let n = app.read(&mut data).await?;
         publish(&tx, seq, &data[..n]).await?;
+        stats::submitted(n);
         if n == 0 {
             return Ok(());
         }
@@ -359,7 +361,8 @@ async fn assemble<W: AsyncWrite + Unpin>(
             next = advance(next)?;
             if let Some(c) = rescue.as_mut() {
                 c.progress(next, true);
-                c.delivery(p.len);
+                stats::received(p.len);
+                c.delivery(p.len, p.arrived);
             }
             continue;
         }
@@ -421,13 +424,14 @@ async fn assemble<W: AsyncWrite + Unpin>(
         if missing != 2 {
             stats::reconstructed(len);
         }
+        stats::received(len);
         feedback.delivered(missing, next, len);
         stripe_deadline = None;
         gap_at = None;
         next = advance(next)?;
         if let Some(ctrl) = rescue.as_mut() {
             ctrl.progress(next, missing == 2);
-            ctrl.delivery(len);
+            ctrl.delivery(len, p.arrived.max(other.arrived));
         }
     }
 }

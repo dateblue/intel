@@ -275,13 +275,24 @@ impl Redirect {
             .find(|p| Path::new(p).is_file())
             .ok_or_else(|| io::Error::other("lan_dns_redirect needs the nft executable"))?;
         let table = format!("sb_rust_dns_{}", uuid::Uuid::new_v4().simple());
-        let reply = mark.map(|m| ReplyRoute::new(&self.device, m)).transpose()?;
+        let mut reply = mark.map(|m| {
+            ReplyRoute::new(&self.device, m)?.with_lan(&self.interface, self.source)
+        }).transpose()?;
         let mut rules = self.create(&table);
         if let Some(r) = &reply {
             rules.push_str(&r.create);
         }
         // One transaction. If either policy fails, the TUN runner rolls back.
-        execute(nft, &rules)?;
+        if let Err(error) = execute(nft, &rules) {
+            // Some minimal Wrt kernels omit conntrack mark support. A failed
+            // atomic transaction has installed nothing. Preserve the old
+            // OUTPUT and DNS policy when only this extra match is unavailable.
+            let Some(m) = mark else { return Err(error) };
+            let prior = ReplyRoute::new(&self.device, m)?;
+            execute(nft, &(self.create(&table) + &prior.create))?;
+            eprintln!("auto_redirect forwarded TCP replies unavailable: {error}");
+            reply = Some(prior);
+        }
         let lease = Arc::new(Lease { nft, table, reply });
         if let Some(r) = &lease.reply {
             eprintln!("auto_redirect local replies active: {} -> main, mark {:#x}, table inet {}",

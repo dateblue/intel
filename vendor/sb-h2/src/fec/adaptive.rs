@@ -178,17 +178,30 @@ impl Policy {
             {
                 let conserve = self.hint() == CONSERVE;
                 if conserve && !self.notified_conserve {
-                    flow.pressure();
+                    flow.hinted_pressure();
                 }
                 self.notified_conserve = conserve;
             }
             if let Some(link) = &self.attached {
-                let now_wide = n != 0
-                    && link.load(Ordering::Acquire)
-                    && self
-                        .mode
-                        .as_ref()
-                        .is_some_and(|m| super::elastic::wide(m.load(Ordering::Acquire)));
+                let now_wide =
+                    n != 0
+                        && link.load(Ordering::Acquire)
+                        && self.mode.as_ref().is_some_and(|m| {
+                            let bits = m.load(Ordering::Acquire);
+                            // PROFILE carries round-trip evidence. A delayed feedback
+                            // path alone cannot invalidate two healthy data lanes.
+                            // Never attach or promote on this exception. A local
+                            // bottleneck still wins, and CONSERVE still cuts parity.
+                            super::elastic::wide(bits)
+                                || (wide
+                                    && bits & 3 == CONSERVE
+                                    && self.repairs.as_ref().and_then(|r| r.flow()).is_some_and(
+                                        |flow| flow.reverse_only() && !flow.congested(),
+                                    )
+                                    && self
+                                        .conserve_until
+                                        .is_none_or(|until| Instant::now() >= until))
+                        });
                 if wide != now_wide && n != 0 {
                     wide = now_wide;
                     self.last = None;
@@ -225,6 +238,7 @@ impl Policy {
                     if n == 0 {
                         return Ok(());
                     }
+                    super::stats::submitted(n);
                     seq = advance(seq)?;
                     continue;
                 }
@@ -238,7 +252,7 @@ impl Policy {
             let full = std::array::from_fn(|i| tx[i].capacity() == 0);
             let mut plan = self.protection(now, full, seq, n);
             if let Some(flow) = self.repairs.as_ref().and_then(|r| r.flow()) {
-                let protect = self.hint() == PROTECT || self.isolate_until.is_some_and(|t| t > now);
+                let protect = self.repairs.as_ref().is_some_and(|r| r.proven(now));
                 let wants = plan == Protection::Full;
                 if !flow.admit(n, true, protect, wants).await && wants {
                     plan = Protection::Pair;
@@ -264,8 +278,12 @@ impl Policy {
                 }
             }
             self.last = Some(sent);
-            if systematic && let Some(r) = &self.repairs {
-                r.save(seq, &data[..n]);
+            if let Some(r) = &self.repairs {
+                if systematic {
+                    r.save(seq, &data[..n]);
+                } else {
+                    r.sent(seq);
+                }
             }
             if systematic && plan == Protection::PairWithTail && !self.conserve(sent) {
                 if spare.is_empty() {
@@ -274,6 +292,7 @@ impl Policy {
                 std::mem::swap(&mut data, &mut spare);
                 tail = Some((seq, n));
             }
+            super::stats::submitted(n);
             seq = advance(seq)?;
         }
     }
@@ -362,7 +381,7 @@ impl Feedback {
         {
             mode.fetch_or(LATE_REPAIR, Ordering::AcqRel);
             self.confirmed = Some(seq);
-            super::stats::early();
+            super::stats::early(len);
             if std::env::var_os("SB_TEST_TRACE").is_some() {
                 eprintln!("SB-FEC auto verified late piece");
             }

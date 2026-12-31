@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Lane {
     serial: usize,
+    serving: bool,
+    first_slow: Option<Instant>,
     last_bad: Option<Instant>,
     stalled: bool,
 }
@@ -66,6 +68,13 @@ impl Quality {
         now: Instant,
     ) {
         let l = &mut self.lanes[lane];
+        // A standby-only POST is not a second congested business lane.
+        // Consume its serial so a delayed warm-up PONG cannot be re-used
+        // on the first real header, even after the socket has gone idle.
+        if lane != 0 && !l.serving {
+            l.serial = serial;
+            return;
+        }
         let new_stall = stalled && !l.stalled;
         l.stalled = stalled;
         if new_stall {
@@ -77,6 +86,7 @@ impl Quality {
     }
 
     pub(super) fn observe(&mut self, lane: usize, ms: usize, now: Instant) {
+        self.lanes[lane].serving = true;
         let ms = ms.clamp(1, 60000);
         let Some((base, at)) = self.baseline else {
             self.baseline = Some((ms, now));
@@ -87,7 +97,27 @@ impl Quality {
             return;
         }
         if ms > (2 * base + 50).max(100) {
-            self.bad(lane, ms > (4 * base + 100).max(300), now);
+            let severe = ms > (4 * base + 100).max(300);
+            // Multiple concurrent POSTs can all wait on the same scheduling
+            // turn. Require a second distinct interval for a modest side
+            // delay before it can suppress the entire path for 15 seconds.
+            if lane != 0 && !severe {
+                let first = &mut self.lanes[lane].first_slow;
+                if first.is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(2))
+                {
+                    *first = Some(now);
+                    return;
+                }
+                if first
+                    .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(80))
+                {
+                    return;
+                }
+            }
+            self.lanes[lane].first_slow = None;
+            self.bad(lane, severe, now);
+        } else {
+            self.lanes[lane].first_slow = None;
         }
     }
 
@@ -198,6 +228,22 @@ mod tests {
         assert!(!q.impaired(t + Duration::from_secs(16)));
         assert_eq!(q.decision(t + Duration::from_secs(16)), (false, 0));
     }
+    #[test]
+    fn cold_probe_and_a_scheduler_burst_are_not_shared_pressure() {
+        let t = Instant::now();
+        let mut q = Quality::default();
+        q.observe(0, 10, t);
+        q.ping(1, (1, 540), true, t);
+        q.observe(0, 550, t);
+        q.observe(1, 140, t);
+        q.ping(1, (1, 540), false, t);
+        q.observe(1, 139, t + Duration::from_millis(2));
+        assert_eq!(q.decision(t), (true, 0));
+        let later = t + Duration::from_millis(100);
+        q.ping(1, (2, 145), false, later);
+        assert_eq!(q.decision(later), (false, 2));
+    }
+
     #[test]
     fn high_rtt_alone_is_not_a_stall() {
         let t = Instant::now();

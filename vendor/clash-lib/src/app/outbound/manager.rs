@@ -327,6 +327,10 @@ impl OutboundManager {
         self.proxy_health.stop();
     }
 
+    pub(crate) async fn manual_probes(&self) -> serde_json::Value {
+        self.proxy_health.manual_probes().await
+    }
+
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
         &self.proxy_health.unified_delay
     }

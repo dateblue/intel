@@ -76,9 +76,9 @@ def names():
             if line.startswith("table inet sb_rust_reply_")]
 
 
-def counter():
+def counter(chain="local_reply"):
     table, = names()
-    rules = run("nft", "list", "chain", "inet", table, "local_reply")
+    rules = run("nft", "list", "chain", "inet", table, chain)
     hit = re.search(r"counter packets (\d+)", rules)
     assert hit, rules
     return int(hit[1])
@@ -105,6 +105,61 @@ def check(into, index):
             s.bind((h, 0))
             s.sendto(b"original", (src, 42055))
         assert counter() == before, "host-originated packet marked as a reply"
+
+
+def forward_peer():
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.settimeout(8)
+        server.bind(("192.168.10.1", 38881))
+        server.listen()
+        print("ready", flush=True)
+        conn, addr = server.accept()
+        with conn:
+            conn.settimeout(5)
+            assert addr[0] == "192.0.2.22"
+            with conn.makefile("rb") as f:
+                assert f.read() == MESSAGE
+            conn.sendall(PAYLOAD)
+
+
+def check_forward(lan):
+    # Third isolated namespace as the external initiator. Only the TCP
+    # reply from the actual DNAT backend may hit the new counter.
+    wan = sp.Popen(["unshare", "--net", "sleep", "45"])
+    try:
+        pid = str(wan.pid)
+        for _ in range(150):
+            if os.stat("/proc/"+pid+"/ns/net").st_ino != os.stat("/proc/self/ns/net").st_ino:
+                break
+            time.sleep(.02)
+        else:
+            raise RuntimeError("missing external namespace")
+        into = ("nsenter", "-t", pid, "-n", "--")
+        run("ip", "link", "add", "wan-test", "type", "veth", "peer", "name", "outside")
+        run("ip", "link", "set", "outside", "netns", pid)
+        for ns, dev, addr in [((), "wan-test", "192.0.2.21/30"), (into, "outside", "192.0.2.22/30")]:
+            run(*ns, "ip", "link", "set", dev, "up")
+            run(*ns, "ip", "addr", "add", addr, "dev", dev)
+        run(*lan, "ip", "route", "add", "192.0.2.20/30", "via", HOSTS[0])
+        run("nft", "add", "table", "ip", "test_fwd")
+        run("nft", "add", "chain", "ip", "test_fwd", "pre",
+            "{ type nat hook prerouting priority -100; policy accept; }")
+        run("nft", "add", "rule", "ip", "test_fwd", "pre", "iifname", '"wan-test"',
+            "tcp", "dport", "38881", "dnat", "to", "192.168.10.1")
+        before = counter("lan_reply")
+        with sp.Popen([*lan, sys.executable, "-B", str(SCRIPT), "backend"],
+                      stdout=sp.PIPE, text=True) as backend:
+            assert backend.stdout.readline().strip() == "ready"
+            run(*into, sys.executable, "-B", SCRIPT, "client", "tcp",
+                "192.0.2.22", "192.0.2.21", "38881")
+            assert backend.wait(timeout=9) == 0
+        assert counter("lan_reply") > before, "forwarded TCP reply did not match"
+        run("nft", "delete", "table", "ip", "test_fwd")
+        run(*lan, "ip", "route", "del", "192.0.2.20/30")
+        print("PASS tracked TCP port-forward reply from the configured LAN")
+    finally:
+        stop(wan)
 
 
 def test(exe, work):
@@ -156,6 +211,8 @@ def test(exe, work):
                 time.sleep(.05)
             assert len(names()) == len(tables()) == 1
             check(into, 0)
+            assert counter("lan_reply") == 0
+            check_forward(into)
             # Remove only this program's return table. DNS must survive,
             # and the lease must restore the missing table by itself.
             original = names()
@@ -181,6 +238,8 @@ def test(exe, work):
 if __name__ == "__main__":
     if sys.argv[1] == "client":
         remote(*sys.argv[2:])
+    elif sys.argv[1] == "backend":
+        forward_peer()
     else:
         with tempfile.TemporaryDirectory() as tmp:
             test(Path(sys.argv[1]).resolve(), Path(tmp))

@@ -2814,7 +2814,9 @@ impl<'a> Socket<'a> {
         if data_mss != 0 && !repr.payload.is_empty() {
             let offset = repr.seq_number - self.local_seq_no;
             self.congestion_controller.inner_mut().on_data(cx.now(), offset, repr.payload.len(),
-                data_mss, offset + repr.payload.len() < self.tx_buffer.len());
+                // A completely full ring can block a producer. Draining its last
+                // byte alone is insufficient evidence of an application pause.
+                data_mss, self.tx_buffer.is_full() || offset + repr.payload.len() < self.tx_buffer.len());
         }
         // We've sent a packet successfully, so we can update the internal state now.
         // Use max() so a fast-retransmit segment (whose seq_number is local_seq_no, well

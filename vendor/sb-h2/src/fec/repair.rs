@@ -29,6 +29,13 @@ const XOR: u8 = 4;
 const STEADY: u8 = 5;
 const PROFILE: u8 = 6;
 const DELIVERED: u8 = 7;
+// Fixed extension negotiated only on the primary elastic POST. Older peers
+// receive the exact 12-byte v1 report. A valid report never requests data.
+const ARRIVAL: u8 = 8;
+const TIMED: usize = HEADER + 8;
+fn bytes_of(h: &[u8; TIMED]) -> &[u8] {
+    if h[1] == ARRIVAL { h } else { &h[..HEADER] }
+}
 const PROBE_LIMIT: usize = 2;
 const AHEAD: usize = 192 * 1024;
 const FAILED_PROBE: Duration = Duration::from_millis(350);
@@ -39,9 +46,14 @@ struct Saved {
     at: Instant,
     bytes: Vec<u8>,
     _permit: SemaphorePermit<'static>,
+    _group: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 #[derive(Default)]
 struct History {
+    memory: Option<Arc<Semaphore>>,
+    last_saved: Option<u64>,
+    proven: Option<Instant>,
+    quiet: Option<Instant>,
     frames: VecDeque<Saved>,
     highest: Option<u64>,
     boost: Option<Instant>,
@@ -75,6 +87,9 @@ impl History {
         }
         let n = HEADER + data.len().div_ceil(2);
         if let Ok(permit) = BUDGET.try_acquire_many(n as u32) {
+            let Some(group) = reserve(self.memory.as_ref(), n) else {
+                return;
+            };
             let mut bytes = encode_lane(seq, data, 2);
             bytes[..2].copy_from_slice(&[b'G', XOR]);
             self.frames.push_back(Saved {
@@ -82,19 +97,24 @@ impl History {
                 at: now,
                 bytes,
                 _permit: permit,
+                _group: group,
             });
         }
     }
     fn request(&mut self, kind: u8, seq: u64, now: Instant) -> Vec<Saved> {
         if kind == COOL {
+            self.quiet = None;
             self.credit = 0;
             self.scored_at = Some(now);
             self.cool = Some(now + BACKOFF);
+            self.proven = None;
             self.boost = None;
             return Vec::new();
         }
         if kind == STEADY {
             self.credit = self.credit.saturating_sub(1);
+            self.proven = None;
+            self.quiet = Some(now + FAILED_PROBE);
             self.scored_at = Some(now);
             // Clear the temporary boost only. A simultaneous multi-lane
             // slowdown remains authoritative until its own cooldown ends.
@@ -105,6 +125,12 @@ impl History {
             return Vec::new();
         }
         if kind == SAVED {
+            if self.last_saved.is_some_and(|last| seq <= last) {
+                return Vec::new();
+            }
+            self.last_saved = Some(seq);
+            self.proven = Some(now + BOOST);
+            self.quiet = None;
             if self
                 .scored_at
                 .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(4))
@@ -134,9 +160,10 @@ impl History {
         // not an isolated loss. Send a small probe first. A confirmed repair
         // can still request a normal burst, but a stale ask cannot flood
         // the same queue with a whole window of redundant data.
-        let far = self.frames.iter().map(|p| p.bytes.len()).sum::<usize>() > AHEAD
+        let far = live(self.quiet, now)
+            || self.frames.iter().map(|p| p.bytes.len()).sum::<usize>() > AHEAD
             || now.saturating_duration_since(self.frames[0].at) > Duration::from_millis(180);
-        let limit = if far && !live(self.boost, now) {
+        let limit = if far && !live(self.proven, now) {
             PROBE_LIMIT
         } else {
             self.boost = Some(now + BOOST);
@@ -170,12 +197,29 @@ pub(super) struct Solo {
     pub(super) data: bytes::Bytes,
     at: Instant,
     _permit: SemaphorePermit<'static>,
+    _group: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 static SOLO_BUDGET: Semaphore = Semaphore::const_new(16 * 1024 * 1024);
 #[derive(Default)]
 struct Suffix {
     frames: VecDeque<Solo>,
     bytes: usize,
+}
+// None means the local pool is full. Keep global limits even without XMUX.
+fn reserve(
+    pool: Option<&Arc<Semaphore>>,
+    n: usize,
+) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+    match pool {
+        None => Some(None),
+        Some(pool) => match pool.clone().try_acquire_many_owned(n as u32) {
+            Ok(p) => Some(Some(p)),
+            Err(_) => {
+                super::stats::cache_full();
+                None
+            }
+        },
+    }
 }
 struct Shared {
     flow: Option<super::budget::Flow>,
@@ -209,12 +253,17 @@ impl Handle {
             s.bytes -= old.data.len();
         }
         if let Ok(permit) = SOLO_BUDGET.try_acquire_many(data.len() as u32) {
+            let memory = self.flow().map(|flow| flow.memory());
+            let Some(group) = reserve(memory.as_ref(), data.len()) else {
+                return;
+            };
             s.bytes += data.len();
             s.frames.push_back(Solo {
                 seq,
                 data,
                 at: now,
                 _permit: permit,
+                _group: group,
             });
         }
     }
@@ -236,6 +285,9 @@ impl Handle {
     }
     pub(super) fn interval(&self, now: Instant) -> u64 {
         let h = self.0.history.lock().unwrap();
+        if live(h.quiet, now) && h.credit == 0 {
+            return 64;
+        }
         if h.scored_at
             .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(4))
         {
@@ -252,6 +304,15 @@ impl Handle {
         } else {
             0
         }
+    }
+    // Only a verified early arrival can lift the ordinary group credit cap.
+    // A slow ping, another stream's recovery and a mere ASK are not proof.
+    pub(super) fn proven(&self, now: Instant) -> bool {
+        let h = self.0.history.lock().unwrap();
+        live(h.proven, now) && !live(h.cool, now)
+    }
+    pub(super) fn sent(&self, seq: u64) {
+        self.0.history.lock().unwrap().highest = Some(seq);
     }
     pub(super) fn save(&self, seq: u64, data: &[u8]) {
         self.0
@@ -273,8 +334,9 @@ impl Handle {
 pub(super) struct Receiver {
     delivered: u64,
     last_report: Option<Instant>,
+    origin: Instant,
     handle: Handle,
-    send: mpsc::Sender<[u8; HEADER]>,
+    send: mpsc::Sender<[u8; TIMED]>,
     incoming: mpsc::Receiver<Piece>,
     pending: Option<Piece>,
     last: Option<Instant>,
@@ -287,7 +349,7 @@ pub(super) struct Receiver {
 }
 pub(super) struct Pump {
     handle: Handle,
-    outgoing: mpsc::Receiver<[u8; HEADER]>,
+    outgoing: mpsc::Receiver<[u8; TIMED]>,
     incoming: mpsc::Sender<Piece>,
 }
 #[cfg(test)]
@@ -298,10 +360,15 @@ pub(super) fn channel_for(
     mode: Option<Arc<AtomicU8>>,
     budget: Option<Arc<super::Budget>>,
 ) -> (Handle, Receiver, Pump) {
+    let flow = budget.map(super::budget::Flow::new);
+    let memory = flow.as_ref().map(|f| f.memory());
     let handle = Handle(Arc::new(Shared {
-        flow: budget.map(super::budget::Flow::new),
+        flow,
         connected: Default::default(),
-        history: Mutex::default(),
+        history: Mutex::new(History {
+            memory,
+            ..Default::default()
+        }),
         suffix: Mutex::default(),
         local: mode,
         requested: AtomicU64::new(u64::MAX),
@@ -314,6 +381,7 @@ pub(super) fn channel_for(
         Receiver {
             delivered: 0,
             last_report: None,
+            origin: Instant::now(),
             handle: handle.clone(),
             send,
             incoming: rx,
@@ -333,8 +401,8 @@ pub(super) fn channel_for(
         },
     )
 }
-fn command(kind: u8, seq: u64) -> [u8; HEADER] {
-    let mut h = [0; HEADER];
+fn command(kind: u8, seq: u64) -> [u8; TIMED] {
+    let mut h = [0; TIMED];
     h[..2].copy_from_slice(&[b'G', kind]);
     h[2..10].copy_from_slice(&seq.to_be_bytes());
     h
@@ -343,10 +411,10 @@ impl Receiver {
     // Only in-order, de-duplicated data written to the consumer counts.
     // Reserve queue space for urgent repairs; a later cumulative report
     // subsumes every skipped sample. No timers run on idle flows.
-    pub(super) fn delivery(&mut self, n: usize) {
-        if self.handle.flow().is_none() {
+    pub(super) fn delivery(&mut self, n: usize, arrived: Option<Instant>) {
+        let Some(flow) = self.handle.flow() else {
             return;
-        }
+        };
         self.delivered = self.delivered.saturating_add(n as u64);
         if !self.handle.0.connected.load(Ordering::Acquire) || self.send.capacity() < 3 {
             return;
@@ -354,15 +422,22 @@ impl Receiver {
         let now = Instant::now();
         if self
             .last_report
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(16))
+            .is_some_and(|t| now.saturating_duration_since(t) < flow.report_interval())
         {
             return;
         }
-        if self
-            .send
-            .try_send(command(DELIVERED, self.delivered))
-            .is_ok()
-        {
+        let mut report = command(DELIVERED, self.delivered);
+        if let Some(at) = arrived.filter(|_| flow.timed()) {
+            let held = now
+                .saturating_duration_since(at)
+                .as_millis()
+                .min(u16::MAX as u128) as u16;
+            let stamp = at.saturating_duration_since(self.origin).as_micros() as u64;
+            report[1] = ARRIVAL;
+            report[10..HEADER].copy_from_slice(&held.to_be_bytes());
+            report[HEADER..].copy_from_slice(&stamp.to_be_bytes());
+        }
+        if self.send.try_send(report).is_ok() {
             self.last_report = Some(now);
             super::stats::reported();
         }
@@ -383,9 +458,14 @@ impl Receiver {
         }
         let original_won = both_originals && self.asked == seq.checked_sub(1);
         if original_won {
+            super::stats::redundant();
             // The regular byte streams beat our on-demand XOR. Hold off
             // briefly, including when the application sends another burst.
             self.last = Some(Instant::now() + FAILED_PROBE);
+            // Tell the sender even if no earlier probe ever earned credit.
+            // Otherwise a losing initial probe cannot cool subsequent bursts.
+            let _ = self.send.try_send(command(STEADY, seq));
+            self.settling = None;
         }
         if let Some(n) = &mut self.settling {
             // Parity can repeatedly beat a perfectly healthy original by
@@ -398,7 +478,7 @@ impl Receiver {
                     .iter()
                     .all(|last| last.is_some_and(|n| n >= seq.saturating_sub(2)));
             *n = if caught_up { *n + 1 } else { 0 };
-            if original_won || *n >= 4 {
+            if *n >= 4 {
                 let _ = self.send.try_send(command(STEADY, seq));
                 self.settling = None;
             }
@@ -473,6 +553,9 @@ impl Pump {
         handle.0.connected.store(true, Ordering::Release);
         if handle.flow().is_some() && std::env::var_os("SB_TEST_TRACE").is_some() {
             eprintln!("SB-CC delivery-v1 attached");
+            if handle.flow().is_some_and(|f| f.timed()) {
+                eprintln!("SB-CC arrival-v1 attached");
+            }
         }
         let (mut rx, mut tx) = tokio::io::split(wire);
         let (send, mut reply) = mpsc::channel::<Vec<Saved>>(1);
@@ -499,6 +582,13 @@ impl Pump {
                             Some((old & !11) | seq as u8)
                         });
                     }
+                    ARRIVAL if handle.flow().is_some_and(|f| f.timed()) => {
+                        let remote = timeout(STALL, rx.read_u64()).await.map_err(expired)??;
+                        handle
+                            .flow()
+                            .unwrap()
+                            .delivery(seq, Some((remote, n as u16)));
+                    }
                     DELIVERED if n == 0 && handle.flow().is_some() => {
                         handle.flow().unwrap().delivered(seq);
                     }
@@ -506,7 +596,7 @@ impl Pump {
                         if h[1] == COOL
                             && let Some(flow) = handle.flow()
                         {
-                            flow.pressure();
+                            flow.hinted_pressure();
                         }
                         if h[1] == ASK && (handle.conservative() || send.capacity() == 0) {
                             continue;
@@ -562,10 +652,17 @@ impl Pump {
                         let bits=profile.as_ref().unwrap().1.load(Ordering::Acquire) & 11;
                         if previous==Some(bits){continue;}
                         previous=Some(bits);
-                        timeout(STALL,tx.write_all(&command(PROFILE,bits.into()))).await.map_err(expired)??;
+                        timeout(STALL,tx.write_all(bytes_of(&command(PROFILE,bits.into())))).await.map_err(expired)??;
                     }
                     msg=outgoing.recv(), if requests_open=>match msg{
-                        Some(h)=>{timeout(STALL,tx.write_all(&h)).await.map_err(expired)??;}
+                        Some(h)=>{
+                            let msg=bytes_of(&h);
+                            timeout(STALL,tx.write_all(msg)).await.map_err(expired)??;
+                            if matches!(h[1],DELIVERED | ARRIVAL) {
+                                super::stats::report_bytes(msg.len());
+                                if let Some(flow)=handle.flow(){flow.overhead(msg.len());}
+                            }
+                        }
                         None=>{requests_open=false;continue;},
                     },
                     frames=reply.recv(), if queue.is_empty()=>match frames{
@@ -590,6 +687,55 @@ impl Pump {
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[test]
+    fn feedback_width_and_evidence_are_bounded() {
+        let mut msg = [0; TIMED];
+        for cmd in [ASK, COOL, SAVED, STEADY, PROFILE, DELIVERED] {
+            msg[1] = cmd;
+            assert_eq!(bytes_of(&msg).len(), 12);
+        }
+        msg[1] = ARRIVAL;
+        assert_eq!(bytes_of(&msg).len(), 20);
+        let t = Instant::now();
+        let mut h = History {
+            highest: Some(123),
+            ..Default::default()
+        };
+        h.request(SAVED, 124, t);
+        assert_eq!(h.credit, 0);
+        h.request(SAVED, 122, t);
+        let previous = (h.credit, h.proven);
+        assert!(previous.0 > 0);
+        h.request(SAVED, 122, t + BOOST);
+        h.request(SAVED, 121, t + BOOST);
+        assert_eq!((h.credit, h.proven), previous);
+        h.request(STEADY, 123, t + BOOST);
+        assert!(h.proven.is_none() && h.boost.is_none());
+        assert!(live(h.quiet, t + BOOST));
+    }
+
+    #[test]
+    fn unproductive_first_probe_notifies_sender_once() {
+        let (_, mut rx, mut pump) = channel(None);
+        rx.asked = Some(2);
+        rx.progress(3, true);
+        assert_eq!(pump.outgoing.try_recv().unwrap()[1], STEADY);
+        rx.progress(4, true);
+        assert!(pump.outgoing.try_recv().is_err());
+    }
+
+    #[test]
+    fn cache_reservations_are_shared_and_released() {
+        let shared = Arc::new(Semaphore::new(32));
+        let lease = reserve(Some(&shared), 24).unwrap().unwrap();
+        assert!(reserve(Some(&shared.clone()), 9).is_none());
+        assert!(reserve(Some(&shared), 8).is_some());
+        assert_eq!(shared.available_permits(), 8);
+        drop(lease);
+        assert_eq!(shared.available_permits(), 32);
+        assert!(reserve(None, 33).unwrap().is_none());
+    }
 
     #[test]
     fn suffix_is_contiguous_once_and_byte_bounded() {
@@ -777,8 +923,8 @@ mod tests {
             let (_, _rx, pump) = channel(None);
             let (mut tx, wire) = duplex(128);
             let mut h = command(kind, 9);
-            h[10..].copy_from_slice(&len.to_be_bytes());
-            tx.write_all(&h).await.unwrap();
+            h[10..HEADER].copy_from_slice(&len.to_be_bytes());
+            tx.write_all(bytes_of(&h)).await.unwrap();
             let e = timeout(Duration::from_secs(1), pump.run(wire))
                 .await
                 .unwrap()

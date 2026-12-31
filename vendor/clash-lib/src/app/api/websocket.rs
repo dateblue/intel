@@ -6,6 +6,7 @@ use axum::{
     response::Response,
     routing::get,
 };
+use futures::SinkExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
@@ -129,14 +130,31 @@ async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Respon
 }
 
 fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {
-    ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
-        move |mut socket| async move {
+    // This is a read-only feed. Only small control frames are needed.
+    ws.max_frame_size(4096)
+        .max_message_size(4096)
+        .on_failed_upgrade(on_failed_upgrade)
+        .on_upgrade(move |mut socket| async move {
+            const WRITE_LIMIT: Duration = Duration::from_secs(5);
             loop {
-                let evt = match rx.recv().await {
-                    Ok(evt) => evt,
-                    // A slow client misses events but stays connected.
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
+                // There may be no more events after a tab closes. Read the
+                // socket as well so idle subscribers release their receiver.
+                let evt = tokio::select! {
+                    incoming = socket.recv() => match incoming {
+                        Some(Ok(Message::Close(_))) => {
+                            drop(rx);
+                            // Tungstenite has already queued the close reply.
+                            let _ = tokio::time::timeout(WRITE_LIMIT, socket.flush()).await;
+                            return;
+                        }
+                        Some(Ok(_)) => continue, // ping is answered on the next poll
+                        Some(Err(_)) | None => break,
+                    },
+                    event = rx.recv() => match event {
+                        Ok(evt) => evt,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    },
                 };
                 let body = match serde_json::to_string(&evt) {
                     Ok(body) => body,
@@ -145,13 +163,12 @@ fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {
                         continue;
                     }
                 };
-                if let Err(e) = socket.send(Message::Text(body.into())).await {
-                    warn!("ws send error: {}", e);
+                let send = socket.send(Message::Text(body.into()));
+                if !matches!(tokio::time::timeout(WRITE_LIMIT, send).await, Ok(Ok(()))) {
                     break;
                 }
             }
-        },
-    )
+        })
 }
 
 #[cfg(test)]

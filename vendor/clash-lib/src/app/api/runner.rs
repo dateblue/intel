@@ -23,6 +23,15 @@ use crate::{
     runner::Runner,
 };
 
+async fn transport_stats(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> impl axum::response::IntoResponse {
+    let manager = state.components.read().unwrap().outbound_manager.clone();
+    let mut stats = crate::app::dns::sb::transport_stats();
+    stats["probes"] = manager.manual_probes().await;
+    ([(header::CACHE_CONTROL, "no-store")], axum::Json(stats))
+}
+
 pub struct ApiRunner {
     controller_cfg: Controller,
     log_source: Sender<LogEvent>,
@@ -134,9 +143,7 @@ impl Runner for ApiRunner {
                 .route("/", get(handlers::hello::handle))
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
-                .route("/sb/transport",get(||async{
-                    ([(header::CACHE_CONTROL,"no-store")],axum::Json(crate::app::dns::sb::transport_stats()))
-                }))
+                .route("/sb/transport", get(transport_stats))
                 .route("/memory", get(handlers::memory::handle))
                 .route("/restart", post(handlers::restart::handle))
                 .route("/upgrade", post(handlers::upgrade::handle))

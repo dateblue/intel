@@ -16,7 +16,9 @@ import mux_loopback as mux
 import repair_loopback as repair
 
 
-def exercise(client, server, coordinated, vision):
+def exercise(client, server, coordinated, vision, timed=None):
+    if timed is None:
+        timed = coordinated
     with contextlib.ExitStack() as st:
         ctl, link, socks = repair.boot(st, client, server, vision)
         echo = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
@@ -78,6 +80,7 @@ def exercise(client, server, coordinated, vision):
         assert (len(link.accepted), len(echo.accepted)) == (3, 4), (len(link.accepted), len(echo.accepted))
         both = logs()
         for output in both:
+            assert ('SB-CC arrival-v1 attached' in output) == timed, output[-1500:]
             assert ('SB-CC delivery-v1 attached' in output) == coordinated, output[-1500:]
             assert ('SB-CC sampled' in output) == coordinated, output[-1500:]
         if coordinated:
@@ -86,7 +89,7 @@ def exercise(client, server, coordinated, vision):
         else:
             assert all('SB-CC ' not in log for log in both)
         print('PASS 4 business flows / 3 TCP, 48 -> 24 Mbps, delivery-v1', coordinated,
-              'vision', vision, 'client/server pacing', ['SB-CC paced' in s for s in both],
+              'arrival-v1', timed, 'vision', vision, 'client/server pacing', ['SB-CC paced' in s for s in both],
               'Mbps and downstream extra %', tuple(round(n, 2) for n in high + low), flush=True)
         return high + low
 
@@ -95,11 +98,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
     parser.add_argument('--previous', type=Path, help='R2.7.3 binary')
+    parser.add_argument('--legacy-275', type=Path, help='Optional R2.7.5 binary with delivery-v1 only')
     parser.add_argument('--compare', type=int, choices=range(1, 21),
                         help='Alternate matched-version runs with --previous, without Vision')
     args = parser.parse_args()
     exe = str(args.exe.resolve())
     old = args.previous and str(args.previous.resolve())
+    legacy = args.legacy_275 and str(args.legacy_275.resolve())
     with tempfile.TemporaryDirectory(prefix='sb-cc-') as tmp, contextlib.chdir(tmp), \
             patch.dict(os.environ, {'SB_TEST_TRACE': '1'}):
         lb.certs()
@@ -119,6 +124,9 @@ def main():
             return
         for vision in (False, True):
             exercise(exe, exe, True, vision)
+        if legacy:
+            exercise(exe, legacy, True, True, False)
+            exercise(legacy, exe, True, False, False)
         if old:
             exercise(exe, old, False, False)
             exercise(old, exe, False, True)

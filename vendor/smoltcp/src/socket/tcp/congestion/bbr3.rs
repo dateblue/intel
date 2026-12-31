@@ -7,6 +7,9 @@ use alloc::collections::VecDeque;
 use bbr::v3::{Bbr, CongestionState, CwndEvent, DeliveryRate, LossSample, RateSample, Transport};
 use core::num::{NonZeroU32, NonZeroU64};
 
+#[path = "departure.rs"]
+mod departure;
+
 const MAX_PACKETS: u32 = 512;
 const RATE_LIMIT: u64 = 4_000_000_000;
 
@@ -19,6 +22,7 @@ struct Path {
     mss: u32,
     rate: u64,
     next: u64,
+    queued: bool,
     srtt: Option<u32>,
     min: Option<u32>,
     state: CongestionState,
@@ -182,6 +186,7 @@ impl Bbr3 {
         self.ambiguous = self.outstanding;
         self.rto_progress = false;
         self.path.next = 0;
+        self.path.queued = false;
     }
 }
 impl Controller for Bbr3 {
@@ -237,10 +242,14 @@ impl Controller for Bbr3 {
             self.delivered_at = t;
             self.first = t;
             self.model.cwnd_event(p, CwndEvent::TxStart);
+            // BBR must see the preceding app-limited pause at TxStart.
+            // Don't tag a new flight with a fully ACKed previous tail.
+            p.limited = departure::drain_limit(p.delivered, p.limited);
         }
         // Charge retransmissions too, without counting their bytes twice.
         let spacing = (len as u64 * 1_000_000).div_ceil(p.rate.max(1));
-        p.next = p.next.max(t.saturating_sub(1000)).saturating_add(spacing);
+        p.next = departure::deadline(t, p.next, p.queued && self.outstanding != 0, spacing);
+        p.queued = more;
         let end = offset.saturating_add(len);
         if end <= self.outstanding {
             return;

@@ -1,4 +1,5 @@
 """Local dashboard, authentication, cancellation and restart smoke tests."""
+import base64
 import contextlib
 import gzip
 import http.client
@@ -60,6 +61,43 @@ def check_root(ctl, auth, host=H):
         assert code == 200 and json.loads(payload) == {"hello": "clash-rs"}
 
 
+def check_idle_logs(ctl, auth):
+    """An idle log stream must handle control frames without a new log."""
+    def masked(op, payload):
+        mask = secrets.token_bytes(4)
+        body = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        return bytes([0x80 | op, 0x80 | len(payload)]) + mask + body
+
+    with socket.create_connection((H, ctl), timeout=5) as sock, sock.makefile("rb") as f:
+        key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        sock.sendall((
+            f"GET /logs HTTP/1.1\r\nHost: {H}:{ctl}\r\n"
+            f"Authorization: {auth['Authorization']}\r\n"
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+            f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+        ).encode("ascii"))
+        assert f.readline().startswith(b"HTTP/1.1 101 ")
+        http.client.parse_headers(f)
+        for op, data, want in ((9, b"idle", 10), (8, b"\x03\xe8", 8)):
+            sock.sendall(masked(op, data))
+            deadline = time.monotonic() + 5
+            while True:
+                assert time.monotonic() < deadline, "idle /logs control frame timeout"
+                header = f.read(2)
+                assert len(header) == 2 and header[1] < 128, header
+                kind, size = header[0] & 15, header[1]
+                if size >= 126:
+                    size = int.from_bytes(f.read(2 if size == 126 else 8), "big")
+                assert size <= 1 << 20
+                body = f.read(size)
+                if kind == 1:  # unrelated log during startup
+                    continue
+                assert (kind, body) == (want, data), (kind, len(body))
+                break
+        assert f.read(1) == b"", "log socket still open after Close"
+    print("PASS idle Yacd log Ping/Pong, Close and EOF", flush=True)
+
+
 @contextlib.contextmanager
 def launch(exe, cfg):
     config = pathlib.Path("cfg/profile.json")
@@ -112,6 +150,7 @@ def run(exe):
         status, body, _ = wait_ui(p, ctl)
         assert status == 200 and body == index
         check_root(ctl, auth)
+        check_idle_logs(ctl, auth)
         assert fetch(ctl, "/ui")[0] in (301, 302, 303, 307, 308)
         assert fetch(ctl, "/version")[0] == 401
         assert fetch(ctl, "/proxies", auth)[0] == 200
@@ -123,7 +162,10 @@ def run(exe):
         assert "verified_40ms" in fec
         for key in ("cc_streams", "cc_delivered", "cc_samples", "cc_backoffs",
                     "cc_paced", "cc_saved_parity", "cc_reports",
-                    "standby_ready", "standby_failed", "cc_first_grants"):
+                    "standby_ready", "standby_failed", "cc_first_grants",
+                    "delivered_rx", "submitted_tx", "verified_40ms_bytes", "cc_timed_reports",
+                    "cc_forward_queued", "cc_return_queued", "cc_consumer_busy", "cc_probe_lost",
+                    "cc_budget_skips", "cc_feedback_bytes", "mux_first_checks", "mux_retired_headers"):
             assert fec[key] == 0, key
         assert b"sb-transport.js" in body
         manifest = ROOT/"vendor/clash-lib/src/app/api/yacd-files.txt"

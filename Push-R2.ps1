@@ -58,6 +58,6 @@ Invoke-PreviewGit diff --cached --stat
 & git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'sb-rust R2.7.5 fix1 - isolate IPv6 loopback tests from the runner uplink'
+Invoke-PreviewGit commit -m 'sb-rust R2.7.6 fix1 - directional FEC, XMUX, TUN, Yacd log cleanup and probe ordering'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'

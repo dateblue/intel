@@ -1,13 +1,18 @@
 //! One directional shaper per authenticated XMUX bundle. The clock is shared
 //! across POSTs and covers all lanes. It never replaces TCP's own cwnd.
-//! Delivery reports contain only the cumulative bytes accepted by assemble().
+//! Reports cover cumulative bytes delivered by assemble() and, if negotiated,
+//! relative arrival time and local hold duration.
 //! No peer can advertise a desired rate or grant credit for unsent bytes.
-use super::{HEADER, stats};
+use super::{
+    HEADER, stats,
+    timing::{Direction, Evidence},
+};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until};
 
 const SAMPLE: Duration = Duration::from_millis(48);
@@ -21,9 +26,23 @@ const FIRST_POOL: usize = FIRST * 2;
 const MIN_RATE: u64 = 128 * 1024; // floor on this optional shaper, not a reservation
 const MAX_RATE: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Default)]
-pub struct Budget(Mutex<Model>);
+// Shared by all sibling POSTs. Memory is optional recovery history only:
+// refusing a reservation must never block ordinary data, FIN or control.
+const HISTORY_LIMIT: usize = 4 * 1024 * 1024;
+pub struct Budget(Arc<Mutex<Model>>, bool, Arc<Semaphore>);
+impl Default for Budget {
+    fn default() -> Self {
+        Self(
+            Default::default(),
+            false,
+            Arc::new(Semaphore::new(HISTORY_LIMIT)),
+        )
+    }
+}
 impl Budget {
+    pub fn for_post(&self, timed: bool) -> Arc<Self> {
+        Arc::new(Self(self.0.clone(), timed, self.2.clone()))
+    }
     pub fn congested(&self) -> bool {
         self.0.lock().unwrap().congested(Instant::now())
     }
@@ -40,11 +59,15 @@ struct Model {
     floor: Option<(Duration, Instant)>,
     rising: u8,
     drain: Option<Instant>,
+    confirmed_until: Option<Instant>,
     clock: Option<Instant>,
     credit: usize,
     first_credit: usize,
     last_data: Option<Instant>,
     traced_wait: bool,
+    reverse_until: Option<Instant>,
+    skip_sample: bool,
+    forward_seen: bool,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -59,11 +82,15 @@ impl Default for Model {
             floor: None,
             rising: 0,
             drain: None,
+            confirmed_until: None,
             clock: None,
             credit: HEAD,
             first_credit: FIRST_POOL,
             last_data: None,
             traced_wait: false,
+            reverse_until: None,
+            skip_sample: false,
+            forward_seen: false,
         }
     }
 }
@@ -72,6 +99,19 @@ impl Model {
         self.drain.is_some_and(|t| t > now)
     }
     fn pressure(&mut self, now: Instant) {
+        self.confirmed_until = Some(now + HOLD);
+        self.arm(now);
+    }
+    fn cancel_indirect(&mut self, now: Instant) {
+        // An RTT alarm may have preceded the first directional sample.
+        // Remove just that hold. Never forgive a real two-writer stall.
+        self.drain = self.confirmed_until.filter(|t| *t > now);
+        if self.drain.is_none() {
+            self.clock = None;
+            self.queue_high = false;
+        }
+    }
+    fn arm(&mut self, now: Instant) {
         if !self.congested(now) {
             stats::pressure();
             if std::env::var_os("SB_TEST_TRACE").is_some() {
@@ -81,7 +121,14 @@ impl Model {
         self.drain = Some(now + HOLD);
         self.credit = 0;
     }
+    #[cfg(test)]
     fn delivered(&mut self, now: Instant, n: u64, lag: Duration) {
+        self.observe(now, n, lag, Evidence::Unknown)
+    }
+    fn reverse_only(&self, now: Instant) -> bool {
+        self.reverse_until.is_some_and(|t| now < t)
+    }
+    fn observe(&mut self, now: Instant, n: u64, lag: Duration, evidence: Evidence) {
         if self
             .last
             .is_none_or(|t| now.saturating_duration_since(t) > FRESH)
@@ -97,6 +144,9 @@ impl Model {
             self.first_credit = FIRST_POOL;
             self.rising = 0;
             self.last = Some(now);
+            self.reverse_until = None;
+            self.skip_sample = false;
+            self.forward_seen = false;
             // The first report may cover a long pre-activation interval.
             return;
         }
@@ -105,11 +155,35 @@ impl Model {
             .first_credit
             .saturating_add((n / 16).min(FIRST_POOL as u64) as usize)
             .min(FIRST_POOL);
+        match evidence {
+            Evidence::Return => {
+                stats::reverse();
+                if !self.forward_seen {
+                    self.reverse_until = Some(now + SAMPLE * 4);
+                    self.cancel_indirect(now);
+                }
+                self.skip_sample = true;
+            }
+            Evidence::Forward => {
+                stats::forward();
+                self.reverse_until = None;
+                self.forward_seen = true;
+            }
+            Evidence::Consumer => {
+                stats::busy();
+                if !self.forward_seen {
+                    self.cancel_indirect(now);
+                }
+                self.skip_sample = true;
+            }
+            _ => {}
+        }
         let base = self.floor.get_or_insert((lag, now));
         if lag < base.0 || now.saturating_duration_since(base.1) > Duration::from_secs(15) {
             *base = (lag, now);
         }
-        let excess = lag.saturating_sub(base.0);
+        let minimum = base.0;
+        let excess = lag.saturating_sub(minimum);
         self.bytes = self.bytes.saturating_add(n);
         let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
         if elapsed < SAMPLE {
@@ -124,7 +198,12 @@ impl Model {
         let bulk = self.bytes >= 32 * 1024 && elapsed <= SAMPLE * 4;
         self.start = Some(now);
         self.bytes = 0;
-        if !bulk {
+        // Never use a compressed or delayed feedback burst to infer a new
+        // delivery rate. Corroborated forward pressure wins over a reverse
+        // hint from a sibling. A hold cannot create or extend itself.
+        let forward = std::mem::take(&mut self.forward_seen);
+        let contaminated = std::mem::take(&mut self.skip_sample);
+        if !bulk || (!forward && (contaminated || self.reverse_only(now))) {
             self.rising = 0;
             return;
         }
@@ -140,7 +219,7 @@ impl Model {
         self.sampled_at = Some(now);
         self.recent.rotate_right(1);
         self.recent[0] = raw;
-        self.queue_high = excess > Duration::from_millis(32).max(base.0 / 2);
+        self.queue_high = forward || excess > Duration::from_millis(32).max(minimum / 2);
         let growing = self.queue_high && self.rate > 0 && raw <= self.rate * 11 / 10;
         self.rising = if growing {
             self.rising.saturating_add(1)
@@ -236,6 +315,8 @@ struct Ledger {
     sent: u64,
     acked: u64,
     stamps: VecDeque<(u64, Instant)>,
+    direction: Direction,
+    forgotten: u64,
 }
 pub(super) struct Flow {
     budget: Arc<Budget>,
@@ -247,6 +328,35 @@ impl Flow {
         Self {
             budget,
             ledger: Mutex::default(),
+        }
+    }
+    pub(super) fn timed(&self) -> bool {
+        self.budget.1
+    }
+    pub(super) fn memory(&self) -> Arc<Semaphore> {
+        self.budget.2.clone()
+    }
+    pub(super) fn reverse_only(&self) -> bool {
+        self.timed() && self.budget.0.lock().unwrap().reverse_only(Instant::now())
+    }
+    pub(super) fn report_interval(&self) -> Duration {
+        Duration::from_millis(if self.timed() && self.congested() {
+            32
+        } else {
+            16
+        })
+    }
+    // RTT hints span both directions. A local two-writer stall always
+    // calls pressure() directly; never mask it with a remote observation.
+    pub(super) fn hinted_pressure(&self) {
+        if !self.timed() {
+            self.pressure();
+            return;
+        }
+        let now = Instant::now();
+        let mut m = self.budget.0.lock().unwrap();
+        if !m.reverse_only(now) {
+            m.arm(now);
         }
     }
     pub(super) fn pressure(&self) {
@@ -264,28 +374,42 @@ impl Flow {
         }
     }
     pub(super) fn delivered(&self, total: u64) {
+        self.delivery(total, None)
+    }
+    pub(super) fn delivery(&self, total: u64, timing: Option<(u64, u16)>) {
         let now = Instant::now();
-        let (delta, at) = {
+        let (delta, at, evidence) = {
             let mut l = self.ledger.lock().unwrap();
             if total <= l.acked || total > l.sent {
                 return;
             }
             let delta = total - l.acked;
             l.acked = total;
+            if total <= l.forgotten {
+                l.direction = Direction::default();
+                return;
+            }
             while l.stamps.front().is_some_and(|s| s.0 < total) {
                 l.stamps.pop_front();
             }
             let Some(&(_, at)) = l.stamps.front() else {
                 return;
             };
-            (delta, at)
+            let evidence = if let Some((rx, held)) = timing {
+                stats::timed();
+                l.direction.sample(at, now, rx, held)
+            } else {
+                Evidence::Unknown
+            };
+            (delta, at, evidence)
         };
         stats::delivered(delta);
-        self.budget
-            .0
-            .lock()
-            .unwrap()
-            .delivered(now, delta, now.saturating_duration_since(at));
+        self.budget.0.lock().unwrap().observe(
+            now,
+            delta,
+            now.saturating_duration_since(at),
+            evidence,
+        );
     }
     fn mark(&self, n: usize) {
         let mut l = self.ledger.lock().unwrap();
@@ -299,7 +423,7 @@ impl Flow {
             return;
         }
         if l.stamps.len() >= 128 {
-            l.stamps.pop_front();
+            l.forgotten = l.stamps.pop_front().unwrap().0;
         }
         l.stamps.push_back((end, now));
     }
@@ -504,6 +628,105 @@ mod tests {
         a.pressure();
         assert!(!b.tail(16));
     }
+    #[test]
+    fn return_delay_cannot_throttle_a_healthy_forward_stream() {
+        let mut m = Model::default();
+        let t = Instant::now();
+        for i in 0..4 {
+            m.observe(
+                t + SAMPLE * i,
+                65536,
+                Duration::from_millis(20),
+                Evidence::Clear,
+            );
+        }
+        let rate = m.rate;
+        for i in 4..8 {
+            m.observe(
+                t + SAMPLE * i,
+                32768,
+                Duration::from_millis(125),
+                Evidence::Return,
+            );
+            assert_eq!(m.rate, rate);
+            assert!(!m.congested(t + SAMPLE * i));
+        }
+        for i in 8..10 {
+            m.observe(
+                t + SAMPLE * i,
+                32768,
+                Duration::from_millis(125),
+                Evidence::Forward,
+            );
+        }
+        assert!(m.congested(t + SAMPLE * 9));
+        assert!(!m.reverse_only(t + SAMPLE * 9));
+        assert!(!m.congested(t + SAMPLE * 30));
+    }
+
+    #[test]
+    fn opposite_queues_cancel_only_speculative_backoff() {
+        let now = Instant::now();
+        let mut upload = Model::default();
+        let mut download = Model::default();
+        let mut up = Direction::default();
+        let mut down = Direction::default();
+        for i in 0..8u32 {
+            let sent = now + Duration::from_millis(100) * i;
+            let extra = if i >= 4 { 70 } else { 0 };
+            let lag = Duration::from_millis(20 + extra);
+            let now = sent + lag;
+            let stamp = u64::from(i) * 100_000;
+            if i == 4 {
+                upload.arm(now);
+                download.arm(now);
+            }
+            upload.observe(
+                now,
+                65536,
+                lag,
+                up.sample(sent, now, stamp + 100_000 + extra * 1000, 0),
+            );
+            download.observe(now, 65536, lag, down.sample(sent, now, stamp + 555, 0));
+            if i >= 4 {
+                assert!(!download.congested(now));
+                assert!(download.reverse_only(now));
+                assert!(upload.congested(now));
+            }
+        }
+        let at = now + Duration::from_millis(800);
+        assert!(upload.confirmed_until.is_some_and(|t| t > at));
+        download.pressure(at);
+        download.arm(at + SAMPLE);
+        download.observe(
+            at + SAMPLE,
+            65536,
+            Duration::from_millis(90),
+            Evidence::Return,
+        );
+        assert!(download.congested(at + SAMPLE));
+        assert!(!download.congested(at + HOLD));
+    }
+
+    #[test]
+    fn a_slow_consumer_cannot_train_the_link_estimate() {
+        let mut m = Model::default();
+        let t = Instant::now();
+        m.delivered(t, 1, Duration::from_millis(10));
+        m.delivered(t + SAMPLE, 131072, Duration::from_millis(10));
+        let old = m.rate;
+        for i in 2..8 {
+            m.observe(
+                t + SAMPLE * i,
+                32768,
+                Duration::from_millis(100),
+                Evidence::Consumer,
+            );
+        }
+        assert_eq!(m.rate, old);
+        assert!(!m.congested(t + SAMPLE * 7));
+    }
+
     #[test]
     fn only_one_head_when_siblings_open() {
         let mut m = Model::default();

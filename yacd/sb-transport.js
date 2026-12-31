@@ -6,7 +6,30 @@
   document.body.appendChild(host)
   const pane = root.querySelector('dialog')
   const view = root.querySelector('section')
-  let timer, request
+  let timer, request, previous
+  function recent(f) {
+    const now = performance.now()
+    const fields = ['delivered_rx','submitted_tx','verified_40ms','verified_40ms_bytes','cc_forward_queued','cc_return_queued','cc_consumer_busy']
+    if (!fields.every(k => Number.isSafeInteger(f[k]) && f[k] >= 0)) {
+      previous = undefined
+      return
+    }
+    const last = previous
+    previous = {now, f}
+    line('h3','FEC 业务 · 全部节点最近一段')
+    if (!last || now - last.now < 500 || now - last.now > 10000 || fields.some(k => f[k] < last.f[k])) {
+      line('small','正在采样，约 3 秒后显示速率')
+      return
+    }
+    const ms = now - last.now
+    const delta = k => f[k] - last.f[k]
+    const rate = k => (delta(k) * 8 / ms / 1000).toFixed(2)
+    line('p','接收交付 / 发送提交',rate('delivered_rx')+' / '+rate('submitted_tx')+' Mbps')
+    line('p','确认提前 ≥40 ms',delta('verified_40ms')+' 块 · '+bytes(delta('verified_40ms_bytes')))
+    line('p','发送排队 / 反馈排队',delta('cc_forward_queued')+' / '+delta('cc_return_queued'))
+    line('p','对端写入阻塞',delta('cc_consumer_busy')+' 次')
+    line('small','最近 '+(ms/1000).toFixed(1)+' 秒。本端发送方向与反馈方向分别采样，发送提交不代表对端已收到。提前交付按整块计，无法据此推算节省的流量。')
+  }
   function line(tag, label, value) {
     const row = document.createElement(tag)
     row.textContent = label
@@ -39,9 +62,24 @@
         return
       }
       if (!reply.ok) throw Error()
-      const {peers, fec:f, quic_attempts:attempts = []} = await reply.json()
+      const {peers, fec:f, quic_attempts:attempts = [], probes = []} = await reply.json()
       if (signal.aborted) return
       view.replaceChildren()
+      recent(f)
+      if (probes.length) {
+        line('h3','节点测速 · 最近一次手动探测')
+        const phases = {setup:'准备', connect:'建连', tls:'目标 TLS', http:'HTTP'}
+        for (const p of probes) {
+          const stage = phases[p.stage] || '探测'
+          const state = p.status === 'ok' ? '成功' : stage+(p.status === 'timeout' ? '超时' : '失败')
+          line('p',p.node,state+' · '+p.total_ms+' ms')
+          const parts = ['建连 '+p.connect_ms]
+          if (p.tls_ms || p.stage === 'tls') parts.push('目标 TLS '+p.tls_ms)
+          if (p.stage === 'http') parts.push('HTTP '+p.http_ms)
+          line('small',parts.join(' / ')+' ms · '+p.age_s+' 秒前')
+        }
+        line('small','总耗时从开始探测算起。建连可能复用隧道，HTTP 包含经节点等待测速站响应的时间。')
+      }
       line('h3','客户端到 VPS · 最近成功的传输')
       if (!peers.length) line('small','还没有本网络下的成功记录')
       for (const p of peers) line('p',p.node,p.family+' · '+p.age_s+' 秒前')
@@ -75,6 +113,17 @@
         line('p','共同降载 / 节奏等待',f.cc_backoffs+' / '+f.cc_paced)
         line('p','跳过的可选校验',bytes(f.cc_saved_parity))
       }
+      if (f.cc_timed_reports !== undefined) {
+        line('h3','方向判断与连接 · 本端累计')
+        line('p','带到达时间的反馈',f.cc_timed_reports+' 次')
+        line('p','发送排队 / 反馈排队',f.cc_forward_queued+' / '+f.cc_return_queued)
+        line('p','对端写入阻塞',f.cc_consumer_busy+' 次')
+        line('p','确认提前 ≥40 ms 的数据块',bytes(f.verified_40ms_bytes))
+        line('p','交付反馈流量',bytes(f.cc_feedback_bytes))
+        line('p','缓存额度不足 / 原片先到',f.cc_budget_skips+' / '+f.cc_probe_lost)
+        line('p','首包探测 / 响应头超时退役',f.mux_first_checks+' / '+f.mux_retired_headers)
+        line('small','下载时，发送排队判断在 VPS 端。方向采样反映排队变化，无法测量绝对单程延迟。')
+      }
       line('small','按应用分块统计。XOR 片可能替代原片，重建次数不能换算成 TCP 丢包率。')
     } catch {
       if (!signal.aborted) view.textContent='当前控制器暂时不可用，稍后自动重试。'
@@ -84,5 +133,5 @@
   }
   root.querySelector('#open').onclick=()=>{pane.showModal();refresh()}
   root.querySelector('#close').onclick=()=>pane.close()
-  pane.onclose=()=>{clearTimeout(timer);request?.abort();view.replaceChildren()}
+  pane.onclose=()=>{clearTimeout(timer);request?.abort();previous=undefined;view.replaceChildren()}
 })()

@@ -24,15 +24,19 @@ type Key = (Uuid, [u8; 32]);
 
 use sb_h2::fec::Budget;
 #[derive(Clone, Default)]
-pub(super) struct Budgets(Arc<Mutex<HashMap<Uuid, std::sync::Weak<Budget>>>>);
+pub(super) struct Budgets(Arc<Mutex<HashMap<(Uuid, bool), std::sync::Weak<Budget>>>>, bool);
 impl Budgets {
+    pub(super) fn for_post(&self, timed: bool) -> Self {
+        Self(self.0.clone(), timed)
+    }
     fn acquire(&self, user: Uuid) -> Arc<Budget> {
+        let user = (user, self.1);
         let mut map = self.0.lock().unwrap();
         if let Some(old) = map.get(&user).and_then(std::sync::Weak::upgrade) {
             return old;
         }
         map.retain(|_, v| v.strong_count() != 0);
-        let new = Arc::new(Budget::default());
+        let new = Budget::default().for_post(self.1);
         map.insert(user, Arc::downgrade(&new));
         new
     }

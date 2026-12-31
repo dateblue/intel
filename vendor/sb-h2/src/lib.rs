@@ -46,6 +46,11 @@ pub fn matches_standby(headers: &HeaderMap, enabled: bool) -> bool {
 pub fn matches_elastic(headers:&HeaderMap,enabled:bool)->bool{
     matches_mode(headers,ELASTIC_HEADER,ELASTIC_MODE,enabled)
 }
+pub const TIMING_HEADER: &str = "x-sbxhttp-timing";
+pub const TIMING_MODE: &str = "arrival-v1";
+pub fn matches_timing(headers: &http::HeaderMap, enabled: bool) -> bool {
+    matches_mode(headers, TIMING_HEADER, TIMING_MODE, enabled)
+}
 pub const BUDGET_HEADER: &str = "x-sbxhttp-budget";
 pub const BUDGET_MODE: &str = "delivery-v1";
 pub fn matches_budget(headers: &HeaderMap, enabled: bool) -> bool {
@@ -222,9 +227,14 @@ pub struct Stream {
     driver: Option<Driver>,
     pooled: Option<pool::Permit>,
     coordinated: bool,
+    timed: bool,
+    header_ms: usize,
     standby: bool,
 }
 impl Stream {
+    /// Time from handing the request to H2 until response headers, excluding admission.
+    pub fn header_ms(&self) -> usize { self.header_ms }
+    pub fn timed(&self) -> bool { self.timed }
     pub fn coordinated(&self) -> bool { self.coordinated }
     pub fn standby(&self) -> bool { self.standby }
     pub fn with_standby(mut self, negotiated: bool) -> Self {
@@ -267,6 +277,8 @@ impl Stream {
             driver: None,
             pooled: None,
             coordinated: false,
+            timed: false,
+            header_ms: 0,
             standby: false,
         }
     }

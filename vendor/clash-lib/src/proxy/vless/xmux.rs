@@ -335,7 +335,9 @@ impl Pool {
             if let Some(at) = expand.filter(|t| *t > tokio::time::Instant::now()) {
                 let _ = tokio::time::timeout_at(at, wake).await;
             } else {
-                wake.await;
+                // At the hard cap every group can belong to a stale uplink.
+                // A network switch has its own epoch, not a lease release.
+                let _ = tokio::time::timeout(Duration::from_millis(250), wake).await;
             }
         }
     }
@@ -366,6 +368,7 @@ struct Lane {
     feedback: bool,
     elastic: bool,
     coordinated: bool,
+    timed: bool,
     standby: bool,
 }
 struct Extra {
@@ -423,9 +426,10 @@ impl Handler {
             feedback,
             elastic,
             coordinated,
+            timed,
             standby,
         } = first;
-        let budget = coordinated.then(|| slot.group.budget.clone());
+        let budget = coordinated.then(|| slot.group.budget.for_post(timed));
         let io: AnyStream = if coded {
             let Extra { b, c, control } = match extra {
                 Some(e) if e.control.is_some() == feedback => e,
@@ -689,6 +693,8 @@ impl Handler {
                     let mut slot = group.lanes[index].lock().await;
                     check_epoch(d.stamp)?;
                     if let Some(c) = slot.as_ref().filter(|c| {
+                        // Do not replace both side carriers for one delayed
+                        // probe. A side with expired headers retires itself.
                         c.conn.reusable() && !(index == 0 && group.auto && c.conn.stalled())
                     }) {
                         c.clone()
@@ -719,7 +725,6 @@ impl Handler {
                         c
                     }
                 };
-                let start = Instant::now();
                 let auto = x.fec_auto && !d.udp;
                 match carrier
                     .conn
@@ -730,7 +735,7 @@ impl Handler {
                         if index != 0 && offer_live && !elastic {
                             return Err(io::Error::other("live attachment unsupported"));
                         }
-                        let ms = start.elapsed().as_millis() as usize;
+                        let ms = h2.header_ms();
                         if group.auto && !control {
                             group.update(Some((index, ms)));
                         } else if index == 0 {
@@ -754,6 +759,7 @@ impl Handler {
                 }
             };
             let coordinated = h2.coordinated();
+            let timed = h2.timed();
             let standby = h2.standby();
             if index == 0 && offer_live && !standby {
                 group.capability.store(1, Ordering::Release);
@@ -776,6 +782,7 @@ impl Handler {
                 feedback,
                 elastic,
                 coordinated,
+                timed,
                 standby,
             })
         })

@@ -97,7 +97,18 @@ def run(exe,mode,skip_udp=False):
         client=json.loads((ROOT/'examples/client.json').read_text())
         idx={'sb':0,'sb-vision':0,'sb-dual':0,'cdn':0,'cdn-auto':0,'hy2':1,'hy2-gecko':1,'hy2-dual':1,'tuic':2,'tuic-dual':2,'tuic-native':2}[mode]
         srv=server['inbounds'][idx];node=client['outbounds'][idx]
-        tunnel=port(idx!=0);ctl=port();local=port()
+        # bind(0) followed immediately by close can give the dashboard
+        # and SOCKS test listeners the same TCP port. Reserve all three
+        # across config generation, then hand off to the two child processes.
+        def reserve_listener(udp=False):
+            sock=st.enter_context(socket.socket(socket.AF_INET,
+                socket.SOCK_DGRAM if udp else socket.SOCK_STREAM))
+            sock.bind((H,0))
+            return sock
+        origin_port=reserve_listener(idx!=0)
+        api_port=reserve_listener()
+        socks_port=reserve_listener()
+        tunnel,ctl,local=[s.getsockname()[1] for s in (origin_port,api_port,socks_port)]
         srv.update(listen=H,listen_port=tunnel);node.update(server=H,server_port=tunnel,tag=mode)
         if idx!=1:srv['users'][0]['uuid']=node['uuid']=str(uuid.uuid4())
         if mode in ('cdn','cdn-auto'):
@@ -148,7 +159,11 @@ def run(exe,mode,skip_udp=False):
         shutil.copytree(ROOT/'yacd','yacd',dirs_exist_ok=True)
         from unittest.mock import patch
         with patch.dict(os.environ,{'SB_TEST_TRACE':'1'} if mode=='sb-vision' else {}):
-            a=start(st,exe,server,'server.json');b=start(st,exe,client,'client.json')
+            origin_port.close()
+            a=start(st,exe,server,'server.json')
+            api_port.close()
+            socks_port.close()
+            b=start(st,exe,client,'client.json')
         for _ in range(150):
             if a.poll()!=None or b.poll()!=None:raise RuntimeError('startup failed')
             try:

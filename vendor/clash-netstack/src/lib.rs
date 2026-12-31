@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../../smoltcp/src/socket/tcp/congestion/departure.rs"]
+mod departure;
 mod debug;
 mod device;
 mod kick;

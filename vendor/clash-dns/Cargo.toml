@@ -23,5 +23,5 @@ hickory-net = { version = "0.26", default-features = false, features = ["https-a
 hickory-server = { version = "0.26", default-features = false, features = ["https-aws-lc-rs", "h3-aws-lc-rs"] }
 hickory-proto = { version = "0.26", default-features = false, features = ["dnssec-aws-lc-rs"] }
 
-
-
+[lints]
+workspace = true
