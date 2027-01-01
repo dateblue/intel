@@ -72,7 +72,7 @@ impl Lane {
                 user: OnceLock::new(),
             })
         });
-        Self(self.0.clone(), arm)
+        Self(self.0.clone(), arm, super::offered(h) && crate::matches_mode(h, super::GUARD, "1", true))
     }
     pub fn negotiated(&self) -> bool {
         self.1.is_some()

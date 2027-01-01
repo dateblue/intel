@@ -76,9 +76,8 @@ struct State {
     progress: Progress,
     // One window lease per physical connection, not per concurrent POST.
     lease: Mutex<Option<Lease>>,
-    // On a concurrent cold start, probe the download BDP before
-    // exposing a full multi-MiB stream window on every socket.
-    ramp: Ramp,
+    // An advisory for the origin writer. It never changes H2 credit.
+    guard_until: Option<Instant>,
     ping_started: AtomicUsize,
     low_ms: AtomicUsize,
     bulk_tick: [AtomicUsize; 2],
@@ -112,57 +111,7 @@ pub(super) struct Permit(
     Arc<State>,
     [AtomicUsize; 2],
     std::sync::atomic::AtomicU8,
-    Mutex<Flight>,
 );
-
-const START_CREDIT: usize = 128 * 1024;
-
-/// Initial per-stream credit for a cold H2 burst. Zero keeps the normal
-/// single-flow profile. Use the active count at the end of TLS, not a
-/// persistent cap. Later growth depends on actual delivery.
-pub fn burst_credit(active: usize) -> usize {
-    if active < 3 {
-        return 0;
-    }
-    (512 * 1024 / active).clamp(64 * 1024, START_CREDIT)
-}
-
-#[derive(Default)]
-pub struct Flight {
-    start: Option<Instant>,
-    bytes: usize,
-    credit: usize,
-}
-
-impl Flight {
-    // Ignore the first read, stalls and application backpressure. Grow only
-    // for a stream that is filling a substantial share of its own window.
-    pub fn filled(&mut self, now: Instant, n: usize, credit: usize, rtt: usize, blocked: bool) -> bool {
-        if blocked || self.credit != credit || self.start.is_none() {
-            self.credit = credit;
-            self.start = (!blocked).then_some(now);
-            self.bytes = 0;
-            return false;
-        }
-        let dt = now.saturating_duration_since(self.start.unwrap());
-        self.bytes = self.bytes.saturating_add(n);
-        let span = (2 * rtt).clamp(12, 450);
-        if dt < Duration::from_millis(span as u64) {
-            return false;
-        }
-        let grow = dt <= Duration::from_millis((4 * span) as u64)
-            && self.bytes as u128 * (rtt as u128) * 2 >= dt.as_millis() * credit as u128;
-        self.start = Some(now);
-        self.bytes = 0;
-        grow
-    }
-}
-
-struct Ramp {
-    rtt: AtomicUsize,
-    credit: AtomicUsize, // zero when normal automatic window control has taken over
-    grow: Notify,
-}
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -234,19 +183,6 @@ impl Permit {
         self.account(n, 1);
         let p = &self.0.progress;
         let now = p.received();
-        let ramp = &self.0.ramp;
-        let credit = ramp.credit.load(Ordering::Relaxed);
-        if credit != 0 && n != 0 {
-            let rtt = ramp.rtt.load(Ordering::Relaxed).clamp(6, 300);
-            if self
-                .3
-                .lock()
-                .unwrap()
-                .filled(now, n, credit, rtt, downstream_blocked)
-            {
-                ramp.grow.notify_one();
-            }
-        }
         p.measure.notify_one();
         if let Some(lease) = self.0.lease.lock().unwrap().as_mut() {
             if downstream_blocked {
@@ -298,7 +234,6 @@ impl State {
             sender,
             Permit(
                 self.clone(),
-                Default::default(),
                 Default::default(),
                 Default::default(),
             ),
@@ -499,14 +434,11 @@ impl MuxConn {
         // A full stream must leave other streams some connection credit.
         // The 4 MiB reserve is per connection even when a stream grows.
         let initial = lease.n as u32;
-        let probe = if window == 0 && initial == BASE_WINDOW {
-            burst_credit(active)
-        } else {
-            0
-        };
-        let stream = if probe != 0 { probe as u32 } else { initial };
+        if std::env::var_os("SB_TEST_TRACE").is_some() {
+            eprintln!("SB-XHTTP initial window {initial}");
+        }
         let (sender, mut conn) = h2::client::Builder::new()
-            .initial_window_size(stream)
+            .initial_window_size(initial)
             .initial_connection_window_size(initial + BASE_WINDOW)
             .max_frame_size(FRAME)
             .max_header_list_size(HEADERS)
@@ -534,11 +466,8 @@ impl MuxConn {
             awaiting: AtomicUsize::new(0),
             lease: Mutex::new(Some(lease)),
             progress: Progress::new(fast),
-            ramp: Ramp {
-                rtt: AtomicUsize::new(usize::MAX),
-                credit: AtomicUsize::new(probe),
-                grow: Notify::new(),
-            },
+            guard_until: (active >= 3 && window == 0 && initial == BASE_WINDOW)
+                .then(|| Instant::now() + Duration::from_secs(3)),
             ping_started: AtomicUsize::new(0),
             low_ms: AtomicUsize::new(0),
             bulk_tick: Default::default(),
@@ -563,19 +492,9 @@ impl MuxConn {
                         let _ = timeout(Duration::from_secs(2), &mut conn).await;
                         break;
                     }
-                    _ = state.ramp.grow.notified() => {
-                        let old = state.ramp.credit.load(Ordering::Relaxed);
-                        if old != 0 {
-                            let next = (old * 2).min(initial as usize);
-                            if conn.set_initial_window_size(next as u32).is_ok() {
-                                state.ramp.credit.store(if next == initial as usize {0} else {next},Ordering::Relaxed);
-                            }
-                        }
-                    }
                     size = updates.next() => {
                         updates.apply(size, |n| {
                             if conn.set_initial_window_size(n).is_err() { return false; }
-                            state.ramp.credit.store(0,Ordering::Relaxed);
                             conn.set_target_window_size(n + BASE_WINDOW);
                             if std::env::var_os("SB_TEST_TRACE").is_some() {
                                 eprintln!("SB-XHTTP rx window {n}");
@@ -642,6 +561,10 @@ impl MuxConn {
                 http::HeaderValue::from_static(super::link::VERSION),
             );
         }
+        let guard = link && state.guard_until.is_some_and(|until| Instant::now() < until);
+        if guard {
+            super::link::request_queue_guard(req.headers_mut());
+        }
         let repair = link && super::link::offer_repair(req.headers_mut());
         let limit = state.header_limit();
         let (sender, permit) = timeout(limit, state.admit()).await.map_err(|_| {
@@ -706,7 +629,6 @@ impl MuxConn {
                     return Err(invalid("XMUX delivery mode changed"));
                 }
             }
-            state.ramp.rtt.fetch_min(header_ms, Ordering::Relaxed);
             state.progress.received();
             stats::POSTS.fetch_add(1, Ordering::Relaxed);
             let mut admission = state.admission.lock().unwrap();
@@ -718,6 +640,7 @@ impl MuxConn {
         };
         let mut stream = Stream::with_receiver(None, tx, fast);
         stream.pooled = Some(permit);
+        stream.queue_guard = guard;
         if let Some((_, cert, paired)) = known {
             stream.repair = paired;
             // HEADERS and first flight overlap. No retry boundary remains once
@@ -1004,45 +927,37 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn cold_start_budget_tracks_concurrency() {
-        for n in 0..3 {
-            assert_eq!(burst_credit(n), 0);
+    #[tokio::test]
+    async fn auto_burst_and_manual_credit_reach_the_peer() {
+        for (active, fixed, guard) in [(8, 0, true), (1, 0, false), (4, 1 << 20, false)] {
+            let (client, server) = duplex(65536);
+            let task = tokio::spawn(async move {
+                // Avoid the server test fixture's 400 KiB local buffering
+                // limit masking the stream credit advertised by the client.
+                let mut h2 = h2::server::Builder::new()
+                    .max_send_buffer_size(8 << 20)
+                    .handshake::<_, Bytes>(server).await.unwrap();
+                let (request, mut reply) = h2.accept().await.unwrap().unwrap();
+                let offered = request.headers().contains_key(crate::link::GUARD);
+                let mut tx = reply.send_response(link_response(), false).unwrap();
+                tx.reserve_capacity(8 << 20);
+                let observed;
+                // Drive the connection while the peer's SETTINGS are applied.
+                tokio::select! {
+                    _ = h2.accept() => panic!("unexpected end of connection"),
+                    n = std::future::poll_fn(|cx|tx.poll_capacity(cx)) => {
+                        observed = n.unwrap().unwrap();
+                    }
+                }
+                (offered, observed)
+            });
+            let c = MuxConn::with_load(client, "example.org", "/m", fixed, true, &Hint::default(), active)
+                .await.unwrap();
+            let _held = c.open_link(false, true).await;
+            let (offered, credit) = timeout(Duration::from_secs(3),task).await.unwrap().unwrap();
+            assert_eq!(offered, guard);
+            assert_eq!(credit, if fixed == 0 {4 << 20} else {fixed});
         }
-        assert_eq!(burst_credit(3), 128 * 1024);
-        assert_eq!(burst_credit(4), 128 * 1024);
-        for n in 4..=8 {
-            assert!(n * burst_credit(n) <= 512 * 1024);
-            assert!(burst_credit(n) >= burst_credit(n + 1));
-        }
-        assert_eq!(burst_credit(8), 64 * 1024);
-        assert_eq!(burst_credit(64), 64 * 1024);
-    }
-
-    #[test]
-    fn burst_uses_per_post_delivery_and_ignores_read_stalls() {
-        let t = Instant::now();
-        let mut f = Flight::default();
-        for (ms, n, blocked, grow) in [
-            (0, 128000, false, false),
-            (80, START_CREDIT / 2, false, false),
-            (160, START_CREDIT, false, true),
-            (240, 95000, true, false),
-            (320, 120000, false, false),
-            (820, 900000, false, false),
-        ] {
-            assert_eq!(
-                f.filled(t + Duration::from_millis(ms), n, START_CREDIT, 40, blocked),
-                grow
-            );
-        }
-        assert!(!f.filled(
-            t + Duration::from_millis(900),
-            200000,
-            2 * START_CREDIT,
-            40,
-            false
-        ));
     }
 
     #[tokio::test]

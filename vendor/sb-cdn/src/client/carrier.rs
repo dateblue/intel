@@ -103,7 +103,7 @@ impl Carrier {
         if pooled {
             match &tx {
                 Sender::H2(..) => &H2,
-                Sender::H3(_) => &H3,
+                Sender::H3(..) => &H3,
             }
             .fetch_add(1, Relaxed);
         }
@@ -134,11 +134,11 @@ impl Carrier {
     fn capacity(&self) -> usize {
         match &self.0.tx {
             Sender::H2(tx, _) => (tx.current_max_send_streams() / 9).clamp(1, 4),
-            Sender::H3(_) => 4,
+            Sender::H3(..) => 4,
         }
     }
     pub fn h3(&self) -> bool {
-        matches!(&self.0.tx, Sender::H3(_))
+        matches!(&self.0.tx, Sender::H3(..))
     }
     pub fn reusable(&self) -> bool {
         let state = &self.0.state;

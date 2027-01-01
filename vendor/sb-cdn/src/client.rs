@@ -110,6 +110,7 @@ impl AsyncWrite for Tunnel {
 }
 pub struct Pending {
     pub repair: bool,
+    pub queue_guard: bool,
     pub adaptive: bool,
     io: DuplexStream,
     tasks: Tasks,
@@ -129,24 +130,28 @@ impl Pending {
     }
 }
 
-// Each download measures its own delivery. Only the H2 driver may
-// change SETTINGS. Reuse the direct path's initial per-flow budget.
-const CEILING: usize = 8 << 20;
-struct EdgeRamp {
-    credit: std::sync::atomic::AtomicUsize,
-    grow: tokio::sync::Notify,
+use sb_h2::{BASE_WINDOW, EdgeWindow, Hint};
+#[derive(Clone)]
+struct EdgeH2 {
+    window: EdgeWindow,
+    guard_until: Option<tokio::time::Instant>,
+}
+#[derive(Clone)]
+struct EdgeH3 {
+    window: EdgeWindow,
+    connection: quinn::Connection,
 }
 
 #[derive(Clone)]
 enum Sender {
-    H2(h2::client::SendRequest<Bytes>, Option<Arc<EdgeRamp>>),
-    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>),
+    H2(h2::client::SendRequest<Bytes>, EdgeH2),
+    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, EdgeH3),
 }
 impl Sender {
     fn request(&self, url: &str, post: bool) -> Result<http::Request<()>> {
         let version = match self {
             Self::H2(..) => http::Version::HTTP_2,
-            Self::H3(_) => http::Version::HTTP_3,
+            Self::H3(..) => http::Version::HTTP_3,
         };
         let mut b = http::Request::builder()
             .uri(url)
@@ -167,7 +172,8 @@ impl Sender {
         url: &str,
         jobs: &mut Tasks,
         link: bool,
-    ) -> Result<(DuplexStream, bool, bool, bool)> {
+    ) -> Result<(DuplexStream, bool, bool, bool, bool)> {
+        let mut guarded = false;
         let supports_fin;
         let mut request = self.request(url, false)?;
         if link {
@@ -179,43 +185,46 @@ impl Sender {
         let want = link && matches!(self, Self::H2(..)) && sb_h2::link::offer_repair(request.headers_mut());
         let (mut out, mut sink) = duplex(BUFFER);
         match self.clone() {
-            Self::H2(tx, ramp) => {
+            Self::H2(tx, edge) => {
+                if link && edge.guard_until.is_some_and(|t| tokio::time::Instant::now() < t) {
+                    sb_h2::link::request_queue_guard(request.headers_mut());
+                    guarded = true;
+                }
                 let mut tx = tx.ready().await?;
                 let sent = tokio::time::Instant::now();
                 let response = tx.send_request(request, true)?.0.await?;
-                let rtt = sent.elapsed().as_millis().clamp(6, 300) as usize;
                 check_response(&response)?;
+                edge.window.sample(sent.elapsed());
                 supports_fin = field(response.headers(), FIN, VERSION);
                 let mut body = response.into_body();
                 jobs.spawn(async move {
-                    let mut flight = sb_h2::BurstSample::default();
                     while let Some(data) = body.data().await {
                         let buf = data?;
-                        let size = ramp.as_ref().map_or(0, |r| r.credit.load(std::sync::atomic::Ordering::Relaxed));
-                        let started = (size != 0).then(tokio::time::Instant::now);
+                        let start = tokio::time::Instant::now();
                         sink.write_all(&buf).await?;
                         body.flow_control().release_capacity(buf.len())?;
-                        if let (Some(r), Some(start)) = (&ramp, started) {
-                            let now = tokio::time::Instant::now();
-                            let blocked = now.duration_since(start) >= Duration::from_millis(2);
-                            if flight.filled(now, buf.len(), size, rtt, blocked) {
-                                r.grow.notify_one();
-                            }
-                        }
+                        edge.window.delivered(buf.len(), start.elapsed() >= Duration::from_millis(2));
                     }
                     Ok(())
                 });
             }
-            Self::H3(mut tx) => {
+            Self::H3(mut tx, edge) => {
                 let mut stream = tx.send_request(request).await?;
                 stream.finish().await?;
                 let response = stream.recv_response().await?;
                 check_response(&response)?;
                 supports_fin = field(response.headers(), FIN, VERSION);
                 jobs.spawn(async move {
+                    let mut sample = tokio::time::Instant::now();
                     while let Some(mut buf) = stream.recv_data().await? {
                         let bytes = buf.copy_to_bytes(buf.remaining());
+                        let start = tokio::time::Instant::now();
+                        if start >= sample {
+                            edge.window.sample(edge.connection.rtt());
+                            sample = start + Duration::from_millis(200);
+                        }
                         sink.write_all(&bytes).await?;
+                        edge.window.delivered(bytes.len(), start.elapsed() >= Duration::from_millis(2));
                     }
                     Ok(())
                 });
@@ -229,7 +238,7 @@ impl Sender {
             adaptive || &pre == PREAMBLE,
             "unexpected CDN response prefix"
         );
-        Ok((out, supports_fin, adaptive, repair))
+        Ok((out, supports_fin, adaptive, repair, guarded && adaptive))
     }
     async fn post(&self, url: &str, data: Bytes) -> Result<(u16, bool)> {
         let mut request = self.request(url, true)?;
@@ -246,7 +255,7 @@ impl Sender {
                 let res = r.await?;
                 Ok((res.status().as_u16(), field(res.headers(), HEADER, VERSION)))
             }
-            Self::H3(mut tx) => {
+            Self::H3(mut tx, _) => {
                 let mut stream = tx.send_request(request).await?;
                 if !data.is_empty() {
                     stream.send_data(data).await?;
@@ -343,6 +352,7 @@ async fn download(
 }
 
 pub struct Client {
+    windows: Hint,
     sni: String,
     path: String,
     tls: rustls::ClientConfig,
@@ -369,6 +379,7 @@ impl Client {
         .with_root_certificates(roots)
         .with_no_client_auth();
         Ok(Self {
+            windows: Hint::default(),
             sni: sni.into(),
             path: path.into(),
             tls,
@@ -397,36 +408,33 @@ impl Client {
             stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]),
             "CDN did not negotiate h2"
         );
-        let credit = if pooled { sb_h2::burst_credit(cold_burst()) } else { 0 };
-        let ramp = (credit != 0).then(|| Arc::new(EdgeRamp {
-            credit: credit.into(),
-            grow: tokio::sync::Notify::new(),
-        }));
-        let initial = if credit != 0 { credit } else if pooled { CEILING } else { 4 << 20 };
+        let guard_until = (pooled && cold_burst() >= 3)
+            .then(|| tokio::time::Instant::now() + Duration::from_secs(3));
+        let (window, mut updates) = EdgeWindow::new(&self.windows);
         let (tx, mut connection) = h2::client::Builder::new()
-            .initial_window_size(initial as u32)
-            .initial_connection_window_size(if pooled { 16 << 20 } else { 8 << 20 })
+            .initial_window_size(BASE_WINDOW)
+            .initial_connection_window_size(2 * BASE_WINDOW)
             .max_header_list_size(HEADERS)
             .handshake(stream)
             .await?;
         Ok(Carrier::new(
-            Sender::H2(tx, ramp.clone()),
+            Sender::H2(tx, EdgeH2 { window, guard_until }),
             async move {
-                if let Some(r) = ramp {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    while r.credit.load(Relaxed) != 0 {
-                        tokio::select! {
-                            _ = &mut connection => return,
-                            _ = r.grow.notified() => {
-                                let next = (r.credit.load(Relaxed) * 2).min(CEILING);
-                                if connection.set_initial_window_size(next as u32).is_ok() {
-                                    r.credit.store(if next == CEILING { 0 } else { next }, Relaxed);
+                loop {
+                    tokio::select! {
+                        _ = &mut connection => return,
+                        size = updates.next() => {
+                            updates.apply(size, |n| {
+                                if connection.set_initial_window_size(n).is_err() { return false; }
+                                connection.set_target_window_size(n + BASE_WINDOW);
+                                if std::env::var_os("SB_TEST_TRACE").is_some() {
+                                    eprintln!("SB-CDN H2 rx window {n}");
                                 }
-                            }
+                                true
+                            });
                         }
                     }
                 }
-                let _ = connection.await;
             },
             pooled,
         ))
@@ -448,17 +456,37 @@ impl Client {
         let cfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         let mut client = quinn::ClientConfig::new(Arc::new(cfg));
         let mut transport = quinn::TransportConfig::default();
+        // QUIC only allows a live connection-level update. Each stream
+        // stays limited by the current aggregate credit plus its own ceiling.
+        let (window, mut updates) = EdgeWindow::new(&self.windows);
+        transport.stream_receive_window((4 * BASE_WINDOW).into());
+        transport.receive_window(BASE_WINDOW.into());
         transport.keep_alive_interval(Some(Duration::from_secs(15)));
         client.transport_config(Arc::new(transport));
         ep.set_default_client_config(client);
         let conn = ep.connect(peer, &self.sni)?.await?;
         let (mut driver, tx) = h3::client::builder()
-            .build::<_, _, Bytes>(h3_quinn::Connection::new(conn))
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
             .await?;
         Ok(Carrier::new(
-            Sender::H3(tx),
+            Sender::H3(tx, EdgeH3 { window, connection: conn.clone() }),
             async move {
-                let _ = driver.wait_idle().await;
+                let idle = driver.wait_idle();
+                tokio::pin!(idle);
+                loop {
+                    tokio::select! {
+                        _ = &mut idle => break,
+                        size = updates.next() => {
+                            updates.apply(size, |n| {
+                                conn.set_receive_window(n.into());
+                                if std::env::var_os("SB_TEST_TRACE").is_some() {
+                                    eprintln!("SB-CDN H3 rx window {n}");
+                                }
+                                true
+                            });
+                        }
+                    }
+                }
                 drop(ep);
             },
             pooled,
@@ -473,7 +501,7 @@ impl Client {
         tasks.session = Some(session);
         let id = u128::from_be_bytes(enc::random::<16>()?);
         let base = format!("https://{}{}", self.sni, self.path);
-        let (down, fin, adaptive, repair) = tx
+        let (down, fin, adaptive, repair, queue_guard) = tx
             .get(&format!("{base}/down/{id:032x}"), &mut tasks, link)
             .await?;
         let finish = if fin {
@@ -500,6 +528,7 @@ impl Client {
             tasks,
             adaptive,
             repair,
+            queue_guard,
         })
     }
 }

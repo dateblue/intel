@@ -99,6 +99,120 @@ impl History {
         Some(Duration::from_micros(us.clamp(200, 1500)))
     }
 }
+// Keep the full advertised H2 window. Only competing cold downloads ask the
+// origin to meter the first burst until forward delivery can be measured.
+// No dependency on a reliable reverse channel. Missing reports fail open.
+#[derive(Default)]
+struct StartGuard {
+    start: Option<u64>,
+    next: u64,
+    sample: Option<Point>,
+    rate: u64,
+    min_rtt: u64,
+    clear: u8,
+    probe_at: Option<u64>,
+    waiting: Option<u64>,
+    done: bool,
+}
+
+impl StartGuard {
+    const HEAD: u64 = 128 * 1024;
+    const STEP: u64 = CHUNK as u64;
+    const FAST: u64 = 4 * 1024 * 1024;
+    fn report(&mut self, p: Point, blocked: bool) {
+        if self.done { return; }
+        let Some(prev) = self.sample.replace(p) else {
+            self.min_rtt = p.ack.saturating_sub(p.tx);
+            return;
+        };
+        let rx = p.rx.saturating_sub(prev.rx);
+        let tx = p.tx.saturating_sub(prev.tx);
+        let bytes = p.bytes.saturating_sub(prev.bytes);
+        if blocked || rx == 0 || rx > 600_000 || bytes < Self::STEP || tx > rx + 30_000 {
+            return;
+        }
+        // Compare deltas on the receiving clock. A late report or an idle
+        // sender cannot by itself turn a fast downlink into a slow one.
+        let rate = bytes.saturating_mul(1_000_000) / rx;
+        // Require a second, larger sample. A single coalesced read can
+        // look fast on a narrow path. Let it buy just one bounded flight.
+        let quick = rate >= 5 * 1024 * 1024 && bytes >= 2 * Self::STEP;
+        if quick {
+            if bytes >= Self::HEAD && self.probing(p.ack) {
+                self.done = true;
+            } else {
+                self.probe_at = Some(p.ack);
+            }
+            return;
+        }
+        if bytes >= Self::HEAD {
+            self.probe_at = None;
+        }
+        if bytes >= 2 * Self::STEP && rx <= tx + 10_000 {
+            self.clear = self.clear.saturating_add(1).min(2);
+        } else {
+            self.clear = 0;
+        }
+        let rate = rate.min(Self::FAST);
+        self.rate = if self.rate == 0 { rate } else { (self.rate * 3 + rate) / 4 };
+        self.min_rtt = self.min_rtt.min(p.ack.saturating_sub(p.tx));
+    }
+
+    fn probing(&self, now: u64) -> bool {
+        self.probe_at.is_some_and(|t| now.saturating_sub(t) < 550_000)
+    }
+
+    fn pause(&mut self, now: u64, sent: u64, edge: bool) -> Option<Duration> {
+        if self.done || sent < Self::HEAD || sent < self.next { return None; }
+        let age = now.saturating_sub(*self.start.get_or_insert(now));
+        let timeout = if edge { 900_000 } else { 600_000 };
+        let stale = self.sample.map_or(age, |p| now.saturating_sub(p.ack));
+        if stale >= timeout || age >= 4_000_000 {
+            self.done = true;
+            return None;
+        }
+        let outstanding = sent.saturating_sub(self.sample.map_or(0, |p| p.bytes));
+        // Soft limit on bytes ahead of the reader. On a paced high-BDP
+        // path permit small probes until a genuinely fast sample arrives.
+        // While queued, re-check the peer's byte count on each timer tick.
+        // A freshly opened socket often measures the first queue as part
+        // of its RTT. Do not feed that queue back into every writer's budget.
+        let thin = (1..3 * 1024 * 1024).contains(&self.rate) && !self.probing(now);
+        let limit = if self.probing(now) {
+            3 * Self::HEAD
+        } else if thin {
+            let floor = if edge { 3 } else { 2 } * Self::STEP;
+            let flight = self.rate * self.min_rtt.min(55_000) / 1_000_000;
+            floor.max(flight + Self::STEP / 2).min(floor + Self::STEP)
+        } else {
+            let flight = self.rate * self.min_rtt.min(120_000) / 1_000_000;
+            let margin = if edge { 3 } else { 2 };
+            let probe = u64::from(self.clear) * Self::STEP;
+            (flight + margin * Self::STEP + probe).max(Self::HEAD)
+        };
+        if outstanding < limit {
+            self.waiting = None;
+            return None;
+        }
+        let waited = now.saturating_sub(*self.waiting.get_or_insert(now));
+        // On a narrow path smaller bursts need not mean idle gaps. Pace
+        // the next quantum by recent delivery until the outstanding queue
+        // exceeds two budgets. Missing feedback still has a hard time cap.
+        let interval = if thin && outstanding < 2 * limit {
+            (Self::STEP * 1_000_000 / self.rate).clamp(16_000, 72_000)
+        } else {
+            72_000
+        };
+        if waited >= interval {
+            // Always make progress, even if the peer skipped a REPORT.
+            self.waiting = None;
+            self.next = sent.saturating_add(Self::STEP);
+            return None;
+        }
+        Some(Duration::from_micros((interval - waited).min(8_000)))
+    }
+}
+
 pub struct Io<T> {
     io: T,
     stripe: Option<Box<Stripe>>,
@@ -115,6 +229,7 @@ pub struct Io<T> {
     rx_tick: u64,
     rx_blocked: bool,
     read_ready: Option<u64>,
+    guard: Option<Box<StartGuard>>,
     tx_history: History,
     rx_history: History,
     frame: BytesMut,
@@ -144,6 +259,7 @@ impl<T> Io<T> {
         let frame = BytesMut::new();
         let stripe = Stripe::new(&lane);
         Self {
+            guard: (lane.2 && lane.0.send == 1).then(Box::default),
             stripe,
             io,
             lane,
@@ -217,11 +333,15 @@ impl<T> Io<T> {
             s.confirmed();
         }
         self.lane.counters().feedback.fetch_add(1, Relaxed);
+        let blocked = self.field(2) & BLOCKED != 0;
+        if let Some(g) = self.guard.as_mut() {
+            g.report(p, blocked);
+        }
         self.tx_history.sample(
             &self.lane,
             self.lane.0.send,
             p,
-            self.field(2) & BLOCKED != 0,
+            blocked,
             true,
         );
     }
@@ -232,8 +352,24 @@ impl<T> Io<T> {
             ready!(timer.as_mut().poll(cx));
             self.delay = None;
         }
+        let tick = self.tick();
+        if let Some(g) = &mut self.guard {
+            if let Some(pause) = g.pause(tick, self.tx, self.lane.0.path.0.edge) {
+                if !self.paced {
+                    self.lane.counters().paced.fetch_add(1, Relaxed);
+                    self.paced = true;
+                }
+                self.slice = 0;
+                let mut delay = Box::pin(tokio::time::sleep(pause));
+                if delay.as_mut().poll(cx).is_pending() {
+                    self.delay = Some(delay);
+                    return Poll::Pending;
+                }
+            }
+            if g.done { self.guard = None; }
+        }
         let lane = &self.lane.0.fair;
-        let idle = self.tick().saturating_sub(self.stamp);
+        let idle = tick.saturating_sub(self.stamp);
         if idle > 100_000 {
             self.recent = 0;
             self.slice = 0;
@@ -309,7 +445,21 @@ impl<T: AsyncWrite + Unpin> Io<T> {
         } else {
             (16_384, 45_000, 524_288)
         };
-        if n < floor
+        // Two pairs of reports sample inside each flight. Time between
+        // flights includes the network round trip, so do not require the
+        // inter-flight sample to be fast. Short replies send no extra probe.
+        let early = self.lane.2 && self.lane.0.send == 0 && self.rx_checkpoint < 3 * StartGuard::HEAD;
+        if early {
+            let mark = match self.rx_checkpoint {
+                0 => StartGuard::STEP,
+                n if n < StartGuard::HEAD => StartGuard::HEAD,
+                n if n < 7 * StartGuard::STEP => 7 * StartGuard::STEP,
+                _ => 3 * StartGuard::HEAD,
+            };
+            if self.rx < mark {
+                return;
+            }
+        } else if n < floor
             || (elapsed < interval
                 && (n < threshold || elapsed < if edge { 40_000 } else { 8_000 }))
         {
@@ -639,6 +789,93 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lead_guard_never_waits_for_an_ack_or_blocks_short_data() {
+        let mut g = StartGuard::default();
+        let head = StartGuard::HEAD;
+        assert!(g.pause(1, head - 1, false).is_none());
+        assert!(g.pause(1, head, false).is_some());
+        assert!(g.pause(8_001, head, false).is_some());
+        assert!(g.pause(72_001, head, false).is_none());
+        assert!(g.pause(72_002, head + 1, false).is_none());
+        assert!(g.pause(601_000, head * 2, false).is_none());
+        assert!(g.done);
+        let mut edge = StartGuard::default();
+        assert!(edge.pause(0, head, true).is_some());
+        assert!(edge.pause(72_000, head, true).is_none());
+        assert!(edge.pause(899_999, head * 2, true).is_some());
+        assert!(edge.pause(900_000, head * 3, true).is_none());
+    }
+
+    #[test]
+    fn guard_uses_forward_delivery_and_ages_out_weak_samples() {
+        let mut g = StartGuard::default();
+        let first = Point { bytes: 65_536, tx: 20_000, rx: 40_000, ack: 60_000 };
+        let slow = Point { bytes: 131_072, tx: 30_000, rx: 92_000, ack: 112_000 };
+        g.report(first, false);
+        g.report(slow, false);
+        assert!(g.pause(113_000, 170_000, false).is_none());
+        let wait = g.pause(120_000, 500_000, false).unwrap();
+        assert_eq!(wait, Duration::from_millis(8));
+        g.report(Point { bytes: 448_000, tx: 111_000, rx: 320_000, ack: 350_000 }, false);
+        assert!(g.pause(350_001, 500_000, false).is_none());
+        assert!(g.pause(970_000, 700_000, false).is_none());
+        let mut fast = StartGuard::default();
+        fast.report(first, false);
+        fast.report(Point { bytes: 222_000, rx: 50_000, ack: 280_000, ..slow }, false);
+        assert!(!fast.done, "one compressed sample must not remove the guard");
+        assert!(fast.pause(281_000, 450_000, false).is_none());
+        assert!(fast.pause(282_000, 800_000, false).is_some());
+        fast.report(Point { bytes: 420_000, tx: 43_000, rx: 65_000, ack: 320_000 }, false);
+        assert!(fast.done, "late reverse delivery did not slow the forward path");
+        let mut cold = StartGuard::default();
+        cold.report(Point { bytes: StartGuard::STEP, ..first }, false);
+        cold.report(Point { bytes: StartGuard::HEAD, rx: 49_000, ack: 121_000, ..slow }, false);
+        assert!(cold.probing(122_000));
+        assert!(!cold.probing(700_000));
+        cold.report(Point { bytes: 7 * StartGuard::STEP, tx: 125_000, rx: 142_000, ack: 199_000 }, false);
+        assert!(cold.probing(200_000), "RTT between trains is not delivery speed");
+        cold.report(Point { bytes: 3 * StartGuard::HEAD, tx: 135_000, rx: 290_000, ack: 350_000 }, false);
+        assert!(!cold.done && !cold.probing(350_001));
+        assert!(cold.pause(350_010, 760_000, true).is_some());
+        let mut local = StartGuard::default();
+        local.report(first, false);
+        local.report(slow, true);
+        assert_eq!(local.rate, 0);
+    }
+
+    #[test]
+    fn narrow_link_does_not_budget_for_an_inflated_first_rtt() {
+        for edge in [false, true] {
+            let mut g = StartGuard {
+                rate: 1_024_000,
+                min_rtt: 390_000,
+                sample: Some(Point { bytes: 200_000, ack: 400_000, ..Point::default() }),
+                ..StartGuard::default()
+            };
+            let sent = 200_000 + 110_000;
+            assert!(g.pause(400_000, sent, edge).is_some());
+            assert!(g.pause(424_000, sent, edge).is_some());
+            assert!(g.pause(432_000, sent, edge).is_none());
+            assert!(g.pause(433_000, 700_000, edge).is_some());
+            assert!(g.pause(465_000, 700_000, edge).is_some());
+            assert!(g.pause(505_000, 700_000, edge).is_none());
+        }
+    }
+
+    #[test]
+    fn guard_is_per_post_and_requires_delivery_mode() {
+        let mut headers = http::HeaderMap::new();
+        let origin = Lane::server(false);
+        crate::link::request_queue_guard(&mut headers);
+        assert!(!origin.server_repair(&headers, 1).2);
+        headers.insert(crate::link::HEADER, crate::link::VERSION.parse().unwrap());
+        assert!(origin.server_repair(&headers, 1).2);
+        assert!(!origin.2);
+        headers.append(crate::link::GUARD, "1".parse().unwrap());
+        assert!(!origin.server_repair(&headers, 1).2);
+    }
+
     #[test]
     fn lead_budget_is_advisory_and_filter_respects_reverse_delay() {
         let lane = Lane::server(false);

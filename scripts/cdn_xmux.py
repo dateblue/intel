@@ -38,7 +38,7 @@ def edge_pair(exe, origin, link_port, socks, enabled, mode):
     return server, client
 
 
-def run(exe, mode, enabled, timing=False, older=None, reverse=False):
+def run(exe, mode, enabled, timing=False, older=None, reverse=False, peer_repair=False, bulk=False):
     label = mode + ("-pool" if enabled else "-per-session")
     with contextlib.ExitStack() as st:
         target = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
@@ -77,6 +77,22 @@ def run(exe, mode, enabled, timing=False, older=None, reverse=False):
                 r = c.getresponse()
                 assert r.status == 200
                 return json.loads(r.read())[field]
+        if bulk:
+            # A single long session traverses the real origin and (in H3
+            # mode) the loopback QUIC edge. Require size, digest and EOF.
+            size = 40 * 1024 * 1024
+            endpoint = mux.Listener(st, mux.HalfCloseTarget, target_first=False, finished=Future(),
+                                    upload=os.urandom(size + 37), download=os.urandom(size + 91))
+            with lb.proxy(socks) as raw:
+                raw.settimeout(60)
+                lb.request(raw, 1, endpoint.port)
+                mux.half_close(raw, endpoint)
+            for side in ("client", "origin"):
+                trace = Path(side + ".json.log").read_text(errors="replace").splitlines()
+                levels = [int(line.split()[-1]) for line in trace if "SB-CDN " in line and " window " in line]
+                assert levels in ([], [8 << 20], [8 << 20, 16 << 20]), levels
+                print(f"PASS {label} {side} aggregate or stream window bytes {[4 << 20] + levels}", flush=True)
+            return
         if timing:
             # Real TLS, H2 and application authentication. Exclude only the
             # explicit wait for a previous session to finish between probes.
@@ -120,7 +136,7 @@ def run(exe, mode, enabled, timing=False, older=None, reverse=False):
             assert len(paths) == 1 and paths[0]["edge"] and paths[0]["counters"]["flows"] == 9, paths
             assert paths[0]["transport"] == "CDN "+mode.upper(), paths
             assert paths[0]["counters"]["early"] == 0, paths
-            capable = mode=="h2" and not older and os.getenv('SB_XMUX_REPAIR') not in ('off','false','0')
+            capable = mode=="h2" and (not older or peer_repair) and os.getenv('SB_XMUX_REPAIR') not in ('off','false','0')
             assert paths[0]['counters'].get('repair_sessions',0)==(9 if capable else 0),paths
         else:
             assert not any(m.values()), m
@@ -138,21 +154,31 @@ def run(exe, mode, enabled, timing=False, older=None, reverse=False):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("exe",type=Path)
-    ap.add_argument("--previous",type=Path,help="test the 2.7.8 binary in both roles")
+    version = ap.add_mutually_exclusive_group()
+    version.add_argument("--previous", type=Path, help="test 2.7.8 in both roles without repair")
+    version.add_argument("--peer", type=Path, help="test another 2.7.9 build in both roles with repair")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--h3",action="store_true")
     mode.add_argument("--bench-h2",action="store_true")
+    ap.add_argument("--bulk", action="store_true", help="40 MiB each way with adaptive window trace")
     opts = ap.parse_args()
-    previous=str(opts.previous.resolve()) if opts.previous else None
+    if opts.bulk:
+        if opts.previous or opts.peer or opts.bench_h2:
+            ap.error("--bulk supports standalone H2 or --h3")
+        os.environ["SB_TEST_TRACE"] = "1"
+    other = opts.peer or opts.previous
+    previous = str(other.resolve()) if other else None
     binary = str(opts.exe.resolve())
     with tempfile.TemporaryDirectory(prefix="sb-cdn-") as tmp, contextlib.chdir(tmp):
         lb.certs()
         try:
-            if opts.previous:
+            if opts.bulk:
+                run(binary, "h3" if opts.h3 else "h2", True, bulk=True)
+            elif previous:
                 for reverse in (False,True):
                     with tempfile.TemporaryDirectory(dir=tmp) as child, contextlib.chdir(child):
                         lb.certs()
-                        run(binary,"h2",True,older=previous,reverse=reverse)
+                        run(binary,"h2",True,older=previous, reverse=reverse, peer_repair=bool(opts.peer))
             elif opts.bench_h2:
                 run(binary,"h2",False,True)
                 run(binary,"h2",True,True)

@@ -1,5 +1,7 @@
 # SB-XHTTP ENC + CDN
 
+从 2.7.9-fix2 起，CDN H2 下载按流、H3 下载按连接自动调整接收窗口。回源 H2 调整连接总额度，每个上传 POST 仍有独立的长度限制。见[窗口与混合流量测试](R2.7.9-fix2.md)。
+
 既有 CDN 节点保留原域名、密钥、UUID、路径和端口。升级两端后，在对应的 `transport` 增加 `"xmux": true` 即可。模板已开启。每个业务有独立的 GET、编号 POST、会话 ID 和认证。H2 和 H3 各用自己的连接池。CDN 边缘至源站仍为 H2，由服务商调度回源连接。
 
 新客户端在 GET 中声明 `x-sbxhttp-cdn-fin: 1`。源站回应同名头后，最后一个上传分包使用带该头的空 POST。边缘必须透传双向的能力头、空 POST 和原始路径。协商成功后，目标先关闭下载时仍能继续上传。旧端未回应能力头时，沿用旧的结束行为。
@@ -24,7 +26,7 @@ umask 077
 python3 -B docs/cdn/new_pair.py \
   --domain cdn.example.org --port 8443 \
   --cert /opt/sb-rust/cdn.crt --key /opt/sb-rust/cdn.key \
-  --out /root/sb-rust-cdn-r23
+  --out "$HOME/sb-rust-cdn-r23"
 ~~~
 
 工具调用新版内核生成匹配的 ENC 密钥，随机生成 UUID 和路径，通过临时配置执行服务端 `check`，成功后以 0600 权限写入两个新文件。它不会修改现有 JSON、监听端口、改防火墙或重启服务。输出目录存在时会停止。再次生成的材料不能与第一次混用。
@@ -39,7 +41,7 @@ python3 -B docs/cdn/new_pair.py \
 若服务器没有 Python，可在私有目录执行下列命令，用 [服务端模板](cdn/kr-inbound.template.json) 和 [客户端模板](cdn/client-outbound.template.json) 手工填写。先确认文件名空闲。替换所有占位值，两个对象使用相同的新 UUID 和随机路径。私钥只能放在服务端。
 
 ~~~bash
-(umask 077 && set -C && ./sb-rust generate enc-keypair > /root/enc-r23.keys)
+(umask 077 && set -C && ./sb-rust generate enc-keypair > "$HOME/enc-r23.keys")
 cat /proc/sys/kernel/random/uuid
 ~~~
 

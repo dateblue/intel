@@ -29,13 +29,14 @@ MIB = 1 << 20
 
 
 class Budget:
-    def __init__(self):
+    def __init__(self, rate=4_000_000, delay=DELAY):
+        self.rate, self.delay = rate, delay
         self.lock = threading.Lock()
         self.end = 0
 
     def reserve(self, n):
         with self.lock:
-            self.end = max(self.end, time.monotonic() + DELAY) + n / 4_000_000
+            self.end = max(self.end, time.monotonic() + self.delay) + n / self.rate
             return self.end
 
 
@@ -43,7 +44,7 @@ class Pipe(socketserver.BaseRequestHandler):
     def handle(self):
         self.server.opened.append(time.monotonic())
         # Repeatable head-of-line delay on only the first outer connection.
-        stall = opts.stall_ms / 1000 if self.server.accepted[self.client_address] == 0 else 0
+        stall = self.server.stall_ms / 1000 if self.server.accepted[self.client_address] == 0 else 0
         for _ in range(100):
             try:
                 sock = socket.create_connection((lb.H, self.server.origin), timeout=30)
@@ -54,7 +55,7 @@ class Pipe(socketserver.BaseRequestHandler):
             raise TimeoutError("origin unavailable")
         with sock:
             budget = self.server.budget or Budget()
-            pending = queue.Queue(6)
+            pending = queue.Queue(getattr(self.server, "depth", 6))
             done = threading.Event()
             for peer in (sock, self.request):
                 peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -82,7 +83,7 @@ class Pipe(socketserver.BaseRequestHandler):
                 finally:
                     done.set()
 
-            threading.Thread(target=delayed_pipe, args=(self.request, sock, DELAY), daemon=True).start()
+            threading.Thread(target=delayed_pipe, args=(self.request, sock, budget.delay), daemon=True).start()
             threading.Thread(target=drain, daemon=True).start()
             try:
                 while not done.is_set():
@@ -122,7 +123,7 @@ def trial(exe, shared, count, enabled):
         else:
             target = mux.Listener(stack, Target, data=os.urandom(3*MIB+91))
             digest = hashlib.sha256(target.data).digest()
-            pipe = mux.Listener(stack, Pipe, opened=[], origin=lb.port(), budget=Budget() if shared else None)
+            pipe = mux.Listener(stack, Pipe, opened=[], origin=lb.port(), stall_ms=opts.stall_ms, budget=Budget() if shared else None)
         cover = lb.serve(stack, lb.Cover)
         socks = lb.port()
         while socks == pipe.origin:

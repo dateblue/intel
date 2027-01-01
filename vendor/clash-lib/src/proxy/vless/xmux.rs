@@ -541,7 +541,7 @@ impl Handler {
         };
         check_epoch(d.stamp)?;
         let h2: AnyStream = if h2.adaptive() {
-            let meter = meter.client_repair(h2.repair());
+            let meter = meter.client_repair(h2.repair()).client_guard(h2.queue_guard());
             Box::new(link::Io::new(h2, meter))
         } else {
             Box::new(h2)
@@ -641,7 +641,9 @@ impl Pool {
                         .unwrap()
                         .observe(start.elapsed().as_millis() as usize, Instant::now());
                     if pending.adaptive {
-                        lease.meter = Some(carrier.meter.client_repair(pending.repair));
+                        lease.meter = Some(
+                            carrier.meter.client_repair(pending.repair).client_guard(pending.queue_guard)
+                        );
                     }
                     return Ok((pending, carrier.chain, Some(lease)));
                 }

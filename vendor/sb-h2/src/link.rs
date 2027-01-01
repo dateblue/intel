@@ -13,6 +13,11 @@ mod wire;
 pub use stripe::{REPAIR, listener_id, offer_repair, repair_offered};
 pub use wire::Io;
 
+// Optional, request-local scheduling hint. It never changes framing.
+pub(super) const GUARD: &str = "x-sbxhttp-queue";
+pub fn request_queue_guard(h: &mut http::HeaderMap) {
+    h.insert(GUARD, http::HeaderValue::from_static("1"));
+}
 pub const HEADER: &str = "x-sbxhttp-link";
 pub const VERSION: &str = "1";
 pub fn offered(headers: &http::HeaderMap) -> bool {
@@ -363,7 +368,7 @@ impl Signal {
     }
 }
 #[derive(Clone)]
-pub struct Lane(Arc<Carrier>, Option<Arc<stripe::Arm>>);
+pub struct Lane(Arc<Carrier>, Option<Arc<stripe::Arm>>, bool);
 struct Carrier {
     kernel: stripe::Kernel,
     path: Path,
@@ -395,11 +400,17 @@ impl Lane {
                 }),
             }),
             None,
+            false,
         )
     }
     /// The origin never keys bandwidth state by an edge IP or a remote header.
     pub fn server(edge: bool) -> Self {
         Self::new(Path::new("", 0, edge, false), 1)
+    }
+    /// Keep the request's startup policy local to this stream.
+    pub fn client_guard(mut self, on: bool) -> Self {
+        self.2 = on;
+        self
     }
     // An edge may fan in unrelated users. Share only short-write contention
     // on this particular origin connection, never the rate model or history.

@@ -158,6 +158,7 @@ impl Drop for Registration<'_> {
     }
 }
 pub struct Origin {
+    upload_budget: sb_h2::Hint,
     scope: u64,
     xmux: bool,
     tls: tokio_rustls::TlsAcceptor,
@@ -215,6 +216,7 @@ impl Origin {
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Self {
             scope: sb_h2::link::listener_id(),
+            upload_budget: sb_h2::Hint::default(),
             xmux: false,
             tls: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
             key: ServerKey::parse(spec)?,
@@ -275,18 +277,30 @@ impl Origin {
             REQUEST,
             h2::server::Builder::new()
                 .max_concurrent_streams(64)
+                // One bounded POST holds at most PACKET. Only the aggregate
+                // credit can constrain a burst of independently numbered POSTs.
                 .initial_window_size(512 * 1024)
-                .initial_connection_window_size(if self.xmux { 8 << 20 } else { 4 << 20 })
+                .initial_connection_window_size(sb_h2::BASE_WINDOW)
                 .max_header_list_size(HEADERS)
                 .handshake(tls),
         )
         .await??;
         let mut workers = JoinSet::new();
         let fair = sb_h2::link::Lane::server(true);
+        let (window, mut updates) = sb_h2::EdgeWindow::new(&self.upload_budget);
         loop {
             tokio::select! {
                 Some(_)=workers.join_next()=>{},
                 _=tokio::time::sleep(STALL), if workers.is_empty()=>return Ok(()),
+                size = updates.next() => {
+                    updates.apply(size, |n| {
+                        conn.set_target_window_size(n);
+                        if std::env::var_os("SB_TEST_TRACE").is_some() {
+                            eprintln!("SB-CDN origin upload window {n}");
+                        }
+                        true
+                    });
+                }
                 req=conn.accept()=>{
                     let Some(pair)=req else{break};
                     let (req,res)=match pair {
@@ -298,9 +312,10 @@ impl Origin {
                     let origin=self.clone();
                     let relay=relay.clone();
                     let fair=fair.clone();
+                    let window=window.clone();
                     workers.spawn(async move{
                         let Ok(_permit)=origin.streams.try_acquire() else{return answer(res,429)};
-                        origin.request(req,res,relay,fair).await
+                        origin.request(req,res,relay,fair,window).await
                     });
                 }
             }
@@ -320,6 +335,7 @@ impl Origin {
         mut res: SendResponse<Bytes>,
         relay: F,
         fair: sb_h2::link::Lane,
+        window: sb_h2::EdgeWindow,
     ) -> Result<()>
     where
         F: Fn(DuplexStream, Option<sb_h2::link::Lane>) -> Fut + Send + Sync,
@@ -400,11 +416,17 @@ impl Origin {
                 Ok(Err(_)) => return answer(res, 400),
                 Err(_) => return answer(res, 503),
             };
-            let (status, wake) = {
+            let len = data.len();
+            let (status, wake, fresh) = {
                 let mut queue = lock(&session.queue);
-                let deliver = seq == queue.next && !queue.pending.contains_key(&seq);
-                (queue.push(seq, data), deliver)
+                let fresh = seq >= queue.next && !queue.pending.contains_key(&seq);
+                let deliver = seq == queue.next && fresh;
+                (queue.push(seq, data), deliver, fresh)
             };
+            // Retransmitted sequence numbers do not buy extra credit.
+            if status == 204 && fresh {
+                window.delivered(len, false);
+            }
             if status == 204 && wake {
                 session.wake.notify_one()
             }

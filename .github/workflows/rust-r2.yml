@@ -1,4 +1,4 @@
-name: sb-rust R2.7.9-fix1
+name: sb-rust R2.7.9-fix2
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.7.9-fix1 dependencies once
+    name: Lock R2.7.9-fix2 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -37,7 +37,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R279-fix1-lock
+          name: sb-rust-R279-fix2-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -77,7 +77,7 @@ jobs:
           }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R279-fix1-lock
+          name: sb-rust-R279-fix2-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -102,7 +102,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
-          "$exe" version | grep -F "SB-Rust 2.7.9-fix1 ("
+          "$exe" version | grep -F "SB-Rust 2.7.9-fix2 ("
           "$exe" check -c examples/client.json
           "$exe" check -c examples/hy2-hop.json
           "$exe" check -c examples/vision-client.json
@@ -198,7 +198,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R279-fix1-lock
+          name: sb-rust-R279-fix2-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -222,7 +222,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R279-fix1-lock
+          name: sb-rust-R279-fix2-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

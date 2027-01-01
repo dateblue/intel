@@ -1,12 +1,14 @@
-# SB-Rust R2.7.9-fix1
+# SB-Rust R2.7.9-fix2
 
-[本版升级与对照测试](docs/R2.7.9-fix1.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
+[本版升级与对照测试](docs/R2.7.9-fix2.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
 
 本版支持在 SB-XHTTP direct 和 CDN 的 `transport` 中显式设置 `"xmux": true`。客户端与服务端都请删除旧 `fec` 字段。客户端默认关闭复用。保留现有路径、认证信息和网络策略。先备份旧程序与配置，在新文件上执行 `check`。
 
-双端升级到 2.7.9-fix1 后，XMUX 会协商每个方向的交付反馈，按实际观测选择承载新业务的连接。直连热连接可提前发送首段，CDN H2 和 H3 保留分开认证。
+默认省略 `direct_receive_window`。新路径上的直连和 CDN H2 下载窗口均从 4 MiB 起步，按交付量升至 8 MiB、16 MiB。CDN H3 在连接级调整。弱网上的并发下载优先给短请求留出发送机会。详见[窗口和混合流量测试](docs/R2.7.9-fix2.md)。
 
-直连与 CDN H2 支持有预算的跨连接 XOR。需要三条可用承载，仅发现孤立风险时参与保护。R7 提供直连发送端的可选反馈，原有内核仍可运行。[2.7.9 协议说明](docs/R2.7.9.md)中的运行参数以[本次修订](docs/R2.7.9-fix1.md)为准。
+双端升级到 2.7.9-fix2 后，XMUX 会协商每个方向的交付反馈，按实际观测选择承载新业务的连接。直连热连接可提前发送首段，CDN H2 和 H3 保留分开认证。
+
+直连与 CDN H2 支持有预算的跨连接 XOR。需要三条可用承载，仅发现孤立风险时参与保护。R7 提供直连发送端的可选反馈，原有内核仍可运行。[2.7.9 协议说明](docs/R2.7.9.md)中的运行参数以[本次修订](docs/R2.7.9-fix2.md)为准。
 
 多个同时传输的业务可以使用不同的外层连接。每个业务仍有独立身份校验、流控和结束状态。大流量传输期间，新请求优先选择空闲或负载较轻的连接。最终吞吐取决于单连接上限、共享带宽、拥塞和设备资源。
 
@@ -82,7 +84,7 @@ Unblock-File -LiteralPath '.\Push-R2.ps1'
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R279-fix1-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R279-fix2-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统，含 SB-XHTTP XMUX 双进程和半关闭测试 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
@@ -105,7 +107,7 @@ APK 复用已有的 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROI
 
 ## 支持范围
 
-- 主通道为 VLESS 加 REALITY 的 SB-XHTTP direct。默认每条外层连接使用一个 HTTP/2 POST。启用 XMUX 后可同时使用多个 POST，保持路径原样，按使用次数、连接年龄和空闲时间轮换。没有多 IP 聚合或业务重放。校验 h2 协商和二进制响应。请求建连预算 15 秒，最大帧 64 KiB，报头 32 KiB，上传半关闭后可读响应。并发冷启动探测完成后，常规自动窗口从 4 MiB 起步，传输中可升至 8 或 16 MiB，每个出站和监听器各有 24 MiB 额外额度。下载提示两分钟过期，网络变化时失效。可用 direct_receive_window 明确指定 1 至 16 MiB 的字节数。流控停滞检测只在等待发送额度时执行，默认 75 秒，fast 为 60 秒。心跳与超时并未完全复制 Go 的底层 socket 行为。
+- 主通道为 VLESS 加 REALITY 的 SB-XHTTP direct。默认每条外层连接使用一个 HTTP/2 POST。启用 XMUX 后可同时使用多个 POST，保持路径原样，按使用次数、连接年龄和空闲时间轮换。没有多 IP 聚合或业务重放。校验 h2 协商和二进制响应。请求建连预算 15 秒，最大帧 64 KiB，报头 32 KiB，上传半关闭后可读响应。新路径上的自动窗口从 4 MiB 起步，并发建连也使用该值，传输中可升至 8 或 16 MiB，每个出站和监听器各有 24 MiB 额外额度。下载提示两分钟过期，网络变化时失效。可用 direct_receive_window 明确指定 1 至 16 MiB 的字节数。流控停滞检测只在等待发送额度时执行，默认 75 秒，fast 为 60 秒。心跳与超时并未完全复制 Go 的底层 socket 行为。
 - HY2 通过认证协商带宽，保留客户端上传和服务端下载的 Brutal。此预览版客户端 up_mbps 与 down_mbps 为 1 到 1000 的整数，分别独立启用。服务端采用认证客户端声明的下载速率，上限每连接 1000 Mbps，不使用时回退 BBR。服务端集中监听一个 UDP 端口，跳跃需配映射，可选 Gecko，保留密码认证。没有实现完整的 Go HY2 扩展。
 - TUIC v5 使用 Wind Quinn，可以选 bbr3、bbr、cubic、new_reno。bbr3 的实现与 R5.2 的 Go 移植不同。udp_over_stream 对应 UoT v2 单目标连接，不能同时指定 udp_relay_mode。常规 TUIC 还可选 native 或 quic。示例关闭 0-RTT。
 - 前端只暴露上述三个节点协议，以及 direct、block、selector、urltest。Linux 的 SB-XHTTP、TUIC 入站只走系统解析与直接出口，不接入客户端分流和流量统计。HY2 入站使用共用网络库。桌面 SOCKS、HTTP 与 mixed 入口限制在回环地址。安卓通过应用 UID 排除自己的出口，避免套回 VPN。进程匹配需要平台提供相应元数据。

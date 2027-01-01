@@ -1,4 +1,4 @@
-//! SB-Rust R2.7.9-fix1. The Android VpnService and the CLI use the same JSON loader.
+//! SB-Rust R2.7.9-fix2. The Android VpnService and the CLI use the same JSON loader.
 #[cfg(any(target_os = "android", test))]
 mod android;
 pub mod config;

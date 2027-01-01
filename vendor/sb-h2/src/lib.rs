@@ -20,7 +20,7 @@ use tokio::{
 pub mod mux_stats;
 pub mod link;
 mod pool;
-pub use pool::{Flight as BurstSample, MuxConn, burst_credit};
+pub use pool::MuxConn;
 
 // Room for a 16 KiB application record plus the VLESS, TLS and link headers.
 const MAX_EARLY:usize=32*1024;
@@ -88,7 +88,7 @@ pub fn response() -> Response<()> {
         .unwrap()
 }
 mod window;
-pub use window::{BASE_WINDOW, Hint, WindowUpdates, network_changed};
+pub use window::{BASE_WINDOW, EdgeWindow, Hint, WindowUpdates, network_changed};
 use window::Lease;
 
 mod relay;
@@ -206,6 +206,7 @@ pub struct Stream {
     head: Option<pool::Head>,
     adaptive: bool,
     repair: bool,
+    queue_guard: bool,
     advance: usize,
     send: Sender,
     pending: Bytes,
@@ -218,6 +219,7 @@ pub struct Stream {
 }
 impl Stream {
     pub fn repair(&self) -> bool { self.repair }
+    pub fn queue_guard(&self) -> bool { self.adaptive && self.queue_guard }
     pub fn adaptive(&self) -> bool { self.adaptive }
     pub fn early(&self) -> bool { self.head.is_some() }
 
@@ -263,6 +265,7 @@ impl Stream {
             head: None,
             adaptive: false,
             repair: false,
+            queue_guard: false,
             advance: 0,
             send: Sender {
                 tx,

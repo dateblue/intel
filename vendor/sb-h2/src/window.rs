@@ -1,4 +1,4 @@
-//! One stream on each connection. Automatic windows start small. A sustained
+//! One lease per physical connection. Automatic windows start at 4 MiB. A sustained
 //! transfer can grow twice, without a new connection or a background timer.
 use super::{Arc, AtomicUsize, Duration, Instant, MIB, Ordering};
 use std::sync::Mutex;
@@ -116,6 +116,7 @@ pub(super) struct Lease {
     automatic: bool,
     requested: bool,
     download: bool,
+    cache: bool,
     generation: usize,
     delivery: Delivery,
 }
@@ -211,16 +212,19 @@ impl Hint {
         Lease {
             owner: self.clone(), n, at: Instant::now(), bytes: 0, sample_bytes: 0, sampled_at: None,
             span: Duration::from_secs(3), next: None,
-            automatic: fixed == 0, requested: false, download: true, generation, delivery: Delivery::default(),
+            automatic: fixed == 0, requested: false, download: true, cache: true, generation, delivery: Delivery::default(),
         }
     }
 
     pub(super) fn upload(&self) -> Lease {
-        // Server SETTINGS always start at BASE, independently of clients.
+        self.fresh(false)
+    }
+
+    fn fresh(&self, download: bool) -> Lease {
         Lease {
             owner: self.clone(), n: BASE, at: Instant::now(), bytes: 0, sample_bytes: 0, sampled_at: None,
             span: Duration::from_secs(4), next: None,
-            automatic: true, requested: false, download: false, generation: generation(), delivery: Delivery::default(),
+            automatic: true, requested: false, download, cache: false, generation: generation(), delivery: Delivery::default(),
         }
     }
 }
@@ -234,7 +238,7 @@ impl Lease {
             wanted: self.n as u32,
             applied: AtomicUsize::new(self.n),
             owner: self.owner.clone(),
-            download_link: self.download.then_some(self.generation),
+            download_link: self.cache.then_some(self.generation),
         });
         self.next = Some(tx);
         WindowUpdates(Some(rx))
@@ -252,21 +256,9 @@ impl Lease {
     /// A request consumes the byte allowance even if the driver is busy.
     pub(super) fn observe(&mut self, len: usize, now: Instant, link: &super::Progress) {
         if !self.download || !self.automatic || len == 0 { return; }
-        self.delivery.record(len, now);
+        self.track(len, now, link.sample_ms.load(Ordering::Relaxed),
+            link.observation.load(Ordering::Relaxed));
         let growing = self.next.is_some() && self.n < MAX;
-        let ms = link.sample_ms.load(Ordering::Relaxed);
-        if ms != 0 {
-            self.span = Duration::from_millis((ms * 4).clamp(600, 5000) as u64);
-        }
-        if self.delivery.delay_step(link.observation.load(Ordering::Relaxed)) {
-            // Do not turn a queue spike into permission for more queued bytes.
-            // A slow but steady long route can earn the next step after this pause.
-            self.bytes = 0;
-            self.delivery.pause(now, self.span);
-            if self.delivery.slowing() {
-                self.owner.cool(self.generation);
-            }
-        }
         if !growing && !link.fast { return; }
         self.sample_bytes = self.sample_bytes.saturating_add(len);
         if self.sample_bytes < BASE / 2 { return; }
@@ -277,6 +269,22 @@ impl Lease {
         self.sample_bytes = 0;
         self.sampled_at = Some(now);
         link.measure.notify_one();
+    }
+
+    fn track(&mut self, len: usize, now: Instant, ms: usize, raw: usize) {
+        self.delivery.record(len, now);
+        if ms != 0 {
+            self.span = Duration::from_millis((ms * 4).clamp(600, 5000) as u64);
+        }
+        if self.delivery.delay_step(raw) {
+            // Do not turn a queue spike into permission for more queued bytes.
+            // A slow but steady long route can earn the next step after this pause.
+            self.bytes = 0;
+            self.delivery.pause(now, self.span);
+            if self.cache && self.delivery.slowing() {
+                self.owner.cool(self.generation);
+            }
+        }
     }
 
     pub(super) fn reader_blocked(&mut self, now: Instant) {
@@ -304,7 +312,7 @@ impl Lease {
         if self.bytes < 2 * self.n { return; }
         if self.n == MAX {
             self.bytes = 0;
-            if self.download && !self.delivery.slowing()
+            if self.cache && !self.delivery.slowing()
                 && self.delivery.last_save.is_none_or(|last|now.saturating_duration_since(last) >= Duration::from_secs(20)) {
                 self.owner.remember(MAX, now, self.generation);
                 self.delivery.last_save = Some(now);
@@ -350,6 +358,52 @@ impl Drop for Lease {
     }
 }
 
+/// A CDN carrier gets the same growth thresholds and budget as a direct
+/// connection. Idle or changing edges cannot inherit a previous edge's size.
+/// Unlike pooled direct connections the edge has no stable end-to-end RTT.
+#[derive(Clone)]
+pub struct EdgeWindow(Arc<Mutex<EdgeState>>);
+
+struct EdgeState {
+    lease: Lease,
+    seq: usize,
+    observation: usize,
+    next_sample: Instant,
+}
+
+impl EdgeWindow {
+    pub fn new(hint: &Hint) -> (Self, WindowUpdates) {
+        let mut lease = hint.fresh(true);
+        let updates = lease.updates();
+        lease.start();
+        (Self(Arc::new(Mutex::new(EdgeState {
+            lease, seq: 0, observation: 0, next_sample: Instant::now(),
+        }))), updates)
+    }
+
+    /// One sample per H2 GET or, on H3, a smoothed QUIC RTT at a bounded rate.
+    pub fn sample(&self, elapsed: Duration) {
+        let mut s = self.0.lock().unwrap();
+        let now = Instant::now();
+        if now < s.next_sample || elapsed.is_zero() { return; }
+        s.next_sample = now + Duration::from_millis(100);
+        s.seq = s.seq.wrapping_add(1);
+        s.observation = (s.seq << 11) | elapsed.as_millis().clamp(1, 1250) as usize;
+    }
+
+    /// Account after the consumer accepts DATA. A blocked application must
+    /// not earn receive credit by waking up and emptying a local buffer.
+    pub fn delivered(&self, len: usize, blocked: bool) {
+        if len == 0 { return; }
+        let now = Instant::now();
+        let mut s = self.0.lock().unwrap();
+        if blocked { s.lease.reader_blocked(now); }
+        let raw = s.observation;
+        s.lease.track(len, now, raw & 2047, raw);
+        s.lease.account_at(len, Some(now));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +412,58 @@ mod tests {
         let n = tokio::time::timeout(Duration::from_secs(1), sizes.next()).await.unwrap();
         assert_eq!(n as usize, expected);
         n
+    }
+
+    #[tokio::test]
+    async fn edges_use_one_budget_and_no_cross_edge_hint() {
+        let h = Hint::default();
+        let mut live = Vec::new();
+        for _ in 0..2 {
+            let (w, mut updates) = EdgeWindow::new(&h);
+            assert_eq!(w.0.lock().unwrap().lease.n, BASE);
+            let peer = w.clone();
+            w.delivered(BASE, false);
+            peer.delivered(BASE, false);
+            let n = request(&mut updates, 2 * BASE).await;
+            assert!(!updates.apply(n, |_| false));
+            w.delivered(2 * BASE, false);
+            let n = request(&mut updates, 2 * BASE).await;
+            assert!(updates.apply(n, |_| true));
+            w.delivered(4 * BASE, false);
+            let n = request(&mut updates, MAX).await;
+            assert!(updates.apply(n, |_| true));
+            w.delivered(2 * MAX, false);
+            assert_eq!(w.0.lock().unwrap().lease.n, MAX);
+            assert!(!updates.0.as_ref().unwrap().has_changed().unwrap());
+            live.push(w);
+        }
+        assert_eq!(h.1.load(Ordering::Acquire), EXTRA);
+        let (last, mut pending) = EdgeWindow::new(&h);
+        last.delivered(2 * BASE, false);
+        let n = request(&mut pending, 2 * BASE).await;
+        assert!(!pending.apply(n, |_| panic!("exceeded budget")));
+        drop(live);
+        assert_eq!(h.1.load(Ordering::Acquire), 0);
+        assert!(h.0.lock().unwrap().is_empty());
+        last.delivered(2 * BASE, false);
+        let n = request(&mut pending, 2 * BASE).await;
+        drop(last);
+        assert!(!pending.apply(n, |_| panic!("late resize")));
+    }
+
+    #[test]
+    fn edge_read_stall_and_delay_spike_freeze_growth() {
+        let h = Hint::default();
+        let (w, updates) = EdgeWindow::new(&h);
+        w.delivered(MAX, true);
+        assert!(!updates.0.unwrap().has_changed().unwrap());
+        let (w, updates) = EdgeWindow::new(&h);
+        w.sample(Duration::from_millis(35));
+        w.delivered(BASE, false);
+        w.0.lock().unwrap().next_sample = Instant::now();
+        w.sample(Duration::from_millis(350));
+        w.delivered(MAX, false);
+        assert!(!updates.0.unwrap().has_changed().unwrap());
     }
 
     #[tokio::test]
