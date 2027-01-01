@@ -8,7 +8,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod stripe;
 mod wire;
+pub use stripe::{REPAIR, listener_id, offer_repair, repair_offered};
 pub use wire::Io;
 
 pub const HEADER: &str = "x-sbxhttp-link";
@@ -28,6 +30,7 @@ static PATHS: Mutex<Vec<Weak<Scope>>> = Mutex::new(Vec::new());
 #[derive(Clone)]
 pub struct Path(Arc<Scope>);
 struct Scope {
+    token: Option<[u8; 16]>,
     tag: String,
     epoch: u64,
     edge: bool,
@@ -47,6 +50,13 @@ struct Counters {
     paced: AtomicU64,
     bursts: AtomicU64,
     peer_paced: AtomicU64,
+    repair_sessions: AtomicU64,
+    repair_tx: AtomicU64,
+    repair_rx: AtomicU64,
+    recovered: AtomicU64,
+    useful: AtomicU64,
+    veto: AtomicU64,
+    kernel: AtomicU64,
 }
 #[derive(Clone, Copy, Default)]
 struct Part {
@@ -286,6 +296,7 @@ impl Path {
     }
     fn new(tag: &str, epoch: u64, edge: bool, v6: bool) -> Self {
         Self(Arc::new(Scope {
+            token: stripe::nonce(),
             tag: tag.into(),
             epoch,
             edge,
@@ -352,8 +363,9 @@ impl Signal {
     }
 }
 #[derive(Clone)]
-pub struct Lane(Arc<Carrier>);
+pub struct Lane(Arc<Carrier>, Option<Arc<stripe::Arm>>);
 struct Carrier {
+    kernel: stripe::Kernel,
     path: Path,
     id: u64,
     send: usize,
@@ -368,18 +380,22 @@ struct Fair {
 }
 impl Lane {
     fn new(path: Path, send: usize) -> Self {
-        Self(Arc::new(Carrier {
-            path,
-            id: SERIAL.fetch_add(1, Relaxed),
-            send,
-            signal: Default::default(),
-            fair: Arc::new(Fair {
-                birth: Instant::now(),
-                small: AtomicU64::new(0),
-                owner: AtomicU64::new(0),
-                active: AtomicU64::new(0),
+        Self(
+            Arc::new(Carrier {
+                kernel: Default::default(),
+                path,
+                id: SERIAL.fetch_add(1, Relaxed),
+                send,
+                signal: Default::default(),
+                fair: Arc::new(Fair {
+                    birth: Instant::now(),
+                    small: AtomicU64::new(0),
+                    owner: AtomicU64::new(0),
+                    active: AtomicU64::new(0),
+                }),
             }),
-        }))
+            None,
+        )
     }
     /// The origin never keys bandwidth state by an edge IP or a remote header.
     pub fn server(edge: bool) -> Self {
@@ -467,6 +483,13 @@ pub fn snapshot(epoch: u64) -> Vec<Snapshot> {
                 ("short", c.priority.load(Relaxed)),
                 ("paced", c.paced.load(Relaxed)),
                 ("peer_paced", c.peer_paced.load(Relaxed)),
+                ("repair_sessions", c.repair_sessions.load(Relaxed)),
+                ("xor_sent_bytes", c.repair_tx.load(Relaxed)),
+                ("xor_received_bytes", c.repair_rx.load(Relaxed)),
+                ("early_bytes", c.recovered.load(Relaxed)),
+                ("confirmed_10ms", c.useful.load(Relaxed)),
+                ("common_veto", c.veto.load(Relaxed)),
+                ("r7_joined", c.kernel.load(Relaxed)),
                 ("burst", c.bursts.load(Relaxed)),
             ]);
             let directions = std::array::from_fn(|d| {

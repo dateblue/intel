@@ -1,7 +1,10 @@
 //! A stream offset lives only for this POST. DATA = length + relative TX time
 //! + bytes. REPORT = zero length + echoed TX time + offset + RX time. Reports
 //! never elicit reports. They are offered immediately or omitted under pressure.
-use super::{Lane, Relaxed};
+use super::{
+    Lane, Relaxed,
+    stripe::{HELLO, MARK, PARITY, Stripe},
+};
 use bytes::{Buf, BytesMut};
 use std::{
     io,
@@ -98,6 +101,7 @@ impl History {
 }
 pub struct Io<T> {
     io: T,
+    stripe: Option<Box<Stripe>>,
     lane: Lane,
     birth: Instant,
     header: [u8; REPORT],
@@ -137,7 +141,10 @@ impl<T> Io<T> {
         if hot {
             lane.counters().bursts.fetch_add(1, Relaxed);
         }
+        let frame = BytesMut::new();
+        let stripe = Stripe::new(&lane);
         Self {
+            stripe,
             io,
             lane,
             birth: Instant::now(),
@@ -154,7 +161,7 @@ impl<T> Io<T> {
             read_ready: None,
             tx_history: Default::default(),
             rx_history: Default::default(),
-            frame: BytesMut::new(),
+            frame,
             writer_waiting: false,
             closed: false,
             recent: 0,
@@ -176,7 +183,12 @@ impl<T> Io<T> {
         let now = self.tick();
         let p = Point {
             bytes: self.field(10),
-            tx: self.field(2) & !BLOCKED,
+            tx: self.field(2)
+                & (if self.stripe.is_some() {
+                    TIME & !MARK
+                } else {
+                    TIME
+                }),
             rx: self.field(18),
             ack: now,
         };
@@ -191,6 +203,18 @@ impl<T> Io<T> {
         {
             self.lane.counters().skips.fetch_add(1, Relaxed);
             return;
+        }
+        if self.field(2) & MARK != 0
+            && let Some(x) = &mut self.stripe
+            && !x.peer_joined
+        {
+            self.lane.counters().kernel.fetch_add(1, Relaxed);
+            x.peer_joined = true;
+        }
+        if self.field(2) & PACED != 0
+            && let Some(s) = &self.stripe
+        {
+            s.confirmed();
         }
         self.lane.counters().feedback.fetch_add(1, Relaxed);
         self.tx_history.sample(
@@ -302,14 +326,29 @@ impl<T: AsyncWrite + Unpin> Io<T> {
             .sample(&self.lane, 1 - self.lane.0.send, p, blocked, false);
         self.rx_checkpoint = self.rx;
         self.rx_tick = now;
-        if self.closed || self.writer_waiting || !self.frame.is_empty() {
+        if self.closed
+            || self.writer_waiting
+            || !self.frame.is_empty()
+            || self.stripe.as_ref().is_some_and(|x| !x.hello.is_empty())
+        {
             return;
         }
         let mut msg = [0u8; REPORT];
-        msg[2..10].copy_from_slice(&(p.tx | if blocked { BLOCKED } else { 0 }).to_be_bytes());
+        let saved = self.stripe.as_ref().is_some_and(|x| x.saved);
+        let joined = self.stripe.as_ref().is_some_and(|x| x.joined);
+        msg[2..10].copy_from_slice(
+            &(p.tx
+                | if joined { MARK } else { 0 }
+                | if blocked { BLOCKED } else { 0 }
+                | if saved { PACED } else { 0 })
+            .to_be_bytes(),
+        );
         msg[10..18].copy_from_slice(&p.bytes.to_be_bytes());
         msg[18..].copy_from_slice(&now.to_be_bytes());
         if let Poll::Ready(Ok(written @ 1..)) = Pin::new(&mut self.io).poll_write(cx, &msg) {
+            if let Some(x) = &mut self.stripe {
+                x.saved = false
+            }
             self.lane.counters().reports.fetch_add(1, Relaxed);
             if written < REPORT {
                 self.frame.extend_from_slice(&msg[written..]);
@@ -328,6 +367,24 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for Io<T> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if let Some(x) = &mut s.stripe {
+            x.attach();
+            x.arm_read(cx);
+            if !s.closed
+                && !s.writer_waiting
+                && s.frame.is_empty()
+                && let Some(code) = x.parity()
+                && let Poll::Ready(Ok(n @ 1..)) = Pin::new(&mut s.io).poll_write(cx, &code)
+            {
+                // Never queue a fresh repair behind a blocked writer. After a
+                // partial write the rest of this record must be drained.
+                s.lane
+                    .counters()
+                    .repair_tx
+                    .fetch_add(code.len() as u64, Relaxed);
+                s.frame.extend_from_slice(&code[n..]);
+            }
+        }
         // Never overwrite the writer's waker, nor gate a read on reverse credit.
         if !s.writer_waiting && !s.frame.is_empty() {
             let _ = s.drain(cx);
@@ -342,6 +399,55 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for Io<T> {
             s.rx_blocked = true;
         }
         for _ in 0..32 {
+            if let Some(x) = &mut s.stripe {
+                if x.deliver.is_empty() && (s.left == 0 || x.collecting) {
+                    x.take_early(s.rx);
+                }
+                if !x.deliver.is_empty() {
+                    let n = x.deliver.len().min(buf.remaining());
+                    buf.put_slice(&x.deliver.split_to(n));
+                    return Poll::Ready(Ok(()));
+                }
+                if x.want > 0 {
+                    let off = x.control.len() - x.want;
+                    let mut part = ReadBuf::new(&mut x.control[off..]);
+                    ready!(Pin::new(&mut s.io).poll_read(cx, &mut part))?;
+                    let n = part.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    x.want -= n;
+                    if x.want == 0 {
+                        x.control_done()?;
+                    }
+                    continue;
+                }
+                if x.collecting {
+                    let off = x.marked.len() - s.left;
+                    let mut part = ReadBuf::new(&mut x.marked[off..]);
+                    match Pin::new(&mut s.io).poll_read(cx, &mut part) {
+                        Poll::Pending => {
+                            x.pending();
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(result) => result?,
+                    }
+                    let n = part.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    s.left -= n;
+                    if s.left == 0 {
+                        let consumed = x.marked.len();
+                        x.finish(s.rx)?;
+                        s.rx += consumed as u64;
+                        let now = s.tick();
+                        s.read_ready = Some(now);
+                        s.report(cx, now);
+                    }
+                    continue;
+                }
+            }
             if s.left > 0 {
                 let count = s.left.min(buf.remaining());
                 let mut chunk = ReadBuf::new(buf.initialize_unfilled_to(count));
@@ -362,14 +468,22 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for Io<T> {
             }
             let len = if s.used >= DATA { REPORT } else { DATA };
             let mut header = ReadBuf::new(&mut s.header[s.used..len]);
-            ready!(Pin::new(&mut s.io).poll_read(cx, &mut header))?;
+            let progress = Pin::new(&mut s.io).poll_read(cx, &mut header);
+            if progress.is_pending()
+                && let Some(x) = &mut s.stripe
+            {
+                x.pending()
+            }
+            ready!(progress)?;
             let n = header.filled().len();
             if n == 0 {
-                return Poll::Ready(if s.used == 0 {
-                    Ok(())
-                } else {
-                    Err(io::ErrorKind::UnexpectedEof.into())
-                });
+                return Poll::Ready(
+                    if s.used == 0 && !s.stripe.as_ref().is_some_and(|x| x.awaiting()) {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::UnexpectedEof.into())
+                    },
+                );
             }
             s.used += n;
             if s.used == REPORT {
@@ -377,12 +491,32 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for Io<T> {
                 s.used = 0;
             } else if s.used == DATA {
                 let n = u16::from_be_bytes([s.header[0], s.header[1]]) as usize;
+                let field = s.field(2);
+                if let Some(x) = &mut s.stripe {
+                    if matches!(n as u16, HELLO | PARITY) {
+                        x.start(n as u16, field)?;
+                        s.used = 0;
+                        continue;
+                    }
+                    if !x.have_hello() || n != 0 && x.awaiting() && field & MARK == 0 {
+                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+                    }
+                    if n != 0 && n <= CHUNK && field & MARK != 0 {
+                        x.collecting = true;
+                        x.marked.resize(n, 0);
+                    }
+                }
                 if n > CHUNK {
                     return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
                 }
                 if n != 0 {
                     s.left = n;
-                    s.echo = s.field(2) & TIME;
+                    s.echo = field
+                        & (if s.stripe.is_some() {
+                            TIME & !MARK
+                        } else {
+                            TIME
+                        });
                     if s.field(2) & PACED != 0 {
                         s.lane.counters().peer_paced.fetch_add(1, Relaxed);
                     }
@@ -409,15 +543,24 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
             return Poll::Ready(Ok(0));
         }
         s.writer_waiting = true;
+        if let Some(x) = &mut s.stripe {
+            x.attach();
+        }
         ready!(s.drain(cx))?;
         let n = data.len().min(ready!(s.allowance(cx)));
         let stamp = s.tick();
         let limited = stamp.saturating_sub(s.stamp) > 100_000;
-        let flags = (if limited { BLOCKED } else { 0 }) | (if s.paced { PACED } else { 0 });
+        let protect = s.stripe.as_mut().is_some_and(|x| x.select(n, s.tx));
+        let flags = (if protect { MARK } else { 0 })
+            | (if limited { BLOCKED } else { 0 })
+            | (if s.paced { PACED } else { 0 });
         let mut head = [0; DATA];
         head[..2].copy_from_slice(&(n as u16).to_be_bytes());
         head[2..].copy_from_slice(&(stamp | flags).to_be_bytes());
-        if s.io.is_write_vectored() {
+        // Coalesce the capability preface with the first application bytes.
+        // In particular this avoids an extra CDN upload POST.
+        let hello = s.stripe.as_ref().map_or(&[][..], |x| &x.hello[..]);
+        if s.io.is_write_vectored() && hello.is_empty() {
             // Direct H2 can copy the prefix and payload into one owned buffer
             // after credit arrives. Keep only an unaccepted suffix locally.
             let parts = [io::IoSlice::new(&head), io::IoSlice::new(&data[..n])];
@@ -433,7 +576,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
                     .extend_from_slice(&data[written.saturating_sub(DATA)..n]);
             }
         } else {
-            s.frame.reserve(DATA + n);
+            s.frame.reserve(hello.len() + DATA + n);
+            s.frame.extend_from_slice(hello);
             s.frame.extend_from_slice(&head);
             s.frame.extend_from_slice(&data[..n]);
             match Pin::new(&mut s.io).poll_write(cx, &s.frame) {
@@ -461,6 +605,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
         s.writer_waiting = false;
         s.stamp = stamp;
         s.paced = false;
+        if let Some(x) = &mut s.stripe {
+            x.hello = Default::default();
+            if protect {
+                x.record(s.tx, &data[..n])
+            }
+            x.committed(n);
+        }
         s.tx += n as u64;
         s.recent = s.recent.saturating_add(n);
         s.slice = s.slice.saturating_add(n);
@@ -475,6 +626,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(x) = &self.stripe {
+            x.close();
+        }
         self.closed = true;
         self.writer_waiting = true;
         ready!(self.drain(cx))?;
@@ -526,5 +680,168 @@ mod tests {
         b.read_to_end(&mut bytes).await.unwrap();
         assert!(bytes.len() >= CHUNK * 2 + DATA * 2);
         assert!(lane.counters().priority.load(Relaxed) > 0);
+    }
+}
+
+#[cfg(test)]
+mod cross_tests {
+    use super::*;
+    use crate::link::{self, Path};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    type Pipe = Io<DuplexStream>;
+    fn pair(p: &Path, server: &Lane, scope: u64) -> (Pipe, Pipe) {
+        let mut h = http::HeaderMap::new();
+        h.insert(link::HEADER, link::VERSION.parse().unwrap());
+        assert!(link::offer_repair(&mut h));
+        let lane = server.server_repair(&h, scope);
+        lane.authorize([0x51; 16]);
+        let (a, b) = duplex(1024 * 1024);
+        (Io::new(a, p.lane().client_repair(true)), Io::new(b, lane))
+    }
+    async fn copy(a: &mut Pipe, b: &mut Pipe, n: usize) {
+        let data = vec![17; n];
+        a.write_all(&data).await.unwrap();
+        let mut got = vec![0; n];
+        b.read_exact(&mut got).await.unwrap();
+        assert_eq!(data, got);
+    }
+    // Register a waiting reader without manufacturing application data.
+    async fn poll_once(p: &mut Pipe) {
+        std::future::poll_fn(|cx| {
+            let mut scratch = [0; 32];
+            let mut out = ReadBuf::new(&mut scratch);
+            let got = Pin::new(&mut *p).poll_read(cx, &mut out);
+            assert!(got.is_pending(), "unexpected application bytes {got:?}");
+            Poll::Ready(())
+        })
+        .await;
+    }
+    async fn trial(edge: bool, reverse: bool, parity_first: bool, converged: bool) {
+        let p = Path::client("loop", link::listener_id(), edge, false);
+        let scope = link::listener_id();
+        let edge_socket = Lane::server(true);
+        let mut pairs: Vec<_> = (0..3)
+            .map(|_| {
+                pair(
+                    &p,
+                    &if converged {
+                        edge_socket.edge_session()
+                    } else {
+                        Lane::server(edge)
+                    },
+                    scope,
+                )
+            })
+            .collect();
+        for (tx, rx) in &mut pairs {
+            copy(tx, rx, 1024).await;
+            copy(rx, tx, 1024).await;
+            if reverse {
+                std::mem::swap(tx, rx);
+            }
+        }
+        let [(a, ra), (b, rb), (c, rc)] = &mut pairs[..] else {
+            unreachable!()
+        };
+        // All lanes have a pending read. C may have no application writes.
+        poll_once(c).await;
+        poll_once(rc).await;
+        copy(b, rb, 65536).await;
+        // Genuine byte credit. No injected parity, no forced budget.
+        {
+            let mut signal = a.lane.0.signal[a.lane.0.send].lock().unwrap();
+            signal.at = Some(Instant::now());
+            signal.pressure = 3;
+            signal.queue = 22_000;
+        }
+        for _ in 0..8 {
+            copy(a, ra, 65536).await;
+        }
+        poll_once(ra).await;
+        // Hold A's original data outside the receiver. Release after repair.
+        let (dummy, mut held) = duplex(65536);
+        let mut saved = std::mem::replace(&mut a.io, dummy);
+        let content = vec![0x9d; 4096];
+        a.write_all(&content).await.unwrap();
+        b.write_all(&vec![0x8c; 4401]).await.unwrap();
+        poll_once(c).await;
+        if parity_first {
+            poll_once(rc).await;
+        }
+        let mut other = vec![0; 4401];
+        rb.read_exact(&mut other).await.unwrap();
+        assert!(other.iter().all(|&b| b == 0x8c));
+        if !parity_first {
+            poll_once(rc).await;
+        }
+        if converged {
+            poll_once(ra).await;
+            assert_eq!(c.lane.counters().repair_tx.load(Relaxed), 0);
+            return;
+        }
+        assert_eq!(c.lane.counters().repair_tx.load(Relaxed), 4401 + 54);
+        let mut recovered = vec![0; content.len()];
+        tokio::time::timeout(Duration::from_secs(1), ra.read_exact(&mut recovered))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(content, recovered);
+        assert_eq!(ra.lane.counters().recovered.load(Relaxed), 4096);
+        poll_once(ra).await;
+        tokio::time::sleep(Duration::from_millis(13)).await;
+        let mut original = vec![0; content.len() + DATA];
+        held.read_exact(&mut original).await.unwrap();
+        // Deliver the late original and the next data through the real parser.
+        for chunk in original.chunks(211) {
+            saved.write_all(chunk).await.unwrap();
+        }
+        a.io = saved;
+        a.write_all(b"tail").await.unwrap();
+        a.shutdown().await.unwrap();
+        let mut tail = vec![];
+        ra.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"tail");
+        assert_eq!(ra.lane.counters().useful.load(Relaxed), 1);
+        ra.write_all(b"fin").await.unwrap();
+        ra.shutdown().await.unwrap();
+        let mut reply = vec![];
+        a.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"fin");
+    }
+    #[tokio::test]
+    async fn direct_and_cdn_both_directions_late_original_and_fin() {
+        for edge in [false, true] {
+            for reverse in [false, true] {
+                for first in [false, true] {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        trial(edge, reverse, first, false),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn edge_fanin_never_counts_as_three_carriers() {
+        trial(true, true, false, true).await
+    }
+    #[tokio::test]
+    async fn malformed_control_and_unnegotiated_extension_fail_closed() {
+        for enabled in [false, true] {
+            let (mut tx, rx) = duplex(256);
+            let mut r = Io::new(
+                rx,
+                Path::client("malformed", 0, false, false)
+                    .lane()
+                    .client_repair(enabled),
+            );
+            tx.write_all(&[255; 10]).await.unwrap();
+            assert_eq!(
+                r.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 }

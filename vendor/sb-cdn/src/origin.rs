@@ -158,6 +158,7 @@ impl Drop for Registration<'_> {
     }
 }
 pub struct Origin {
+    scope: u64,
     xmux: bool,
     tls: tokio_rustls::TlsAcceptor,
     key: ServerKey,
@@ -213,6 +214,7 @@ impl Origin {
         .with_single_cert(certs, sk)?;
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Self {
+            scope: sb_h2::link::listener_id(),
             xmux: false,
             tls: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
             key: ServerKey::parse(spec)?,
@@ -425,8 +427,10 @@ impl Origin {
         let reply = reply.body(())?;
         let mut tx = res.send_response(reply, false)?;
         // The prefix survives proxies which strip response extension headers.
-        let link = (self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session());
-        let prefix = if link.is_some() {
+        let link = (self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
+        let prefix = if link.as_ref().is_some_and(|l| l.negotiated()) {
+            REPAIR_PREAMBLE
+        } else if link.is_some() {
             LINK_PREAMBLE
         } else {
             PREAMBLE

@@ -182,8 +182,8 @@ impl Server {
                 async move {
                     let stall=Duration::from_secs(75);
                     match link {
-                        Some(lane)=>relay_plain(sb_h2::link::Io::new(stream,lane), &users, stall).await,
-                        None=>relay_plain(stream, &users, stall).await,
+                        Some(lane)=>relay_plain(sb_h2::link::Io::new(stream,lane.clone()), &users, stall, Some(lane)).await,
+                        None=>relay_plain(stream, &users, stall, None).await,
                     }
                 }
             }).await,
@@ -270,8 +270,11 @@ impl Direct {
     async fn accept(&self, s: TcpStream, peer: SocketAddr, stop: CancellationToken) -> Result<()> {
         s.set_nodelay(true)?;
         let local = s.local_addr()?;
+        let lane = sb_h2::link::Lane::server(false);
+        #[cfg(target_os="linux")]
+        let lane = lane.with_kernel(&s);
         let io = self.tls.accept(s, peer, local, stop).await?;
-        self.profile.serve(io).await
+        self.profile.serve_measured(io,lane).await
     }
 }
 pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
@@ -285,14 +288,6 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
         path.to_owned(), window, fast, users.clone(), None, false,
     )).serve(io).await
 }
-async fn header<T: AsyncRead + Unpin>(
-    io: &mut T,
-    users: &HashSet<Uuid>,
-) -> Result<(bool, String, u16)> {
-    let (_, udp, host, port) = read_header(io, users, false).await?;
-    Ok((udp, host, port))
-}
-
 async fn read_header<T: AsyncRead + Unpin>(
     io: &mut T, users: &HashSet<Uuid>, vision: bool,
 ) -> Result<(Uuid, bool, String, u16)> {
@@ -344,9 +339,10 @@ async fn read_header<T: AsyncRead + Unpin>(
 }
 
 async fn relay_plain<T: AsyncRead + AsyncWrite + Unpin>(
-    mut stream:T, users:&HashSet<Uuid>, stall:Duration,
+    mut stream:T, users:&HashSet<Uuid>, stall:Duration, link:Option<sb_h2::link::Lane>,
 ) -> Result<()> {
-    let (udp,host,port)=timeout(sb_h2::DIAL,header(&mut stream,users)).await??;
+    let (user,udp,host,port)=timeout(sb_h2::DIAL,read_header(&mut stream,users,false)).await??;
+    if !udp && let Some(lane)=link { lane.authorize(*user.as_bytes()); }
     if udp {
         stream.write_all(&[0,0]).await?;
         udp_relay(stream,&host,port).await
@@ -363,11 +359,12 @@ async fn relay_vision(
     stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor, link:Option<sb_h2::link::Lane>,
 ) -> Result<()> {
     let stall = stream.stall_timeout();
-    let mut inner = match link {
+    let mut inner = match link.clone() {
         Some(lane)=>acceptor.accept(sb_h2::link::Io::new(stream,lane)).await?,
         None=>acceptor.accept(stream).await?,
     };
     let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
+    if !udp && let Some(lane)=link { lane.authorize(*user.as_bytes()); }
     if udp {
         inner.write_all(&[0, 0]).await?;
         inner.flush().await?;

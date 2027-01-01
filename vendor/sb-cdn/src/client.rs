@@ -109,6 +109,7 @@ impl AsyncWrite for Tunnel {
     }
 }
 pub struct Pending {
+    pub repair: bool,
     pub adaptive: bool,
     io: DuplexStream,
     tasks: Tasks,
@@ -158,7 +159,7 @@ impl Sender {
         url: &str,
         jobs: &mut Tasks,
         link: bool,
-    ) -> Result<(DuplexStream, bool, bool)> {
+    ) -> Result<(DuplexStream, bool, bool, bool)> {
         let supports_fin;
         let mut request = self.request(url, false)?;
         if link {
@@ -167,6 +168,7 @@ impl Sender {
                 http::HeaderValue::from_static(sb_h2::link::VERSION),
             );
         }
+        let want = link && matches!(self, Self::H2(_)) && sb_h2::link::offer_repair(request.headers_mut());
         let (mut out, mut sink) = duplex(BUFFER);
         match self.clone() {
             Self::H2(tx) => {
@@ -200,12 +202,13 @@ impl Sender {
         }
         let mut pre = [0; 4];
         out.read_exact(&mut pre).await?;
-        let adaptive = link && &pre == LINK_PREAMBLE;
+        let repair = want && &pre == REPAIR_PREAMBLE;
+        let adaptive = repair || link && &pre == LINK_PREAMBLE;
         ensure!(
             adaptive || &pre == PREAMBLE,
             "unexpected CDN response prefix"
         );
-        Ok((out, supports_fin, adaptive))
+        Ok((out, supports_fin, adaptive, repair))
     }
     async fn post(&self, url: &str, data: Bytes) -> Result<(u16, bool)> {
         let mut request = self.request(url, true)?;
@@ -421,7 +424,7 @@ impl Client {
         tasks.session = Some(session);
         let id = u128::from_be_bytes(enc::random::<16>()?);
         let base = format!("https://{}{}", self.sni, self.path);
-        let (down, fin, adaptive) = tx
+        let (down, fin, adaptive, repair) = tx
             .get(&format!("{base}/down/{id:032x}"), &mut tasks, link)
             .await?;
         let finish = if fin {
@@ -447,6 +450,7 @@ impl Client {
             io,
             tasks,
             adaptive,
+            repair,
         })
     }
 }

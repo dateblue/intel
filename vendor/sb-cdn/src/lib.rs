@@ -12,6 +12,7 @@ use std::{future::poll_fn, time::Duration};
 const VERSION: &str="1";
 const FIN:&str="x-sbxhttp-cdn-fin";
 const HEADER: &str="x-sbxhttp-cdn";
+const REPAIR_PREAMBLE: &[u8;4]=b"SBX3";
 const LINK_PREAMBLE: &[u8;4]=b"SBX2";
 const PREAMBLE: &[u8;4]=b"SBX1";
 const BINARY: &str="application/octet-stream";

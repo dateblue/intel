@@ -21,6 +21,7 @@ const IDLE: Duration = Duration::from_secs(90);
 type Post = (Request<h2::RecvStream>, SendResponse<Bytes>);
 
 pub(super) struct DirectProfile {
+    scope: u64,
     path: String,
     window: u32,
     fast: bool,
@@ -40,6 +41,7 @@ impl DirectProfile {
         mux: bool,
     ) -> Self {
         Self {
+            scope: sb_h2::link::listener_id(),
             path,
             window,
             fast,
@@ -79,6 +81,9 @@ impl DirectProfile {
         let h = res.headers_mut();
         if mux {
             if sb_h2::link::offered(req.headers()) {
+                if sb_h2::link::repair_offered(req.headers()) {
+                    sb_h2::link::offer_repair(h);
+                }
                 h.insert(
                     sb_h2::link::HEADER,
                     HeaderValue::from_static(sb_h2::link::VERSION),
@@ -99,9 +104,9 @@ impl DirectProfile {
             None if link.is_some() => {
                 let stall = stream.stall_timeout();
                 super::relay_plain(
-                    sb_h2::link::Io::new(stream, link.unwrap()),
+                    sb_h2::link::Io::new(stream, link.clone().unwrap()),
                     &self.users,
-                    stall,
+                    stall, link,
                 )
                 .await
             }
@@ -112,6 +117,12 @@ impl DirectProfile {
     pub(super) async fn serve<T: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
         io: T,
+    ) -> Result<()> {
+        self.serve_measured(io, sb_h2::link::Lane::server(false)).await
+    }
+
+    pub(super) async fn serve_measured<T: AsyncRead + AsyncWrite + Unpin>(
+        self: &Arc<Self>, io: T, lane: sb_h2::link::Lane,
     ) -> Result<()> {
         let window = if self.window == 0 {
             sb_h2::BASE_WINDOW
@@ -141,7 +152,7 @@ impl DirectProfile {
             // No stream can withhold the whole connection's receive credit.
             // Changing SETTINGS per POST would resize every other upload.
             conn.set_target_window_size(window + sb_h2::BASE_WINDOW);
-            self.multi(&mut conn, first).await
+            self.multi(&mut conn, first, lane).await
         } else {
             self.single(&mut conn, first).await
         };
@@ -214,7 +225,7 @@ impl DirectProfile {
             post.1.send_reset(h2::Reason::REFUSED_STREAM);
             bail!("mux at capacity")
         };
-        let link = sb_h2::link::offered(post.0.headers()).then(|| lane.clone());
+        let link = sb_h2::link::offered(post.0.headers()).then(|| lane.server_repair(post.0.headers(), self.scope));
         let mut stream = self.start(post, true)?;
         if let Some(window) = upload {
             stream.track_mux_upload(window);
@@ -235,6 +246,7 @@ impl DirectProfile {
         self: &Arc<Self>,
         conn: &mut Connection<T, Bytes>,
         first: Post,
+        lane: sb_h2::link::Lane,
     ) -> Result<()> {
         // Dropping JoinSet aborts all its own workers on EOF, transport
         // failure or listener cancellation. No detached target lives on.
@@ -249,7 +261,6 @@ impl DirectProfile {
         };
         // The client can open siblings before receiving its first reply.
         // A reset of that first POST must not abort the queued siblings.
-        let lane = sb_h2::link::Lane::server(false);
         let _ = self.submit(&mut jobs, first, upload.as_ref(), &lane);
         let mut idle = Instant::now() + IDLE;
         loop {

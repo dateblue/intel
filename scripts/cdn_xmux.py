@@ -19,7 +19,7 @@ import loopback as lb
 import mux_loopback as mux
 
 
-def run(exe, mode, enabled, timing=False):
+def run(exe, mode, enabled, timing=False, older=None, reverse=False):
     label = mode + ("-pool" if enabled else "-per-session")
     with contextlib.ExitStack() as st:
         target = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
@@ -53,7 +53,8 @@ def run(exe, mode, enabled, timing=False):
         client = dict(inbounds=[dict(type="socks",listen=lb.H,listen_port=socks)],
                       outbounds=[node],route=dict(final="edge"),experimental=dict(
                           clash_api=dict(external_controller=f"{lb.H}:{ctl}",secret=token)))
-        jobs = [lb.start(st,exe,server,"origin.json"),lb.start(st,exe,client,"client.json")]
+        cli,service = (older,exe) if older and reverse else (exe,older or exe)
+        jobs = [lb.start(st,service,server,"origin.json"),lb.start(st,cli,client,"client.json")]
         for port in (origin,socks,ctl):
             for _ in range(180):
                 assert all(p.poll() is None for p in jobs)
@@ -113,6 +114,8 @@ def run(exe, mode, enabled, timing=False):
             assert len(paths) == 1 and paths[0]["edge"] and paths[0]["counters"]["flows"] == 9, paths
             assert paths[0]["transport"] == "CDN "+mode.upper(), paths
             assert paths[0]["counters"]["early"] == 0, paths
+            capable = mode=="h2" and not older and os.getenv('SB_XMUX_REPAIR') not in ('off','false','0')
+            assert paths[0]['counters'].get('repair_sessions',0)==(9 if capable else 0),paths
         else:
             assert not any(m.values()), m
         assert len(target.accepted)==9, len(target.accepted)
@@ -129,15 +132,22 @@ def run(exe, mode, enabled, timing=False):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("exe",type=Path)
+    ap.add_argument("--previous",type=Path,help="test the 2.7.8 binary in both roles")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--h3",action="store_true")
     mode.add_argument("--bench-h2",action="store_true")
     opts = ap.parse_args()
+    previous=str(opts.previous.resolve()) if opts.previous else None
     binary = str(opts.exe.resolve())
     with tempfile.TemporaryDirectory(prefix="sb-cdn-") as tmp, contextlib.chdir(tmp):
         lb.certs()
         try:
-            if opts.bench_h2:
+            if opts.previous:
+                for reverse in (False,True):
+                    with tempfile.TemporaryDirectory(dir=tmp) as child, contextlib.chdir(child):
+                        lb.certs()
+                        run(binary,"h2",True,older=previous,reverse=reverse)
+            elif opts.bench_h2:
                 run(binary,"h2",False,True)
                 run(binary,"h2",True,True)
             elif opts.h3:

@@ -205,6 +205,7 @@ pub struct Stream {
     rx: Option<RecvStream>,
     head: Option<pool::Head>,
     adaptive: bool,
+    repair: bool,
     advance: usize,
     send: Sender,
     pending: Bytes,
@@ -216,6 +217,7 @@ pub struct Stream {
     header_ms: usize,
 }
 impl Stream {
+    pub fn repair(&self) -> bool { self.repair }
     pub fn adaptive(&self) -> bool { self.adaptive }
     pub fn early(&self) -> bool { self.head.is_some() }
 
@@ -260,6 +262,7 @@ impl Stream {
             rx,
             head: None,
             adaptive: false,
+            repair: false,
             advance: 0,
             send: Sender {
                 tx,

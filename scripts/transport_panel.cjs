@@ -77,6 +77,10 @@ async function run() {
   assert.ok(rows.some(([k,v])=>k==='下载间隔变化' && v==='-1.6 ms'))
   assert.ok(rows.some(([k,v])=>k==='下载上次扩容净增估计' && v==='-8.25 Mbps'))
   assert.ok(rows.some(([k,v])=>k==='上传交付' && v==='暂无近期样本'))
+  delivery[0].counters = {...delivery[0].counters,repair_sessions:5,r7_joined:3,xor_sent_bytes:4500,xor_received_bytes:9250,early_bytes:4096,confirmed_10ms:2,common_veto:4}
+  await update(3000,sample(4500000))
+  assert.ok(rows.some(([k,v])=>k==='纠错会话 / R7 分组反馈' && v==='5 / 3'))
+  assert.ok(rows.some(([k,v])=>k==='提前重建 / 领先 ≥10 ms' && v.endsWith('2 次')))
   delivery=[]
   await update(3000,sample(4500000))
   assert.ok(!rows.some(([k])=>k==='下载交付'))

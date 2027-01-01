@@ -4243,14 +4243,17 @@ name = "sb-h2"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crc32fast",
+ "getrandom 0.3.4",
  "h2",
  "http",
+ "libc",
  "tokio",
 ]
 
 [[package]]
 name = "sb-rust"
-version = "2.7.8"
+version = "2.7.9"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -56,6 +56,12 @@
       const mode = path.transport || (path.edge ? 'CDN' : '直连')
       line('h3',path.node+' · '+mode+(path.v6 ? ' · IPv6' : ' · IPv4'))
       line('p','协商成功 / 热开流',c.flows+' / '+c.early)
+      if (c.repair_sessions != null) {
+        line('p','纠错会话 / R7 分组反馈',c.repair_sessions+' / '+c.r7_joined)
+        line('p','校验发送 / 接收',bytes(c.xor_sent_bytes)+' / '+bytes(c.xor_received_bytes))
+        line('p','提前重建 / 领先 ≥10 ms',bytes(c.early_bytes)+' / '+c.confirmed_10ms+' 次')
+        line('p','共同排队暂停次数',c.common_veto)
+      }
       line('p','反馈发出 / 收到',c.sent+' / '+c.received)
       for (const [name,d] of [['下载',path.down],['上传',path.up]]) {
         const speed = d.live && d.bps ? rate(d.bps) : (d.live ? '采样中' : '暂无近期样本')

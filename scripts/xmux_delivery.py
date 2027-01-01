@@ -1,5 +1,6 @@
 """Time warm POSTs and verify real two-way delivery reports on loopback only."""
 import argparse
+import os
 import contextlib
 import http.client
 import json
@@ -17,7 +18,7 @@ import mux_loopback as mux
 from window_rtt import Link
 
 
-def run(client_exe, server_exe, vision, upgraded, count):
+def run(client_exe, server_exe, vision, upgraded, count, previous=False):
     with contextlib.ExitStack() as st:
         server_tls = client_tls = None
         if vision:
@@ -79,6 +80,9 @@ def run(client_exe, server_exe, vision, upgraded, count):
             c = info[0]['counters']
             assert c['flows'] == count+1 and c['early'] == count, info
             assert c['received'] and c['sent'], info
+            capable = not previous and os.getenv('SB_XMUX_REPAIR') not in ('off','false','0')
+            assert c.get('repair_sessions',0) == (count+1 if capable else 0), c
+            assert not c.get('xor_sent_bytes') and not c.get('xor_received_bytes'), c
             assert info[0]['up']['samples'] and info[0]['down']['samples'], info
         else:
             assert not info, info
@@ -89,10 +93,12 @@ def run(client_exe, server_exe, vision, upgraded, count):
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("exe", type=Path)
-    ap.add_argument("--old", type=Path, help="also test the previous version in both roles")
+    ap.add_argument("--old", type=Path, help="also test an old pre-link (2.7.7) version in both roles")
+    ap.add_argument("--previous", type=Path, help="2.7.8 binary with link v1")
     ap.add_argument("--count",type=int,default=5)
     args=ap.parse_args()
     exe=str(args.exe.resolve())
+    prior=str(args.previous.resolve()) if args.previous else None
     old=str(args.old.resolve()) if args.old else None
     with tempfile.TemporaryDirectory(prefix='sb-delivery-') as tmp, contextlib.chdir(tmp):
         lb.certs()
@@ -100,6 +106,9 @@ def main():
             if old:
                 for first,second in ((old,old),(exe,old),(old,exe)):
                     run(first,second,vision,False,args.count)
+            if prior:
+                for first,second in ((prior,exe),(exe,prior)):
+                    run(first,second,vision,True,args.count,True)
             run(exe,exe,vision,True,args.count)
 
 

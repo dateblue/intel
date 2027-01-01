@@ -67,7 +67,7 @@ pub(super) type Head =
     std::pin::Pin<Box<dyn Future<Output = io::Result<(h2::RecvStream, usize)>> + Send + Sync>>;
 struct State {
     // Capability and the Vision pin are valid only on this physical carrier.
-    profile: Mutex<Option<(bool, Option<http::HeaderValue>)>>,
+    profile: Mutex<Option<(bool, Option<http::HeaderValue>, bool)>>,
     admission: Mutex<Admission>,
     changed: Notify,
     available: Notify,
@@ -614,6 +614,7 @@ impl MuxConn {
                 http::HeaderValue::from_static(super::link::VERSION),
             );
         }
+        let repair = link && super::link::offer_repair(req.headers_mut());
         let limit = state.header_limit();
         let (sender, permit) = timeout(limit, state.admit()).await.map_err(|_| {
             io::Error::new(io::ErrorKind::WouldBlock, "SB-XMUX admission timeout")
@@ -637,7 +638,7 @@ impl MuxConn {
             .lock()
             .unwrap()
             .clone()
-            .filter(|(mode, _)| link && vision == *mode);
+            .filter(|(mode, _, _)| link && vision == *mode);
         let fast = state.progress.fast;
         let verify = async move {
             let r = tokio::time::timeout_at(deadline, reply)
@@ -654,20 +655,24 @@ impl MuxConn {
             let header_ms = issued.elapsed().as_millis().clamp(1, 60_000) as usize;
             let cert = response_profile(&r, vision, true)?;
             let enabled = link && super::link::offered(r.headers());
+            let paired = repair && enabled && super::link::repair_offered(r.headers());
+            if r.headers().contains_key(super::link::REPAIR) && !paired {
+                state.retire();
+                return Err(invalid("invalid repair capability"));
+            }
             if r.headers().contains_key(super::link::HEADER) && !enabled {
                 return Err(invalid("bad XMUX delivery negotiation"));
             }
             {
                 let mut cache = state.profile.lock().unwrap();
                 if enabled {
-                    if cache
-                        .as_ref()
-                        .is_some_and(|(mode, pin)| *mode != vision || pin != &cert)
-                    {
+                    if cache.as_ref().is_some_and(|(mode, pin, old)| {
+                        *old != paired || *mode != vision || pin != &cert
+                    }) {
                         state.retire();
                         return Err(invalid("XMUX response pin changed"));
                     }
-                    *cache = Some((vision, cert.clone()));
+                    *cache = Some((vision, cert.clone(), paired));
                 } else if link && cache.is_some() {
                     state.retire();
                     return Err(invalid("XMUX delivery mode changed"));
@@ -681,21 +686,23 @@ impl MuxConn {
                 stats::REUSED.fetch_add(1, Ordering::Relaxed);
             }
             admission.warm = true;
-            Ok((r.into_body(), header_ms, cert, enabled))
+            Ok((r.into_body(), header_ms, cert, enabled, paired))
         };
         let mut stream = Stream::with_receiver(None, tx, fast);
         stream.pooled = Some(permit);
-        if let Some((_, cert)) = known {
+        if let Some((_, cert, paired)) = known {
+            stream.repair = paired;
             // HEADERS and first flight overlap. No retry boundary remains once
             // we have returned this stream. Reads always verify this POST.
             stream.adaptive = true;
             stream.head = Some(Box::pin(async move {
-                let (rx, ms, _, _) = verify.await?;
+                let (rx, ms, _, _, _) = verify.await?;
                 Ok((rx, ms))
             }));
             Ok((stream, cert))
         } else {
-            let (rx, ms, cert, enabled) = verify.await?;
+            let (rx, ms, cert, enabled, paired) = verify.await?;
+            stream.repair = paired;
             stream.rx = Some(rx);
             stream.header_ms = ms;
             stream.adaptive = enabled;

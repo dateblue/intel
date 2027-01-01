@@ -1,10 +1,12 @@
-# SB-Rust R2.7.8
+# SB-Rust R2.7.9
 
-[升级与测试说明](docs/R2.7.8.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
+[升级与测试说明](docs/R2.7.9.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
 
 本版支持在 SB-XHTTP direct 和 CDN 的 `transport` 中显式设置 `"xmux": true`。客户端与服务端都请删除旧 `fec` 字段。客户端默认关闭复用。保留现有路径、认证信息和网络策略。先备份旧程序与配置，在新文件上执行 `check`。
 
-双端升级到 2.7.8 后，XMUX 会协商每个方向的交付反馈，按实际观测选择承载新业务的连接。直连热连接可提前发送首段，CDN H2 和 H3 保留分开认证。
+双端升级到 2.7.9 后，XMUX 会协商每个方向的交付反馈，按实际观测选择承载新业务的连接。直连热连接可提前发送首段，CDN H2 和 H3 保留分开认证。
+
+直连与 CDN H2 支持有预算的跨连接 XOR。需要三条可用承载，仅发现孤立风险时参与保护。R7 提供直连发送端的可选反馈，原有内核仍可运行。细节见 [R2.7.9](docs/R2.7.9.md)。
 
 多个同时传输的业务可以使用不同的外层连接。每个业务仍有独立身份校验、流控和结束状态。大流量传输期间，新请求优先选择空闲或负载较轻的连接。最终吞吐取决于单连接上限、共享带宽、拥塞和设备资源。
 
@@ -78,7 +80,7 @@ Unblock-File -LiteralPath '.\Push-R2.ps1'
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R278-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R279-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统，含 SB-XHTTP XMUX 双进程和半关闭测试 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |
