@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+sb-h2 = {path="../sb-h2"}
 aes = "0.9"
 ctr = "0.10"
 aws-lc-rs = { version = "1", default-features = false }

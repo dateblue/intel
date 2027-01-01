@@ -129,7 +129,7 @@ impl Handler {
                     let h3 = || async {
                         if shared {
                             route.h3[usize::from(udp)]
-                                .edge(sess, addr, stamp, udp, client, dial_h3)
+                                .edge(sess, addr, stamp, udp, client, self.name(), dial_h3)
                                 .await
                         } else {
                             let (wire, chain) = dial_h3().await?;
@@ -163,7 +163,8 @@ impl Handler {
                     };
                     if shared {
                         let pool = if udp { &self.udp_mux } else { &self.mux };
-                        pool.edge(sess, addr, stamp, udp, client, dial_h2).await
+                        pool.edge(sess, addr, stamp, udp, client, self.name(), dial_h2)
+                            .await
                     } else {
                         let (wire, chain) = dial_h2().await?;
                         Ok((client.start(&wire).await?, chain, None))
@@ -186,8 +187,12 @@ impl Handler {
                 "uplink changed during CDN authentication"
             );
             crate::app::dns::sb::peer_ready(stamp, self.name(), peer);
+            let io: AnyStream = match slot.as_ref().and_then(|s| s.meter.clone()) {
+                Some(meter) => Box::new(sb_h2::link::Io::new(io, meter)),
+                None => Box::new(io),
+            };
             let stream: AnyStream = Box::new(SendHeader::new(VlessStream::new(
-                Box::new(io),
+                io,
                 &self.opts.uuid,
                 &sess.destination,
                 udp,

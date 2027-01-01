@@ -70,7 +70,7 @@ impl Acceptor {
         h.insert(sb_h2::VISION_CERT, self.der.clone());
     }
 
-    pub async fn accept(&self, h2: sb_h2::Stream) -> io::Result<Carrier> {
+    pub async fn accept(&self, h2: impl ProxyStream + 'static) -> io::Result<Carrier> {
         let tls = timeout(DEADLINE, self.tls.accept(record_reads(Box::new(h2))))
             .await.map_err(timed_out)??;
         if tls.get_ref().1.server_name() != Some(NAME) {
@@ -80,7 +80,7 @@ impl Acceptor {
     }
 }
 
-async fn establish(h2: sb_h2::Stream, cert: HeaderValue) -> io::Result<Carrier> {
+async fn establish(h2: impl ProxyStream + 'static, cert: HeaderValue) -> io::Result<Carrier> {
     if cert.as_bytes().len() > 4096 { return Err(invalid("oversized Vision certificate")); }
     let der = CertificateDer::from(STANDARD.decode(cert.as_bytes()).map_err(io::Error::other)?);
     let mut roots = rustls::RootCertStore::empty();
@@ -101,7 +101,7 @@ async fn establish(h2: sb_h2::Stream, cert: HeaderValue) -> io::Result<Carrier> 
 }
 
 pub(super) async fn client(
-    h2: sb_h2::Stream, cert: HeaderValue, id: &str, destination: &SocksAddr, udp: bool,
+    h2: impl ProxyStream + 'static, cert: HeaderValue, id: &str, destination: &SocksAddr, udp: bool,
 ) -> io::Result<AnyStream> {
     let uuid = uuid::Uuid::parse_str(id).map_err(io::Error::other)?.into_bytes();
     let inner = establish(h2, cert).await?;

@@ -137,6 +137,9 @@ impl Carrier {
             Sender::H3(_) => 4,
         }
     }
+    pub fn h3(&self) -> bool {
+        matches!(&self.0.tx, Sender::H3(_))
+    }
     pub fn reusable(&self) -> bool {
         let state = &self.0.state;
         let mut l = state.life.lock().unwrap();

@@ -4229,6 +4229,7 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-pemfile",
+ "sb-h2",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4249,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "sb-rust"
-version = "2.7.7"
+version = "2.7.8"
 dependencies = [
  "anyhow",
  "async-trait",

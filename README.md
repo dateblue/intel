@@ -1,8 +1,10 @@
-# SB-Rust R2.7.7
+# SB-Rust R2.7.8
 
-[升级与测试说明](docs/R2.7.7.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
+[升级与测试说明](docs/R2.7.8.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
 
 本版支持在 SB-XHTTP direct 和 CDN 的 `transport` 中显式设置 `"xmux": true`。客户端与服务端都请删除旧 `fec` 字段。客户端默认关闭复用。保留现有路径、认证信息和网络策略。先备份旧程序与配置，在新文件上执行 `check`。
+
+双端升级到 2.7.8 后，XMUX 会协商每个方向的交付反馈，按实际观测选择承载新业务的连接。直连热连接可提前发送首段，CDN H2 和 H3 保留分开认证。
 
 多个同时传输的业务可以使用不同的外层连接。每个业务仍有独立身份校验、流控和结束状态。大流量传输期间，新请求优先选择空闲或负载较轻的连接。最终吞吐取决于单连接上限、共享带宽、拥塞和设备资源。
 
@@ -18,7 +20,7 @@
 
 仅在浏览器请求不带查询参数和认证头的根路径 HTML 页面时临时跳转。管理 API 继续使用原来的认证机制，命令行默认请求和携带 Bearer 的请求保留原有行为。未启用面板时根路径保持不变。此项改动仅涉及提供面板的设备，不要求两端同步升级。
 
-打开“链路 · XMUX”查看直连和 CDN 的连接、复用及传输字节计数。数值是本进程全部节点累计值。使用外部 Yacd 时请更新整套 `yacd/`，然后刷新页面。N1 和 PVE 的域名 HTTPS 启用方法见[管理入口](docs/R2.7.7.md#远程管理)。
+打开“链路 · XMUX”查看直连和 CDN 的连接、复用及传输字节计数。上部按节点、承载和地址族显示交付采样、排队趋势、扩容收益估计和等待次数，下部保留全部节点累计统计。使用外部 Yacd 时请更新整套 `yacd/`，然后刷新页面。N1 和 PVE 的域名 HTTPS 启用方法见[管理入口](docs/R2.7.7.md#远程管理)。
 
 ## 沿用的 [R2.6.5 双栈策略](docs/R2.6.5.md)
 
@@ -76,7 +78,7 @@ Unblock-File -LiteralPath '.\Push-R2.ps1'
 
 | 任务 | 目标与产物 |
 |---|---|
-| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R277-lock |
+| resolve | 先生成本次各平台共用的 Cargo.lock，产物为 sb-rust-R278-lock |
 | linux-amd64-musl | x86_64 静态内核，面向 ImmortalWrt，含 TCP、UDP 双进程测试 |
 | linux-arm64-musl | aarch64 静态内核，面向 Oracle A1、N1 等 64 位系统，含 SB-XHTTP XMUX 双进程和半关闭测试 |
 | windows-amd64 | Windows 11 x64 命令行客户端，使用 tun-rs 的 Wintun 嵌入选项 |

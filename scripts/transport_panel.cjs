@@ -20,7 +20,7 @@ const document = {
 }
 let now = 0
 let tick
-let xmux, probes
+let xmux, probes, delivery
 function sample(n) {
   return {read_rx:n,posted_tx:n/2,tcp_opened:n?1:0,tcp_live:1,posts:n?4:0,reused:n?3:0,
     in_flight:2,expanded:0,prepared:2,busy_avoided:0,pool_waits:2,header_retries:0,first_checks:0,
@@ -32,7 +32,7 @@ vm.runInNewContext(source, {
   async fetch(url,options) {
     assert.equal(url,'/sb/transport')
     assert.equal(options.mode,'same-origin')
-    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400}})}
+    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400}})}
   }
 })
 async function run() {
@@ -68,6 +68,18 @@ async function run() {
   probes = []
   await update(3000,{})
   assert.ok(!rows.some(([node])=>node==='loop-xhttp'))
+  const down={samples:6,live:1,bps:275500000,queue_us:-1600,pressure:0,comparisons:3,gain_bps:-8250000,limit:1,common:2}
+  delivery=[{node:'sg-loop',transport:'CDN H3',edge:true,v6:true,up:{live:0,samples:0},down,
+    counters:{flows:10,sent:20,received:2,early:0,short:1,paced:0,burst:2,skipped:4}}]
+  await update(3000,sample(4500000))
+  assert.ok(rows.some(([label])=>label==='sg-loop · CDN H3 · IPv6'))
+  assert.ok(rows.some(([k,v])=>k==='下载交付' && v==='275.50 Mbps'))
+  assert.ok(rows.some(([k,v])=>k==='下载间隔变化' && v==='-1.6 ms'))
+  assert.ok(rows.some(([k,v])=>k==='下载上次扩容净增估计' && v==='-8.25 Mbps'))
+  assert.ok(rows.some(([k,v])=>k==='上传交付' && v==='暂无近期样本'))
+  delivery=[]
+  await update(3000,sample(4500000))
+  assert.ok(!rows.some(([k])=>k==='下载交付'))
   buttons['#close'].onclick()
   assert.equal(tick,undefined)
   assert.equal(rows.length,0)

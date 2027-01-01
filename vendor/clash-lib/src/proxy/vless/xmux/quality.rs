@@ -109,6 +109,12 @@ impl Load {
         };
         count < width && (self.active >= 2 || self.avoid())
     }
+
+    // The path budget is a ceiling. A busy sibling does not make this
+    // interactive connection busy. Feed it before paying for another dial.
+    pub(super) fn grow_with_budget(self, count: usize, udp: bool, budget: usize) -> bool {
+        count < budget && (self.grow(count, udp) || (!udp && self.avoid()))
+    }
 }
 
 pub(super) fn wait_budget(rtt: Option<usize>, queued: usize, recent: bool) -> Duration {

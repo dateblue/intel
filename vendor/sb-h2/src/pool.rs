@@ -63,7 +63,11 @@ impl Admission {
     }
 }
 
+pub(super) type Head =
+    std::pin::Pin<Box<dyn Future<Output = io::Result<(h2::RecvStream, usize)>> + Send + Sync>>;
 struct State {
+    // Capability and the Vision pin are valid only on this physical carrier.
+    profile: Mutex<Option<(bool, Option<http::HeaderValue>)>>,
     admission: Mutex<Admission>,
     changed: Notify,
     available: Notify,
@@ -245,6 +249,11 @@ impl Permit {
 }
 
 impl State {
+    fn timed_out(&self) -> io::Error {
+        self.retire();
+        stats::TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        io::Error::new(io::ErrorKind::TimedOut, "SB-XMUX header deadline")
+    }
     fn retire(&self) {
         self.admission.lock().unwrap().sender.take();
         self.available.notify_waiters();
@@ -482,6 +491,7 @@ impl MuxConn {
             .ok_or_else(|| invalid("no mux ping handle"))?;
         lease.start();
         let state = Arc::new(State {
+            profile: Mutex::new(None),
             admission: Mutex::new(Admission {
                 sender: Some(sender),
                 requests: 0,
@@ -588,60 +598,109 @@ impl MuxConn {
     }
 
     pub async fn open(&self, vision: bool) -> io::Result<(Stream, Option<http::HeaderValue>)> {
-        let req = post(self.0.uri.clone(), vision, true)?;
-        let limit = self.0.state.header_limit();
-        // A saturated pool is healthy. Never retire it for a local wait.
-        let (sender, permit) = timeout(limit, self.0.state.admit()).await.map_err(|_| {
+        self.open_link(vision, false).await
+    }
+
+    pub async fn open_link(
+        &self,
+        vision: bool,
+        link: bool,
+    ) -> io::Result<(Stream, Option<http::HeaderValue>)> {
+        let mut req = post(self.0.uri.clone(), vision, true)?;
+        let state = self.0.state.clone();
+        if link {
+            req.headers_mut().insert(
+                super::link::HEADER,
+                http::HeaderValue::from_static(super::link::VERSION),
+            );
+        }
+        let limit = state.header_limit();
+        let (sender, permit) = timeout(limit, state.admit()).await.map_err(|_| {
             io::Error::new(io::ErrorKind::WouldBlock, "SB-XMUX admission timeout")
         })??;
-        let heads = async {
-            let mut ready = sender.ready().await.map_err(|e| {
-                self.retire();
-                io::Error::other(e)
-            })?;
-            let issued = Instant::now();
-            let (reply, tx) = ready.send_request(req, false).map_err(|e| {
-                self.retire();
-                io::Error::other(e)
-            })?;
-            drop(ready);
-            // A target cancellation / RST_STREAM is scoped to this POST.
-            // Only a real connection failure can make siblings drain.
-            let response = reply.await.map_err(|e| {
-                if e.is_reset() {
-                    stats::RESET.fetch_add(1, Ordering::Relaxed);
-                } else if e.is_go_away() || e.is_io() {
-                    self.retire();
-                }
-                io::Error::other(e)
-            })?;
+        let deadline = Instant::now() + limit;
+        let ready = tokio::time::timeout_at(deadline, sender.ready())
+            .await
+            .map_err(|_| state.timed_out())?;
+        let mut ready = ready.map_err(|e| {
+            state.retire();
+            io::Error::other(e)
+        })?;
+        let issued = Instant::now();
+        let (reply, tx) = ready.send_request(req, false).map_err(|e| {
+            state.retire();
+            io::Error::other(e)
+        })?;
+        drop(ready);
+        let known = state
+            .profile
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(mode, _)| link && vision == *mode);
+        let fast = state.progress.fast;
+        let verify = async move {
+            let r = tokio::time::timeout_at(deadline, reply)
+                .await
+                .map_err(|_| state.timed_out())?
+                .map_err(|e| {
+                    if e.is_reset() {
+                        stats::RESET.fetch_add(1, Ordering::Relaxed);
+                    } else if e.is_go_away() || e.is_io() {
+                        state.retire();
+                    }
+                    io::Error::other(e)
+                })?;
             let header_ms = issued.elapsed().as_millis().clamp(1, 60_000) as usize;
-            Ok::<_, io::Error>((response, tx, header_ms))
-        };
-        let (r, tx, header_ms) = timeout(limit, heads).await.map_err(|_| {
-            self.retire();
-            stats::TIMEOUT.fetch_add(1, Ordering::Relaxed);
-            io::Error::new(io::ErrorKind::TimedOut, "SB-XMUX header deadline")
-        })??;
-        let cert = response_profile(&r, vision, true)?;
-        self.0
-            .state
-            .ramp
-            .rtt
-            .fetch_min(header_ms, Ordering::Relaxed);
-        self.0.state.progress.received();
-        stats::POSTS.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut admission = self.0.state.admission.lock().unwrap();
+            let cert = response_profile(&r, vision, true)?;
+            let enabled = link && super::link::offered(r.headers());
+            if r.headers().contains_key(super::link::HEADER) && !enabled {
+                return Err(invalid("bad XMUX delivery negotiation"));
+            }
+            {
+                let mut cache = state.profile.lock().unwrap();
+                if enabled {
+                    if cache
+                        .as_ref()
+                        .is_some_and(|(mode, pin)| *mode != vision || pin != &cert)
+                    {
+                        state.retire();
+                        return Err(invalid("XMUX response pin changed"));
+                    }
+                    *cache = Some((vision, cert.clone()));
+                } else if link && cache.is_some() {
+                    state.retire();
+                    return Err(invalid("XMUX delivery mode changed"));
+                }
+            }
+            state.ramp.rtt.fetch_min(header_ms, Ordering::Relaxed);
+            state.progress.received();
+            stats::POSTS.fetch_add(1, Ordering::Relaxed);
+            let mut admission = state.admission.lock().unwrap();
             if admission.warm {
                 stats::REUSED.fetch_add(1, Ordering::Relaxed);
             }
             admission.warm = true;
-        }
-        let mut stream = Stream::new(r.into_body(), tx, self.0.state.progress.fast);
-        stream.header_ms = header_ms;
+            Ok((r.into_body(), header_ms, cert, enabled))
+        };
+        let mut stream = Stream::with_receiver(None, tx, fast);
         stream.pooled = Some(permit);
-        Ok((stream, cert))
+        if let Some((_, cert)) = known {
+            // HEADERS and first flight overlap. No retry boundary remains once
+            // we have returned this stream. Reads always verify this POST.
+            stream.adaptive = true;
+            stream.head = Some(Box::pin(async move {
+                let (rx, ms, _, _) = verify.await?;
+                Ok((rx, ms))
+            }));
+            Ok((stream, cert))
+        } else {
+            let (rx, ms, cert, enabled) = verify.await?;
+            stream.rx = Some(rx);
+            stream.header_ms = ms;
+            stream.adaptive = enabled;
+            Ok((stream, cert))
+        }
     }
 }
 
@@ -676,6 +735,63 @@ mod tests {
             .await
             .unwrap();
         (conn, rx)
+    }
+
+    fn link_response() -> http::Response<()> {
+        let mut resp = crate::response();
+        resp.headers_mut()
+            .insert(MUX_HEADER, MUX_MODE.parse().unwrap());
+        resp.headers_mut()
+            .insert(crate::link::HEADER, crate::link::VERSION.parse().unwrap());
+        resp
+    }
+
+    #[tokio::test]
+    async fn delivery_negotiation_legacy_and_first_flight() {
+        timeout(Duration::from_secs(4), async {
+            let (conn, mut rx) = pair(&Hint::default(), 0).await;
+            let (opened, server) = tokio::join!(conn.open_link(false, true), accept(&mut rx));
+            let legacy = opened.unwrap().0;
+            assert!(!legacy.adaptive() && !legacy.early());
+            drop((legacy, server));
+            let (conn, mut rx) = pair(&Hint::default(), 0).await;
+            let (opened, first) = tokio::join!(conn.open_link(false, true), async {
+                let (req, mut reply) = rx.recv().await.unwrap();
+                assert!(crate::link::offered(req.headers()));
+                let tx = reply.send_response(link_response(), false).unwrap();
+                Stream::new(req.into_body(), tx, true)
+            });
+            let cold = opened.unwrap().0;
+            assert!(cold.adaptive() && !cold.early());
+            let mut hot = conn.open_link(false, true).await.unwrap().0;
+            assert!(hot.adaptive() && hot.early());
+            hot.write_all(b"first").await.unwrap();
+            let (mut request, mut response) = rx.recv().await.unwrap();
+            // The peer must see the flight BEFORE it releases HEADERS.
+            assert_eq!(
+                &request.body_mut().data().await.unwrap().unwrap()[..],
+                b"first"
+            );
+            let mut server = response.send_response(link_response(), false).unwrap();
+            server.send_data(Bytes::from_static(b"good"), true).unwrap();
+            let mut buf = Vec::new();
+            hot.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"good");
+            assert!(!hot.early());
+            let mut rejected = conn.open_link(false, true).await.unwrap().0;
+            let (_req, mut reply) = rx.recv().await.unwrap();
+            let mut bad = link_response();
+            bad.headers_mut().remove(crate::link::HEADER);
+            let mut tx = reply.send_response(bad, false).unwrap();
+            tx.send_data(Bytes::from_static(b"never exposed"), true)
+                .unwrap();
+            buf.clear();
+            assert!(rejected.read_to_end(&mut buf).await.is_err());
+            assert!(buf.is_empty() && !conn.reusable());
+            drop((cold, first));
+        })
+        .await
+        .unwrap();
     }
 
     async fn accept(rx: &mut mpsc::UnboundedReceiver<Request>) -> Stream {
@@ -744,9 +860,14 @@ mod tests {
             let mut b = b.unwrap().0;
             let i = peers
                 .iter()
-                .position(|p| p.rx.stream_id() == b.rx.stream_id())
+                .position(|p| {
+                    p.rx.as_ref().unwrap().stream_id() == b.rx.as_ref().unwrap().stream_id()
+                })
                 .unwrap();
-            assert_ne!(a.rx.stream_id(), b.rx.stream_id());
+            assert_ne!(
+                a.rx.as_ref().unwrap().stream_id(),
+                b.rx.as_ref().unwrap().stream_id()
+            );
             assert_eq!(conn.active(), 2);
             assert_eq!(hint.1.load(Ordering::Acquire), 4 * MIB);
             drop(a);

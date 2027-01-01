@@ -18,9 +18,12 @@ use tokio::{
     time::{Instant, Sleep, sleep, timeout},
 };
 pub mod mux_stats;
+pub mod link;
 mod pool;
 pub use pool::MuxConn;
 
+// Room for a 16 KiB application record plus the VLESS, TLS and link headers.
+const MAX_EARLY:usize=32*1024;
 pub const MUX_HEADER: &str = "x-sbxhttp-mux";
 pub const MUX_MODE: &str = "h2-v1";
 pub fn matches_mux(headers: &HeaderMap, enabled: bool) -> bool {
@@ -199,7 +202,10 @@ impl UploadWindow {
 }
 
 pub struct Stream {
-    rx: RecvStream,
+    rx: Option<RecvStream>,
+    head: Option<pool::Head>,
+    adaptive: bool,
+    advance: usize,
     send: Sender,
     pending: Bytes,
     read_error: Option<io::Error>,
@@ -210,6 +216,20 @@ pub struct Stream {
     header_ms: usize,
 }
 impl Stream {
+    pub fn adaptive(&self) -> bool { self.adaptive }
+    pub fn early(&self) -> bool { self.head.is_some() }
+
+    fn poll_headers(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(pending) = self.head.as_mut() {
+            let result = ready!(pending.as_mut().poll(cx));
+            self.head = None;
+            let (rx, elapsed) = result?;
+            self.header_ms = elapsed;
+            self.rx = Some(rx);
+        }
+        if self.rx.is_none() { return Poll::Ready(Err(invalid("XMUX response rejected"))); }
+        Poll::Ready(Ok(()))
+    }
     /// Time from handing the request to H2 until response headers, excluding admission.
     pub fn header_ms(&self) -> usize { self.header_ms }
     pub fn stall_timeout(&self) -> Duration {
@@ -233,8 +253,14 @@ impl Stream {
     }
 
     pub fn new(rx: RecvStream, tx: SendStream<Bytes>, fast: bool) -> Self {
+        Self::with_receiver(Some(rx), tx, fast)
+    }
+    fn with_receiver(rx: Option<RecvStream>, tx: SendStream<Bytes>, fast: bool) -> Self {
         Self {
             rx,
+            head: None,
+            adaptive: false,
+            advance: 0,
             send: Sender {
                 tx,
                 done: false,
@@ -343,7 +369,7 @@ impl Stream {
         }
         if let Some(error)=self.read_error { return Err(error); }
         let stall=self.send.stall;
-        let mut rx = self.rx;
+        let mut rx = self.rx.ok_or_else(|| invalid("missing server stream"))?;
         let mut pending = self.pending;
         let mut send = self.send;
         let mut lease = self.lease;
@@ -402,6 +428,7 @@ impl AsyncRead for Stream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        ready!(s.poll_headers(cx))?;
         if let Some(error)=s.read_error.take() { return Poll::Ready(Err(error)); }
         if let Some(d)=&s.driver {
             d.progress.check()?;
@@ -423,7 +450,7 @@ impl AsyncRead for Stream {
                     break;
                 }
                 polls+=1;
-                match s.rx.poll_data(cx) {
+                match s.rx.as_mut().unwrap().poll_data(cx) {
                     Poll::Pending if n==0 => return Poll::Pending,
                     Poll::Pending => break,
                     Poll::Ready(None) => {
@@ -447,7 +474,7 @@ impl AsyncRead for Stream {
             n+=take;
         }
         if n>0 {
-            if let Err(error)=s.rx.flow_control().release_capacity(n) {
+            if let Err(error)=s.rx.as_mut().unwrap().flow_control().release_capacity(n) {
                 // AsyncRead must report already copied bytes before an error.
                 s.read_error.get_or_insert_with(||io::Error::other(error));
             }
@@ -470,35 +497,72 @@ impl AsyncRead for Stream {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncWrite for Stream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        let stream = self.get_mut();
+impl Stream {
+    // Never build a DATA frame until the peer grants space for it. Normal
+    // writes and segmented writes must obey the same unverified-flight cap.
+    fn poll_payload(
+        &mut self,
+        cx: &mut Context<'_>,
+        size: usize,
+        encode: impl FnOnce(usize) -> Bytes,
+    ) -> Poll<io::Result<usize>> {
+        let stream = self;
         if let Some(d) = &stream.driver {
             d.progress.check()?;
         }
         if let Some(p) = &stream.pooled {
             p.check()?;
         }
+        if stream.rx.is_none() && (stream.head.is_none() || stream.advance >= MAX_EARLY) {
+            ready!(stream.poll_headers(cx))?;
+        }
         let s = &mut stream.send;
         if s.done {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if b.is_empty() {
+        if size == 0 {
             return Poll::Ready(Ok(0));
         }
-        let want = b.len().min(FRAME as usize);
+        let mut want = size.min(FRAME as usize);
+        if stream.head.is_some() { want = want.min(MAX_EARLY - stream.advance); }
         let n = ready!(s.poll_credit(cx, want))?;
-        s.tx.send_data(Bytes::copy_from_slice(&b[..n]), false)
-            .map_err(io::Error::other)?;
+        s.tx.send_data(encode(n), false).map_err(io::Error::other)?;
         if let Some(p) = &stream.pooled {
+            if stream.head.is_some() { stream.advance += n; }
             p.sent(n);
         }
         Poll::Ready(Ok(n))
     }
+}
+impl AsyncWrite for Stream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_payload(cx, b.len(), |n| Bytes::copy_from_slice(&b[..n]))
+    }
+    fn is_write_vectored(&self) -> bool { true }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        parts: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut size = 0;
+        for part in parts {
+            size += part.len().min(FRAME as usize - size);
+            if size == FRAME as usize { break; }
+        }
+        self.get_mut().poll_payload(cx, size, |n| {
+            let mut out = Vec::with_capacity(n);
+            for part in parts {
+                out.extend_from_slice(&part[..part.len().min(n - out.len())]);
+                if out.len() == n { break; }
+            }
+            Bytes::from(out)
+        })
+    }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_headers(cx))?;
         if !self.send.done {
             self.send
                 .tx
@@ -615,7 +679,12 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let progress = Arc::new(Progress::new(fast));
     let monitor = progress.clone();
     let (drain, mut finish) = tokio::sync::oneshot::channel();
+    // If the target FIN arrives first, the last upload DATA may still be
+    // queued behind TLS when both stream handles drop. Keep h2 from deciding
+    // it is idle before the server consumes DATA and initiates GOAWAY.
+    let keep_sender = sender.clone();
     let task = tokio::spawn(async move {
+        let _until_server_drain = keep_sender;
         let keepalive = async move {
             let mut gap = interval;
             loop {
@@ -672,7 +741,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 _ = &mut keepalive => break,
                 closing = &mut finish => {
                     if closing.is_err() { break; }
-                    // h2 closes itself when all stream references are gone.
+                    // Only a clean two-sided FIN uses this bounded drain.
                     let _ = timeout(Duration::from_secs(8), &mut conn).await;
                     break;
                 },

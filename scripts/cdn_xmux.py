@@ -64,12 +64,12 @@ def run(exe, mode, enabled, timing=False):
                     time.sleep(.04)
             else:
                 raise TimeoutError(port)
-        def stats():
+        def stats(field="cdn_xmux"):
             with contextlib.closing(http.client.HTTPConnection(lb.H,ctl,timeout=5)) as c:
                 c.request("GET","/sb/transport",headers={"Authorization":"Bearer "+token})
                 r = c.getresponse()
                 assert r.status == 200
-                return json.loads(r.read())["cdn_xmux"]
+                return json.loads(r.read())[field]
         if timing:
             # Real TLS, H2 and application authentication. Exclude only the
             # explicit wait for a previous session to finish between probes.
@@ -109,6 +109,10 @@ def run(exe, mode, enabled, timing=False):
         if enabled:
             assert m["sessions"]==9 and m["reused"]==5 and m[mode+"_opened"]==4, m
             assert m["tx"]>393263 and m["rx"]>393263, m
+            paths = stats("delivery")
+            assert len(paths) == 1 and paths[0]["edge"] and paths[0]["counters"]["flows"] == 9, paths
+            assert paths[0]["transport"] == "CDN "+mode.upper(), paths
+            assert paths[0]["counters"]["early"] == 0, paths
         else:
             assert not any(m.values()), m
         assert len(target.accepted)==9, len(target.accepted)

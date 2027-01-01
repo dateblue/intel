@@ -177,19 +177,13 @@ impl Server {
     }
     pub async fn run(self, stop: CancellationToken) -> Result<()> {
         match self {
-            Self::Cdn(addr,origin,users) => origin.serve(addr,stop,move |mut stream| {
+            Self::Cdn(addr,origin,users) => origin.serve(addr,stop,move |stream,link| {
                 let users=users.clone();
                 async move {
-                    let (udp,host,port)=timeout(sb_h2::DIAL,header(&mut stream,&users)).await??;
-                    if udp {
-                        stream.write_all(&[0,0]).await?;
-                        udp_relay(stream,&host,port).await
-                    } else {
-                        let mut remote=timeout(sb_h2::DIAL,egress::tcp(&host,port)).await??;
-                        remote.set_nodelay(true)?;
-                        stream.write_all(&[0,0]).await?;
-                        sb_h2::relay_guarded(&mut stream, &mut remote, Duration::from_secs(75)).await?;
-                        Ok(())
+                    let stall=Duration::from_secs(75);
+                    match link {
+                        Some(lane)=>relay_plain(sb_h2::link::Io::new(stream,lane), &users, stall).await,
+                        None=>relay_plain(stream, &users, stall).await,
                     }
                 }
             }).await,
@@ -349,11 +343,30 @@ async fn read_header<T: AsyncRead + Unpin>(
     Ok((id, command == 2, host, port))
 }
 
+async fn relay_plain<T: AsyncRead + AsyncWrite + Unpin>(
+    mut stream:T, users:&HashSet<Uuid>, stall:Duration,
+) -> Result<()> {
+    let (udp,host,port)=timeout(sb_h2::DIAL,header(&mut stream,users)).await??;
+    if udp {
+        stream.write_all(&[0,0]).await?;
+        udp_relay(stream,&host,port).await
+    } else {
+        let mut remote=timeout(sb_h2::DIAL,egress::tcp(&host,port)).await??;
+        remote.set_nodelay(true)?;
+        stream.write_all(&[0,0]).await?;
+        sb_h2::relay_guarded(&mut stream, &mut remote, stall).await?;
+        Ok(())
+    }
+}
+
 async fn relay_vision(
-    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor,
+    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor, link:Option<sb_h2::link::Lane>,
 ) -> Result<()> {
     let stall = stream.stall_timeout();
-    let mut inner = acceptor.accept(stream).await?;
+    let mut inner = match link {
+        Some(lane)=>acceptor.accept(sb_h2::link::Io::new(stream,lane)).await?,
+        None=>acceptor.accept(stream).await?,
+    };
     let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
     if udp {
         inner.write_all(&[0, 0]).await?;

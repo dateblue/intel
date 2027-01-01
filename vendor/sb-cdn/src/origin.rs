@@ -235,7 +235,7 @@ impl Origin {
         relay: F,
     ) -> Result<()>
     where
-        F: Fn(DuplexStream) -> Fut + Send + Sync + Clone + 'static,
+        F: Fn(DuplexStream, Option<sb_h2::link::Lane>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         let listener = TcpListener::bind(addr).await?;
@@ -260,7 +260,7 @@ impl Origin {
     }
     async fn accept<F, Fut>(self: Arc<Self>, tcp: TcpStream, relay: F) -> Result<()>
     where
-        F: Fn(DuplexStream) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(DuplexStream, Option<sb_h2::link::Lane>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         tcp.set_nodelay(true)?;
@@ -280,6 +280,7 @@ impl Origin {
         )
         .await??;
         let mut workers = JoinSet::new();
+        let fair = sb_h2::link::Lane::server(true);
         loop {
             tokio::select! {
                 Some(_)=workers.join_next()=>{},
@@ -294,9 +295,10 @@ impl Origin {
                     if workers.len()>=64 {let _=answer(res,429);continue}
                     let origin=self.clone();
                     let relay=relay.clone();
+                    let fair=fair.clone();
                     workers.spawn(async move{
                         let Ok(_permit)=origin.streams.try_acquire() else{return answer(res,429)};
-                        origin.request(req,res,relay).await
+                        origin.request(req,res,relay,fair).await
                     });
                 }
             }
@@ -315,9 +317,10 @@ impl Origin {
         req: Request<RecvStream>,
         mut res: SendResponse<Bytes>,
         relay: F,
+        fair: sb_h2::link::Lane,
     ) -> Result<()>
     where
-        F: Fn(DuplexStream) -> Fut + Send + Sync,
+        F: Fn(DuplexStream, Option<sb_h2::link::Lane>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<()>> + Send,
     {
         if !field(req.headers(), HEADER, VERSION)
@@ -421,13 +424,20 @@ impl Origin {
         }
         let reply = reply.body(())?;
         let mut tx = res.send_response(reply, false)?;
-        timeout(REQUEST, send(&mut tx, Bytes::from_static(PREAMBLE), false)).await??;
+        // The prefix survives proxies which strip response extension headers.
+        let link = (self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session());
+        let prefix = if link.is_some() {
+            LINK_PREAMBLE
+        } else {
+            PREAMBLE
+        };
+        timeout(REQUEST, send(&mut tx, Bytes::from_static(prefix), false)).await??;
         let (mut wire, other) = duplex(BUFFER);
         let (mut down, up) = tokio::io::split(other);
         let dispatch = async {
             let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
             let (plain, inner) = duplex(BUFFER);
-            tokio::try_join!(keys.pump(wire, inner), relay(plain))?;
+            tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
             Ok::<_, anyhow::Error>(())
         };
         let response = async {

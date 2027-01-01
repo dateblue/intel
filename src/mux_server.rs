@@ -78,6 +78,12 @@ impl DirectProfile {
         let mut res = sb_h2::response();
         let h = res.headers_mut();
         if mux {
+            if sb_h2::link::offered(req.headers()) {
+                h.insert(
+                    sb_h2::link::HEADER,
+                    HeaderValue::from_static(sb_h2::link::VERSION),
+                );
+            }
             h.insert(sb_h2::MUX_HEADER, HeaderValue::from_static(sb_h2::MUX_MODE));
         }
         if let Some(inner) = &self.vision {
@@ -87,9 +93,18 @@ impl DirectProfile {
         Ok(sb_h2::Stream::new(req.into_body(), tx, self.fast))
     }
 
-    async fn transfer(&self, stream: sb_h2::Stream) -> Result<()> {
+    async fn transfer(&self, stream: sb_h2::Stream, link: Option<sb_h2::link::Lane>) -> Result<()> {
         match &self.vision {
-            Some(inner) => relay_vision(stream, &self.users, inner).await,
+            Some(inner) => relay_vision(stream, &self.users, inner, link).await,
+            None if link.is_some() => {
+                let stall = stream.stall_timeout();
+                super::relay_plain(
+                    sb_h2::link::Io::new(stream, link.unwrap()),
+                    &self.users,
+                    stall,
+                )
+                .await
+            }
             None => relay(stream, &self.users).await,
         }
     }
@@ -152,7 +167,7 @@ impl DirectProfile {
         } else {
             sb_h2::WindowUpdates::default()
         };
-        let transfer = self.transfer(stream);
+        let transfer = self.transfer(stream, None);
         tokio::pin!(transfer);
         loop {
             tokio::select! {
@@ -184,6 +199,7 @@ impl DirectProfile {
         jobs: &mut JoinSet<()>,
         mut post: Post,
         upload: Option<&sb_h2::UploadWindow>,
+        lane: &sb_h2::link::Lane,
     ) -> Result<()> {
         // Count jobs as well as H2 streams. After a reset or END_STREAM a
         // target socket may still be winding down in its own task.
@@ -198,6 +214,7 @@ impl DirectProfile {
             post.1.send_reset(h2::Reason::REFUSED_STREAM);
             bail!("mux at capacity")
         };
+        let link = sb_h2::link::offered(post.0.headers()).then(|| lane.clone());
         let mut stream = self.start(post, true)?;
         if let Some(window) = upload {
             stream.track_mux_upload(window);
@@ -205,7 +222,7 @@ impl DirectProfile {
         let profile = self.clone();
         jobs.spawn(async move {
             let _permit = permit;
-            if let Err(e) = profile.transfer(stream).await {
+            if let Err(e) = profile.transfer(stream, link).await {
                 if std::env::var_os("SB_TEST_TRACE").is_some() {
                     eprintln!("SB-XHTTP mux stream: {e:#}");
                 }
@@ -232,7 +249,8 @@ impl DirectProfile {
         };
         // The client can open siblings before receiving its first reply.
         // A reset of that first POST must not abort the queued siblings.
-        let _ = self.submit(&mut jobs, first, upload.as_ref());
+        let lane = sb_h2::link::Lane::server(false);
+        let _ = self.submit(&mut jobs, first, upload.as_ref(), &lane);
         let mut idle = Instant::now() + IDLE;
         loop {
             tokio::select! {
@@ -253,7 +271,7 @@ impl DirectProfile {
                 next = conn.accept() => match next {
                     Some(Ok(post)) => {
                         // A malformed POST or early RST is local to its stream.
-                        let _ = self.submit(&mut jobs, post, upload.as_ref());
+                        let _ = self.submit(&mut jobs, post, upload.as_ref(),&lane);
                     }
                     Some(Err(e)) if e.is_reset() => continue,
                     Some(Err(e)) => return Err(e.into()),
@@ -309,7 +327,8 @@ mod tests {
             assert_eq!(p.check(&r, true), bad);
         }
         let mut r = request(true);
-        r.headers_mut().append(sb_h2::MUX_HEADER, HeaderValue::from_static(sb_h2::MUX_MODE));
+        r.headers_mut()
+            .append(sb_h2::MUX_HEADER, HeaderValue::from_static(sb_h2::MUX_MODE));
         assert_eq!(p.check(&r, true), bad);
     }
 

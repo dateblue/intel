@@ -46,6 +46,38 @@
   function bytes(n) {
     return n < 1024 ? n+' B' : n < 1048576 ? (n/1024).toFixed(1)+' KiB' : (n/1048576).toFixed(2)+' MiB'
   }
+  function deliveryPanel(all) {
+    const rate = n => (n / 1e6).toFixed(2)+' Mbps'
+    const trend = n => (n > 0 ? '+' : '')+(n / 1000).toFixed(1)+' ms'
+    if (!Array.isArray(all) || !all.length) return
+    const live = d => d.up.live || d.down.live
+    for (const path of all.slice().sort((a,b) => live(b)-live(a))) {
+      const c = path.counters
+      const mode = path.transport || (path.edge ? 'CDN' : '直连')
+      line('h3',path.node+' · '+mode+(path.v6 ? ' · IPv6' : ' · IPv4'))
+      line('p','协商成功 / 热开流',c.flows+' / '+c.early)
+      line('p','反馈发出 / 收到',c.sent+' / '+c.received)
+      for (const [name,d] of [['下载',path.down],['上传',path.up]]) {
+        const speed = d.live && d.bps ? rate(d.bps) : (d.live ? '采样中' : '暂无近期样本')
+        line('p',name+'交付',speed)
+        if (!d.samples) continue
+        if (d.live) {
+          line('p',name+'间隔变化',trend(d.queue_us))
+          if (name === '上传') line('p','反馈回程变化',trend(d.reverse_us))
+        }
+        if (d.comparisons) {
+          line('p',name+'上次扩容净增估计',rate(d.gain_bps))
+          line('small','可比窗口 '+d.comparisons+' 次，共同排队迹象 '+d.common+' 次')
+        }
+        const policy = d.limit ? '建议大流连接数 '+d.limit : '常规分配'
+        line('small',name+'有效采样 '+d.samples+' 次，排队降载信号 '+d.pressure+' 次。'+policy+(d.hot ? '，近期有高速记录' : ''))
+      }
+      line('p','本端短流让行 / 节奏等待',c.short+' / '+c.paced)
+      if (c.peer_paced != null) line('p','对端节奏等待标记',c.peer_paced)
+      line('p','本端突发恢复 / 跳过采样',c.burst+' / '+c.skipped)
+    }
+    line('small','以上按当前出口和节点统计。交付按有效采样窗口估算，间隔变化包含调度和缓冲。无可比窗口时不判断扩容收益。')
+  }
   async function refresh() {
     const headers = {}
     request = new AbortController()
@@ -65,10 +97,11 @@
         return
       }
       if (!reply.ok) throw Error()
-      const {peers, xmux:m, cdn_xmux:c, quic_attempts:attempts = [], probes = []} = await reply.json()
+      const {peers, delivery, xmux:m, cdn_xmux:c, quic_attempts:attempts = [], probes = []} = await reply.json()
       if (signal.aborted) return
       view.replaceChildren()
       recent(m)
+      deliveryPanel(delivery)
       if (probes.length) {
         line('h3','节点测速 · 最近一次手动探测')
         const phases = {setup:'准备', connect:'建连', tls:'目标 TLS', http:'HTTP'}

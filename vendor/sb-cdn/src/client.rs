@@ -109,6 +109,7 @@ impl AsyncWrite for Tunnel {
     }
 }
 pub struct Pending {
+    pub adaptive: bool,
     io: DuplexStream,
     tasks: Tasks,
 }
@@ -152,9 +153,20 @@ impl Sender {
         }
         Ok(b.body(())?)
     }
-    async fn get(&self, url: &str, jobs: &mut Tasks) -> Result<(DuplexStream, bool)> {
+    async fn get(
+        &self,
+        url: &str,
+        jobs: &mut Tasks,
+        link: bool,
+    ) -> Result<(DuplexStream, bool, bool)> {
         let supports_fin;
-        let request = self.request(url, false)?;
+        let mut request = self.request(url, false)?;
+        if link {
+            request.headers_mut().insert(
+                sb_h2::link::HEADER,
+                http::HeaderValue::from_static(sb_h2::link::VERSION),
+            );
+        }
         let (mut out, mut sink) = duplex(BUFFER);
         match self.clone() {
             Self::H2(tx) => {
@@ -188,8 +200,12 @@ impl Sender {
         }
         let mut pre = [0; 4];
         out.read_exact(&mut pre).await?;
-        ensure!(&pre == PREAMBLE, "unexpected CDN response prefix");
-        Ok((out, supports_fin))
+        let adaptive = link && &pre == LINK_PREAMBLE;
+        ensure!(
+            adaptive || &pre == PREAMBLE,
+            "unexpected CDN response prefix"
+        );
+        Ok((out, supports_fin, adaptive))
     }
     async fn post(&self, url: &str, data: Bytes) -> Result<(u16, bool)> {
         let mut request = self.request(url, true)?;
@@ -397,13 +413,16 @@ impl Client {
         ))
     }
     pub async fn start(&self, wire: &Carrier) -> Result<Pending> {
+        self.start_link(wire, false).await
+    }
+    pub async fn start_link(&self, wire: &Carrier, link: bool) -> Result<Pending> {
         let (tx, session) = wire.begin()?;
         let mut tasks = Tasks::default();
         tasks.session = Some(session);
         let id = u128::from_be_bytes(enc::random::<16>()?);
         let base = format!("https://{}{}", self.sni, self.path);
-        let (down, fin) = tx
-            .get(&format!("{base}/down/{id:032x}"), &mut tasks)
+        let (down, fin, adaptive) = tx
+            .get(&format!("{base}/down/{id:032x}"), &mut tasks, link)
             .await?;
         let finish = if fin {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -424,7 +443,11 @@ impl Client {
         if let Some(session) = &tasks.session {
             session.ready();
         }
-        Ok(Pending { io, tasks })
+        Ok(Pending {
+            io,
+            tasks,
+            adaptive,
+        })
     }
 }
 

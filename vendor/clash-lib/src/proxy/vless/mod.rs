@@ -59,6 +59,7 @@ impl std::fmt::Debug for Handler {
 impl_default_connector!(Handler);
 
 impl crate::proxy::ProxyStream for sb_h2::Stream {}
+impl<T: crate::proxy::ProxyStream> crate::proxy::ProxyStream for sb_h2::link::Io<T> {}
 impl Handler {
     async fn open(&self,sess:&Session,resolver:ThreadSafeDNSResolver,connector:&dyn RemoteConnector,udp:bool)->io::Result<ConnectedStream>{
         if let Some(route)=self.cdn.as_deref() {

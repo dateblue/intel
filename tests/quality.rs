@@ -57,6 +57,21 @@ fn concurrent_burst_spreads_before_bulk_and_then_reuses() {
 }
 
 #[test]
+fn bulk_budget_is_not_a_reason_to_split_short_requests() {
+    let spare = Load {
+        active: 2,
+        health: Health::Warm,
+        bulk: 0,
+    };
+    let bulk = Load { bulk: 2, ..spare };
+    assert!(!spare.grow_with_budget(TCP_WIDTH + 1, false, BUSY_WIDTH));
+    assert!(bulk.grow_with_budget(TCP_WIDTH + 1, false, BUSY_WIDTH));
+    assert!(!bulk.grow_with_budget(2, false, 2));
+    assert!(bulk.grow_with_budget(BUSY_WIDTH, false, MAX_GROUPS));
+    assert!(!bulk.grow_with_budget(UDP_WIDTH, true, MAX_GROUPS));
+}
+
+#[test]
 fn avoid_only_the_busy_socket_and_keep_short_flows_together() {
     let good = Load {
         active: 1,

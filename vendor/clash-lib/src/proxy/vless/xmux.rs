@@ -30,7 +30,7 @@ mod scope;
 use quality::{
     BUSY_WIDTH, FLOWS, Health, Load, MAX_GROUPS, Quality, TCP_WIDTH, UDP_WIDTH, wait_budget,
 };
-use sb_h2::mux_stats;
+use sb_h2::{link, mux_stats};
 use scope::Scope;
 
 struct Pending<'a>(&'a AtomicUsize);
@@ -72,6 +72,7 @@ impl Transport {
 
 #[derive(Clone)]
 struct Carrier {
+    meter: link::Lane,
     conn: Transport,
     chain: Vec<String>,
     // Lives exactly as long as this physical socket. A slow reply on a
@@ -80,6 +81,7 @@ struct Carrier {
 }
 
 struct Group {
+    history: link::Path,
     scope: Scope,
     active: AtomicUsize,
     changed: Arc<Notify>,
@@ -88,6 +90,7 @@ struct Group {
 }
 
 pub(super) struct Lease {
+    pub(super) meter: Option<link::Lane>,
     group: Arc<Group>,
 }
 
@@ -100,8 +103,9 @@ impl Drop for Lease {
 }
 
 impl Group {
-    fn new(scope: Scope, changed: Arc<Notify>) -> Arc<Self> {
+    fn new(scope: Scope, changed: Arc<Notify>, history: link::Path) -> Arc<Self> {
         Arc::new(Self {
+            history,
             scope,
             active: AtomicUsize::new(0),
             changed,
@@ -153,9 +157,25 @@ impl Group {
         )
     }
 
+    fn rank(&self, load: Load) -> (bool, bool, bool, bool, u64, u8) {
+        let (stalled, slow, bulk, packed, slots, dirs) = load.score();
+        let wait = self
+            .lane
+            .try_lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .filter(|c| c.conn.reusable() && load.active != 0)
+                    .map(|c| c.meter.cost(load.bulk))
+            })
+            .unwrap_or(0);
+        (stalled, slow, bulk, packed, slots as u64 * 8 + wait, dirs)
+    }
+
     fn reserve(self: &Arc<Self>) -> Lease {
         self.active.fetch_add(1, Ordering::AcqRel);
         Lease {
+            meter: None,
             group: self.clone(),
         }
     }
@@ -179,9 +199,18 @@ fn scope_for(sess: &Session, addr: SocketAddr, stamp: u64) -> Scope {
 }
 
 impl Pool {
-    async fn acquire(&self, scope: Scope, share: bool, udp: bool, edge: bool) -> io::Result<Lease> {
+    async fn acquire(
+        &self,
+        scope: Scope,
+        share: bool,
+        udp: bool,
+        edge: bool,
+        tag: &str,
+    ) -> io::Result<Lease> {
+        let fresh = || link::Path::client(tag, scope.epoch, edge, scope.peer.is_ipv6());
         if !share {
-            return Ok(Group::new(scope, self.changed.clone()).reserve());
+            let path = fresh();
+            return Ok(Group::new(scope, self.changed.clone(), path).reserve());
         }
         let start = tokio::time::Instant::now();
         let mut _waiting = None;
@@ -194,6 +223,35 @@ impl Pool {
                 let mut groups = self.groups.lock().unwrap();
                 check_epoch(scope.epoch)?;
                 groups.retain(|g| g.scope.epoch == scope.epoch);
+                let history = groups
+                    .iter()
+                    .find(|g| g.scope == scope)
+                    .map(|g| g.history.clone())
+                    .unwrap_or_else(fresh);
+                let traffic = groups
+                    .iter()
+                    .filter(|g| g.scope == scope && g.active.load(Ordering::Acquire) > 0)
+                    .fold(0, |mask, g| mask | g.load(Instant::now()).0.bulk);
+                // Only idle slots may be removed. Preserve one extra slot for short
+                // requests. Exhaustion still falls through to normal admission.
+                let learned = history.width(traffic, MAX_GROUPS);
+                if !udp && learned < MAX_GROUPS {
+                    let mut remaining = groups.iter().filter(|g| g.scope == scope).count();
+                    groups.retain(|g| {
+                        if remaining > learned
+                            && g.scope == scope
+                            && g.active.load(Ordering::Acquire) == 0
+                            && g.released
+                                .lock()
+                                .unwrap()
+                                .is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+                        {
+                            remaining -= 1;
+                            return false;
+                        }
+                        true
+                    });
+                }
                 let mut count = 0;
                 let mut best: Option<(Load, &Arc<Group>)> = None;
                 let mut rtt = None;
@@ -211,7 +269,7 @@ impl Pool {
                         });
                         continue;
                     }
-                    if best.is_none_or(|(old, _)| load.score() < old.score()) {
+                    if best.is_none_or(|(old, other)| g.rank(load) < other.rank(old)) {
                         best = Some((load, g));
                     }
                 }
@@ -222,8 +280,13 @@ impl Pool {
                 } else {
                     TCP_WIDTH
                 };
+                let eager = if udp {
+                    eager
+                } else {
+                    history.width(traffic, eager)
+                };
                 if let Some((load, g)) = best {
-                    if !load.grow(count, udp) {
+                    if !load.grow_with_budget(count, udp, eager) {
                         if !edge && busy && !load.avoid() {
                             mux_stats::avoided();
                         }
@@ -254,7 +317,7 @@ impl Pool {
                         if !edge && busy {
                             mux_stats::avoided();
                         }
-                        let g = Group::new(scope, self.changed.clone());
+                        let g = Group::new(scope, self.changed.clone(), history);
                         let slot = g.reserve();
                         groups.push(g);
                         return Ok(slot);
@@ -367,11 +430,13 @@ impl Handler {
         // Never reuse an ad-hoc connector across different routing decisions.
         let share = std::ptr::addr_eq(d.connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
         let pool = if d.udp { &self.udp_mux } else { &self.mux };
-        let lease = pool.acquire(scope, share, d.udp, false).await?;
+        let lease = pool
+            .acquire(scope, share, d.udp, false, self.name())
+            .await?;
         let mut retry = true;
         let x = d.x;
         let vision = self.opts.flow.as_deref() == Some(sb_vision::FLOW);
-        let (h2, cert, chain) = loop {
+        let (h2, cert, chain, meter) = loop {
             // Lock only one slot during physical dial. Never serialize requests
             // behind another stream's headers, Vision or destination access.
             let carrier = {
@@ -394,6 +459,7 @@ impl Handler {
                     let burst = share
                         && !d.udp
                         && x.window == 0
+                        && !lease.group.history.hot(1)
                         && pool
                             .groups
                             .lock()
@@ -414,6 +480,7 @@ impl Handler {
                     )
                     .await?;
                     let c = Carrier {
+                        meter: lease.group.history.lane(),
                         conn: Transport::Direct(conn),
                         chain: tcp.chain,
                         quality: Default::default(),
@@ -425,14 +492,18 @@ impl Handler {
             let Transport::Direct(conn) = &carrier.conn else {
                 return Err(io::Error::other("XMUX pool transport mismatch"));
             };
-            match conn.open(vision).await {
+            match conn.open_link(vision, !d.udp).await {
                 Ok((h2, cert)) => {
-                    carrier
-                        .quality
-                        .lock()
-                        .unwrap()
-                        .observe(h2.header_ms(), Instant::now());
-                    break (h2, cert, carrier.chain);
+                    if h2.early() {
+                        carrier.meter.early();
+                    } else {
+                        carrier
+                            .quality
+                            .lock()
+                            .unwrap()
+                            .observe(h2.header_ms(), Instant::now());
+                    }
+                    break (h2, cert, carrier.chain, carrier.meter);
                 }
                 Err(e)
                     if retry
@@ -447,12 +518,17 @@ impl Handler {
             }
         };
         check_epoch(d.stamp)?;
+        let h2: AnyStream = if h2.adaptive() {
+            Box::new(link::Io::new(h2, meter))
+        } else {
+            Box::new(h2)
+        };
         let io: AnyStream = if vision {
             let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;
             sb_vision::client(h2, cert, &self.opts.uuid, &d.sess.destination, d.udp).await?
         } else {
             Box::new(SendHeader::new(VlessStream::new(
-                Box::new(h2),
+                h2,
                 &self.opts.uuid,
                 &d.sess.destination,
                 d.udp,
@@ -488,14 +564,15 @@ impl Pool {
         stamp: u64,
         udp: bool,
         client: &sb_cdn::Client,
+        tag: &str,
         connect: F,
     ) -> anyhow::Result<(sb_cdn::Pending, Vec<String>, Option<Lease>)>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(sb_cdn::Carrier, Vec<String>)>>,
     {
-        let lease = self
-            .acquire(scope_for(sess, addr, stamp), true, udp, true)
+        let mut lease = self
+            .acquire(scope_for(sess, addr, stamp), true, udp, true, tag)
             .await?;
         for attempt in 0..2 {
             let (carrier, reused) = {
@@ -505,8 +582,12 @@ impl Pool {
                     (c.clone(), true)
                 } else {
                     let (link, chain) = connect().await?;
+                    if link.h3() {
+                        lease.group.history.mark_h3();
+                    }
                     check_epoch(stamp)?;
                     let c = Carrier {
+                        meter: lease.group.history.lane(),
                         conn: Transport::Edge(link),
                         chain,
                         quality: Default::default(),
@@ -519,7 +600,7 @@ impl Pool {
                 anyhow::bail!("CDN pool transport mismatch")
             };
             let start = Instant::now();
-            let open = client.start(wire);
+            let open = client.start_link(wire, !udp);
             let result = if reused {
                 match tokio::time::timeout(Duration::from_secs(3), open).await {
                     Ok(r) => r,
@@ -536,6 +617,9 @@ impl Pool {
                         .lock()
                         .unwrap()
                         .observe(start.elapsed().as_millis() as usize, Instant::now());
+                    if pending.adaptive {
+                        lease.meter = Some(carrier.meter);
+                    }
                     return Ok((pending, carrier.chain, Some(lease)));
                 }
                 Err(e) => {
@@ -583,7 +667,11 @@ impl Warm {
             return;
         };
         let scope = source.scope.clone();
-        let group = Group::new(scope, source.changed.clone());
+        let mask = source.load(Instant::now()).0.bulk;
+        if source.history.width(mask, BUSY_WIDTH) <= TCP_WIDTH {
+            return;
+        }
+        let group = Group::new(scope, source.changed.clone(), source.history.clone());
         // Publish a single opening slot under its lane lock. An arriving
         // request can join the handshake instead of racing another socket.
         // The ordinary foreground dial takes over if preparation fails.
@@ -637,6 +725,7 @@ impl Warm {
                 )
                 .await?;
                 Ok::<_, io::Error>(Carrier {
+                    meter: group.history.lane(),
                     conn: Transport::Direct(conn),
                     chain: tcp.chain,
                     quality: Default::default(),
