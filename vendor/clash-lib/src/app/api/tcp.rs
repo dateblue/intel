@@ -24,7 +24,7 @@ pub async fn serve_tcp(
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
     has_yacd: bool,
-    #[cfg(target_os = "linux")] remote_domain: Option<(String, String)>,
+    #[cfg(target_os = "linux")] remote_domains: Option<(Vec<String>, String)>,
 ) -> Result<(), crate::Error> {
     let mut failure = 0u32;
     loop {
@@ -41,7 +41,7 @@ pub async fn serve_tcp(
                     origin_policy.clone(),
                     has_yacd,
                     #[cfg(target_os = "linux")]
-                    remote_domain.clone(),
+                    remote_domains.clone(),
                 )
                 .await?;
                 if result.is_ok() {
@@ -104,7 +104,7 @@ async fn run_listener(
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
     has_yacd: bool,
-    #[cfg(target_os = "linux")] remote_domain: Option<(String, String)>,
+    #[cfg(target_os = "linux")] remote_domains: Option<(Vec<String>, String)>,
 ) -> Result<std::io::Result<()>, crate::Error> {
     let local_addr = listener.local_addr()?;
     let is_loopback = local_addr.ip().is_loopback();
@@ -136,8 +136,8 @@ async fn run_listener(
     }
     #[cfg(target_os = "linux")]
     let secure =
-        if let Some((name, cwd)) = remote_domain.filter(|_| local_addr.ip().is_unspecified()) {
-            match remote::Endpoint::prepare(name, cwd, local_addr.port(), router.clone(), has_yacd)
+        if let Some((names, cwd)) = remote_domains.filter(|_| local_addr.ip().is_unspecified()) {
+            match remote::Endpoint::prepare(names, cwd, local_addr.port(), router.clone(), has_yacd)
                 .await
             {
                 Ok(endpoint) => Some(endpoint),

@@ -85,7 +85,7 @@ impl Handler {
             client,
             proto: protocol,
             multiplex,
-            h3: Default::default(),
+            h3: std::array::from_fn(|_| xmux::Pool::h3()),
             state: Mutex::new(State::cold()),
         }));
         self
@@ -159,7 +159,12 @@ impl Handler {
                     );
                     let dial_h2 = || async {
                         let stream = self.tcp_peer(sess, resolver, connector, addr).await?;
-                        Ok((client.connect_h2(stream.io, shared).await?, stream.chain))
+                        let wire = client
+                            .connect_h2_burst(stream.io, shared, || {
+                                if udp { 0 } else { self.mux.cold_edge_load(sess, addr, stamp) }
+                            })
+                            .await?;
+                        Ok((wire, stream.chain))
                     };
                     if shared {
                         let pool = if udp { &self.udp_mux } else { &self.mux };

@@ -233,6 +233,7 @@ struct Hub {
     ports: HashMap<u64, Member>,
     group: u64,
     credit: usize,
+    earned_at: Option<Instant>,
     pending: Option<Piece>,
     good: Option<Instant>,
     last_send: Option<Instant>,
@@ -275,13 +276,14 @@ impl Hub {
         drop(h);
         Some(ptr)
     }
-    // Debit the complete record including metadata, before queueing. Up to
-    // 2% on isolated trouble, 5% following a measured useful repair. CDN
-    // POST overhead warrants stricter limits (1% / 3%). Never borrow bytes.
+    // Earn at most one record in advance, never borrow against future bytes.
+    // A quiet group cannot send parity. Shared pressure invalidates the reserve.
     fn permit(&mut self, flow: u64, flags: u32, earned: usize, lane: &Lane) -> bool {
         let now = Instant::now();
         self.ports.get_mut(&flow).unwrap().signal = Some((now, flags));
         if self.ports.len() < 3 {
+            self.pending = None;
+            self.credit = 0;
             return false;
         }
         self.ports.retain(|_, m| m.port.strong_count() != 0);
@@ -302,11 +304,6 @@ impl Hub {
             if f & 1 != 0 {
                 risk = Some(p.carrier)
             }
-        }
-        if risk.is_none() {
-            self.credit = 0;
-            self.pending = None;
-            return false;
         }
         if self
             .pending
@@ -334,13 +331,21 @@ impl Hub {
         {
             self.probes = 0;
         }
-        let pct = match (lane.0.path.0.edge, useful) {
+        if self.earned_at.is_none_or(|t| now.saturating_duration_since(t) >= TTL) {
+            self.credit = 0;
+        }
+        self.earned_at = Some(now);
+        let pct = match (lane.0.path.0.edge, useful && risk.is_some()) {
             (true, false) => 1,
-            (true, true) => 3,
+            (true, true) => 4,
             (false, false) => 2,
-            (false, true) => 5,
+            (false, true) => 7,
         };
         self.credit = (self.credit + earned * pct / 100).min(MAX + 54);
+        if risk.is_none() {
+            self.pending = None;
+            return false;
+        }
         let me = &self.ports[&flow];
         if let Some(a) = &self.pending {
             me.distinct(&self.ports[&a.r.flow]) && me.flags() == 0
@@ -567,7 +572,7 @@ impl Stripe {
         let flow = self.identity.unwrap().2;
         if self
             .update
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(if self.joined { 40 } else { 50 }))
         {
             let info = self.lane.0.kernel.flags(self.group);
             self.flags = (info & 3) | u32::from(self.lane.pressured());
@@ -770,8 +775,8 @@ mod tests {
             let mut h = Hub::default();
             let _ports = [attach(&mut h, 1), attach(&mut h, 2), attach(&mut h, 3)];
             assert!(!h.permit(1, 0, 200000, &lane));
-            assert_eq!(h.credit, 0);
-            assert!(h.permit(1, 1, 200000, &lane));
+            assert_eq!(h.credit, if edge { 2000 } else { 4000 });
+            assert!(h.permit(1, 1, 0, &lane));
             assert_eq!(h.credit, if edge { 2000 } else { 4000 });
             assert!(!h.permit(2, 1, 200000, &lane));
             assert_eq!(h.credit, 0);
@@ -784,12 +789,31 @@ mod tests {
             assert_eq!(h.credit, 0);
             h.good = Some(Instant::now());
             assert!(h.permit(1, 1, 200000, &lane));
-            assert_eq!(h.credit, if edge { 6000 } else { 10000 });
+            assert_eq!(h.credit, if edge { 8000 } else { 14000 });
+            h.earned_at = Some(Instant::now() - TTL);
             h.ports.get_mut(&1).unwrap().signal = Some((Instant::now() - TTL, 1));
-            assert!(!h.permit(2, 0, 200000, &lane));
+            assert!(!h.permit(2, 0, 0, &lane));
             assert_eq!(h.credit, 0);
         }
     }
+    #[test]
+    fn reserve_is_bounded_and_pressure_invalidates_it() {
+        for edge in [false, true] {
+            let lane = Path::client("burst", listener_id(), edge, false).lane();
+            let mut h = Hub::default();
+            let _keep = [attach(&mut h, 1), attach(&mut h, 2), attach(&mut h, 3)];
+            for _ in 0..64 {
+                assert!(!h.permit(1, 0, 65536, &lane));
+            }
+            assert_eq!(h.credit, MAX + 54);
+            assert!(h.permit(1, 1, 0, &lane));
+            assert!(!h.permit(2, 2, 65536, &lane));
+            assert_eq!(h.credit, 0);
+            assert!(!h.permit(1, 1, 65536, &lane));
+            assert_eq!(h.credit, 0);
+        }
+    }
+
     #[test]
     fn authentication_scope_and_nonce_are_independent() {
         let id = listener_id();

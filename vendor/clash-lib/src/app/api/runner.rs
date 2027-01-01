@@ -232,7 +232,7 @@ impl Runner for ApiRunner {
                     controller_cfg
                         .sb_remote_domain
                         .clone()
-                        .map(|name| (name, cwd.clone())),
+                        .map(|names| (names, cwd.clone())),
                 )
             });
             // Handle IPC listening

@@ -363,7 +363,7 @@ pub struct Controller {
     #[serde(skip)]
     pub pipe_sddl: Option<String>,
     pub external_controller: Option<String>,
-    pub sb_remote_domain: Option<String>,
+    pub sb_remote_domain: Option<Vec<String>>,
     pub external_controller_ipc: Option<String>,
     pub external_ui: Option<String>,
     pub external_ui_download_url: Option<String>,

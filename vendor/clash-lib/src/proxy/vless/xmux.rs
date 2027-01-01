@@ -41,6 +41,7 @@ impl Drop for Pending<'_> {
 }
 #[derive(Default)]
 pub(super) struct Pool {
+    h3: bool,
     groups: Arc<Mutex<Vec<Arc<Group>>>>,
     last_warm: Arc<Mutex<Option<Instant>>>,
     queued: AtomicUsize,
@@ -199,6 +200,25 @@ fn scope_for(sess: &Session, addr: SocketAddr, stamp: u64) -> Scope {
 }
 
 impl Pool {
+    pub(super) fn h3() -> Self {
+        Self { h3: true, ..Self::default() }
+    }
+
+    pub(super) fn cold_edge_load(&self, sess: &Session, addr: SocketAddr, stamp: u64) -> usize {
+        let scope = scope_for(sess, addr, stamp);
+        let groups = self.groups.lock().unwrap();
+        let (mut active, mut carriers) = (0, 0);
+        for g in groups.iter().filter(|g| g.scope == scope) {
+            if active == 0 && g.history.hot(1) {
+                return 0;
+            }
+            let n = g.active.load(Ordering::Acquire);
+            carriers += usize::from(n != 0);
+            active += n;
+        }
+        if carriers >= 3 { active } else { 0 }
+    }
+
     async fn acquire(
         &self,
         scope: Scope,
@@ -286,7 +306,10 @@ impl Pool {
                     history.width(traffic, eager)
                 };
                 if let Some((load, g)) = best {
-                    if !load.grow_with_budget(count, udp, eager) {
+                    // Once bulk traffic exists, keep short followers on the same
+                    // available sibling instead of racing several extra dials.
+                    let parallel = !udp && !self.h3 && !busy && load.spread_opening(count, eager);
+                    if !parallel && !load.grow_with_budget(count, udp, eager) {
                         if !edge && busy && !load.avoid() {
                             mux_stats::avoided();
                         }
@@ -403,11 +426,12 @@ impl Handler {
         // transfers after a real concurrent burst has filled the pool.
         let warm = if !udp
             && std::ptr::addr_eq(connector, GLOBAL_DIRECT_CONNECTOR.as_ref())
-            && Warm::full(&self.mux.groups.lock().unwrap(), &slot.group.scope, false)
+            && Warm::full(&self.mux.groups.lock().unwrap(), &slot.group.scope, None)
         {
             Some(Box::new(Warm {
                 pool: Arc::downgrade(&self.mux.groups),
                 last: self.mux.last_warm.clone(),
+                observed: Instant::now(),
                 opts: self.opts.clone(),
                 resolver: resolver.clone(),
                 iface: sess.iface.clone(),
@@ -456,27 +480,25 @@ impl Handler {
                     let io = tls.sb_h2(tcp.io).await?;
                     check_epoch(d.stamp)?;
                     let hint = x.hint.for_peer(addr, started.elapsed());
-                    let burst = share
-                        && !d.udp
-                        && x.window == 0
-                        && !lease.group.history.hot(1)
-                        && pool
-                            .groups
+                    let active = if share && !d.udp && x.window == 0 && !lease.group.history.hot(1) {
+                        pool.groups
                             .lock()
                             .unwrap()
                             .iter()
                             .filter(|g| g.scope == lease.group.scope)
                             .map(|g| g.active.load(Ordering::Acquire))
                             .sum::<usize>()
-                            >= 4;
-                    let conn = sb_h2::MuxConn::new(
+                    } else {
+                        0
+                    };
+                    let conn = sb_h2::MuxConn::with_load(
                         io,
                         &x.host,
                         x.path.as_str(),
                         x.window,
                         x.fast,
                         &hint,
-                        burst,
+                        active,
                     )
                     .await?;
                     let c = Carrier {
@@ -640,28 +662,38 @@ impl Pool {
 struct Warm {
     pool: std::sync::Weak<Mutex<Vec<Arc<Group>>>>,
     last: Arc<Mutex<Option<Instant>>>,
+    observed: Instant,
     opts: Arc<HandlerOptions>,
     resolver: ThreadSafeDNSResolver,
     iface: Option<OutboundInterface>,
     bytes: [usize; 2],
 }
 impl Warm {
-    fn full(groups: &[Arc<Group>], scope: &Scope, hot: bool) -> bool {
-        if groups.len() < TCP_WIDTH || groups.len() >= MAX_GROUPS {
+    fn full(groups: &[Arc<Group>], scope: &Scope, observed: Option<Instant>) -> bool {
+        if groups.len() < 3 || groups.len() >= MAX_GROUPS {
             return false;
         }
         let mut count = 0;
-        let mut active = 0;
         let now = Instant::now();
         for g in groups.iter().filter(|g| &g.scope == scope) {
             let n = g.active.load(Ordering::Acquire);
-            if n == 0 || (hot && g.load(now).0.bulk == 0) {
+            if n == 0 {
                 return false;
             }
+            // A completed/cancelled request frees capacity. Do not create
+            // a spare from a stale view of the preceding demand burst.
+            if let Some(start) = observed {
+                if g.released.lock().unwrap().is_some_and(|at| at >= start)
+                    || g.load(now).0.bulk == 0
+                {
+                    return false;
+                }
+            }
             count += 1;
-            active += n;
         }
-        count == TCP_WIDTH && active >= TCP_WIDTH * 2
+        // At least three distinct occupied sockets. Recheck actual bulk on
+        // every carrier before dialing the one idle sibling.
+        (3..=TCP_WIDTH).contains(&count)
     }
     fn schedule(self: Box<Self>, source: &Arc<Group>) {
         let Some(pool) = self.pool.upgrade() else {
@@ -683,7 +715,7 @@ impl Warm {
                 let mut groups = pool.lock().unwrap();
                 if last.is_some_and(|t| t.elapsed() < Duration::from_secs(12))
                     || check_epoch(group.scope.epoch).is_err()
-                    || !Self::full(&groups, &group.scope, true)
+                    || !Self::full(&groups, &group.scope, Some(self.observed))
                 {
                     return;
                 }

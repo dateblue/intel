@@ -104,6 +104,15 @@ fn external(cwd: &str, dir: &str) -> Option<(PathBuf, bool)> {
     if html.trim().is_empty() {
         return None;
     }
+    // A stock directory from an older release or the standalone probe patch
+    // must not shadow newer bundled assets. Keep explicit custom UI directories.
+    if dir == "yacd"
+        && html
+            .lines()
+            .eq(include_str!("../../../../../yacd/index.html").lines())
+    {
+        return None;
+    }
     // A partial copy with only index.html would leave the browser blank.
     for field in html.split(['"', '\'']) {
         let name = field.trim_start_matches("./");

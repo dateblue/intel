@@ -99,6 +99,14 @@ impl Load {
         )
     }
 
+    // Two concurrent H2 requests need not queue behind the same incomplete
+    // handshake. Share ready transports normally. Respect a learned limit.
+    pub(super) fn spread_opening(self, count: usize, budget: usize) -> bool {
+        count < budget.min(TCP_WIDTH)
+            && self.active == 1
+            && matches!(self.health, Health::Opening | Health::Cold)
+    }
+
     pub(super) fn grow(self, count: usize, udp: bool) -> bool {
         let width = if udp {
             UDP_WIDTH

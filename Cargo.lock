@@ -4253,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "sb-rust"
-version = "2.7.9"
+version = "2.7.9-fix1"
 dependencies = [
  "anyhow",
  "async-trait",

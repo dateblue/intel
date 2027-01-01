@@ -102,7 +102,7 @@ impl Carrier {
     ) -> Self {
         if pooled {
             match &tx {
-                Sender::H2(_) => &H2,
+                Sender::H2(..) => &H2,
                 Sender::H3(_) => &H3,
             }
             .fetch_add(1, Relaxed);
@@ -133,7 +133,7 @@ impl Carrier {
     // Some edges advertise very small SETTINGS_MAX_CONCURRENT_STREAMS.
     fn capacity(&self) -> usize {
         match &self.0.tx {
-            Sender::H2(tx) => (tx.current_max_send_streams() / 9).clamp(1, 4),
+            Sender::H2(tx, _) => (tx.current_max_send_streams() / 9).clamp(1, 4),
             Sender::H3(_) => 4,
         }
     }

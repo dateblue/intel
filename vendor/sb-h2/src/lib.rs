@@ -20,7 +20,7 @@ use tokio::{
 pub mod mux_stats;
 pub mod link;
 mod pool;
-pub use pool::MuxConn;
+pub use pool::{Flight as BurstSample, MuxConn, burst_credit};
 
 // Room for a 16 KiB application record plus the VLESS, TLS and link headers.
 const MAX_EARLY:usize=32*1024;

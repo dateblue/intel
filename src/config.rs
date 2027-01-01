@@ -890,10 +890,12 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
         }
         rt["external-controller"] = json!(a.to_string());
         rt["secret"] = api["secret"].clone();
-        if api.get("remote_domain").is_some() {
-            let domain = controller::remote_domain(a, desktop, string(api, "remote_domain")?)
-                .map_err(anyhow::Error::msg)?;
-            rt["sb-remote-domain"] = json!(domain);
+        if let Some(value) = api.get("remote_domain") {
+            let names = strings(value)
+                .context("remote_domain expects a hostname or an array of hostnames")?;
+            let domains =
+                controller::remote_domains(a, desktop, &names).map_err(anyhow::Error::msg)?;
+            rt["sb-remote-domain"] = json!(domains);
             rt["external-ui"] = json!("yacd");
         }
         if !api["external_ui"].is_null() {

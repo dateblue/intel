@@ -155,8 +155,6 @@ def run(exe,mode,skip_udp=False):
         client['route']={'final':'PROXY'}
         token=secrets.token_hex(16)
         client['experimental']['clash_api'].update(external_controller=f'{H}:{ctl}',secret=token)
-        import shutil
-        shutil.copytree(ROOT/'yacd','yacd',dirs_exist_ok=True)
         from unittest.mock import patch
         with patch.dict(os.environ,{'SB_TEST_TRACE':'1'} if mode=='sb-vision' else {}):
             origin_port.close()

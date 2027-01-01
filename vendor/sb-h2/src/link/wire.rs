@@ -716,7 +716,7 @@ mod cross_tests {
         })
         .await;
     }
-    async fn trial(edge: bool, reverse: bool, parity_first: bool, converged: bool) {
+    async fn trial(edge: bool, reverse: bool, parity_first: bool, converged: bool, quiet: bool) {
         let p = Path::client("loop", link::listener_id(), edge, false);
         let scope = link::listener_id();
         let edge_socket = Lane::server(true);
@@ -748,14 +748,24 @@ mod cross_tests {
         poll_once(rc).await;
         copy(b, rb, 65536).await;
         // Genuine byte credit. No injected parity, no forced budget.
+        if quiet {
+            for _ in 0..8 {
+                copy(a, ra, 65536).await;
+            }
+            assert_eq!(c.lane.counters().repair_tx.load(Relaxed), 0);
+            // Allow the previous healthy sample to expire.
+            tokio::time::sleep(Duration::from_millis(65)).await;
+        }
         {
             let mut signal = a.lane.0.signal[a.lane.0.send].lock().unwrap();
             signal.at = Some(Instant::now());
             signal.pressure = 3;
             signal.queue = 22_000;
         }
-        for _ in 0..8 {
-            copy(a, ra, 65536).await;
+        if !quiet {
+            for _ in 0..8 {
+                copy(a, ra, 65536).await;
+            }
         }
         poll_once(ra).await;
         // Hold A's original data outside the receiver. Release after repair.
@@ -815,7 +825,7 @@ mod cross_tests {
                 for first in [false, true] {
                     tokio::time::timeout(
                         Duration::from_secs(3),
-                        trial(edge, reverse, first, false),
+                        trial(edge, reverse, first, false, false),
                     )
                     .await
                     .unwrap();
@@ -824,8 +834,21 @@ mod cross_tests {
         }
     }
     #[tokio::test]
+    async fn first_gap_after_healthy_traffic() {
+        for edge in [false, true] {
+            for reverse in [false, true] {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    trial(edge, reverse, false, false, true),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+    #[tokio::test]
     async fn edge_fanin_never_counts_as_three_carriers() {
-        trial(true, true, false, true).await
+        trial(true, true, false, true, false).await
     }
     #[tokio::test]
     async fn malformed_control_and_unnegotiated_extension_fail_closed() {

@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -171,6 +172,10 @@ def run(exe):
             code, data, encoding = fetch(ctl, "/ui/"+name, {"Accept-Encoding": "gzip"})
             assert (code, encoding) == (200, "gzip"), name
             assert gzip.decompress(data) == (ROOT / "yacd" / name).read_bytes(), name
+        probe = fetch(ctl, "/ui/assets/Proxies.16b46af4.js")[1]
+        assert b"sbSingleProbe" in probe and b"sb-probe" in probe
+        assert b".sb-probe" in fetch(ctl, "/ui/assets/Proxies.3fa3509d.css")[1]
+        assert not (base/"yacd").exists()
         assert fetch(ctl, "/ui/unknown.js")[0] == 404
         print("PASS bundled Yacd, gzip assets, redirect and authentication", flush=True)
 
@@ -186,6 +191,19 @@ def run(exe):
         assert wait_ui(p, ctl)[1] == index
         check_root(ctl, auth)
         print("PASS incomplete external UI fallback", flush=True)
+    # An old complete stock copy alongside the config cannot mask a bundled fix.
+    shutil.copytree(ROOT/"yacd", base/"yacd", dirs_exist_ok=True)
+    legacy = base/"yacd/assets/Proxies.16b46af4.js"
+    legacy.write_bytes(b"// previous release")
+    if os.name == "nt":
+        ctl = port()
+        api.update(external_controller=f"{H}:{ctl}")
+    with launch(exe, cfg) as p:
+        assert wait_ui(p, ctl)[1] == index
+        assert fetch(ctl, "/ui/assets/Proxies.16b46af4.js")[1] == probe
+        assert legacy.read_bytes() == b"// previous release"
+        print("PASS bundled single probe takes priority over stock files without modifying them", flush=True)
+
     ui = pathlib.Path("ui")
     ui.mkdir()
     (ui/"index.html").write_bytes(b"<title>custom UI</title>")

@@ -1,10 +1,13 @@
-"""Controlled comparison of direct SB-XHTTP. Use one or more executable paths.
+"""Compare direct SB-XHTTP or a local H2 edge. Use one or more executable paths.
 Two isolated models with a 40 ms RTT. Each downstream TCP has 32 Mbit/s, or
 all downstream TCPs share 32 Mbit/s. Neither model predicts a public route.
 """
 import argparse
 import contextlib
 import hashlib
+import http.client
+import json
+import secrets
 import os
 from pathlib import Path
 import queue
@@ -39,6 +42,8 @@ class Budget:
 class Pipe(socketserver.BaseRequestHandler):
     def handle(self):
         self.server.opened.append(time.monotonic())
+        # Repeatable head-of-line delay on only the first outer connection.
+        stall = opts.stall_ms / 1000 if self.server.accepted[self.client_address] == 0 else 0
         for _ in range(100):
             try:
                 sock = socket.create_connection((lb.H, self.server.origin), timeout=30)
@@ -55,6 +60,7 @@ class Pipe(socketserver.BaseRequestHandler):
                 peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
             def drain():
+                until_stall = MIB
                 try:
                     while not done.is_set():
                         try:
@@ -65,6 +71,11 @@ class Pipe(socketserver.BaseRequestHandler):
                             self.request.shutdown(socket.SHUT_WR)
                             return
                         done.wait(max(0, when-time.monotonic()))
+                        if stall:
+                            until_stall -= len(data)
+                            if until_stall <= 0:
+                                done.wait(stall)
+                                until_stall += MIB
                         self.request.sendall(data)
                 except OSError:
                     pass
@@ -116,7 +127,16 @@ def trial(exe, shared, count, enabled):
         socks = lb.port()
         while socks == pipe.origin:
             socks = lb.port()
-        server, client = mux.pair(exe, pipe.origin, cover, pipe.port, socks, False, enabled, enabled)
+        if opts.cdn_h2:
+            from cdn_xmux import edge_pair
+            server, client = edge_pair(exe, pipe.origin, pipe.port, socks, enabled, "h2")
+        else:
+            server, client = mux.pair(exe, pipe.origin, cover, pipe.port, socks, False, enabled, enabled)
+        ctl = lb.port()
+        while ctl in (socks, pipe.origin):
+            ctl = lb.port()
+        token = secrets.token_hex(16)
+        client['experimental'] = dict(clash_api=dict(external_controller=f'{lb.H}:{ctl}', secret=token))
         if opts.window_mib:
             client["outbounds"][0]["transport"]["direct_receive_window"] = opts.window_mib * MIB
         jobs = [lb.start(stack, exe, server, "server.json"), lb.start(stack, exe, client, "client.json")]
@@ -146,7 +166,11 @@ def trial(exe, shared, count, enabled):
                   f"echo=16385B OK", flush=True)
             return
         got = []
+        finished = []
+        gate = threading.Barrier(count, timeout=10)
         def request(cmd):
+            if cmd == b"D":
+                gate.wait()
             start = time.monotonic()
             with lb.proxy(socks) as s:
                 s.settimeout(35)
@@ -156,6 +180,7 @@ def trial(exe, shared, count, enabled):
                     first = lb.read_exact(s, 65536)
                     got.append(time.monotonic())
                     data = first + lb.read_exact(s, len(target.data)-len(first))
+                    finished.append(time.monotonic())
                     assert hashlib.sha256(data).digest() == digest
                 else:
                     assert lb.read_exact(s, 1) == cmd
@@ -170,8 +195,8 @@ def trial(exe, shared, count, enabled):
                     time.sleep(.01)
                 assert len(got) == count
             shorts = [pool.submit(request, b"S") for _ in range(4)]
-            end = max(f.result() for f in downloads)
-            close = time.monotonic() - starts
+            for f in downloads:
+                f.result()
             times = [f.result() for f in shorts]
             small = statistics.median(times)
             if opts.trace:
@@ -180,9 +205,20 @@ def trial(exe, shared, count, enabled):
                 print("TCP open ms", stamps(pipe.opened), "first 64K ms", stamps(got),
                       "small ms", [round(t*1000) for t in times], flush=True)
         assert len(target.accepted) == count + 4
-        mbps = count * len(target.data)*8 / max(close, end) / 1e6
+        mbps = count * len(target.data)*8 / (max(finished) - starts) / 1e6
+        with contextlib.closing(http.client.HTTPConnection(lb.H, ctl, timeout=4)) as api:
+            api.request("GET", "/sb/transport", headers={"Authorization": "Bearer " + token})
+            r = api.getresponse()
+            assert r.status == 200
+            counters = [p["counters"] for p in json.loads(r.read())["delivery"]]
+        def total(field):
+            return sum(row.get(field, 0) for row in counters)
         print(f"RESULT shared={shared} xmux={enabled} flows={count} outer_total={len(pipe.accepted)} "
-              f"download={mbps:.2f}Mbps short_median={1000*small:.1f}ms SHA256=OK", flush=True)
+              f"download={mbps:.2f}Mbps short_median={1000*small:.1f}ms "
+              f"first64k={1000 * (statistics.median(got)-starts):.1f}ms "
+              f"cdn={opts.cdn_h2} stall_ms={opts.stall_ms} "
+              f"parity={total('xor_received_bytes')} early={total('early_bytes')} "
+              f"useful={total('confirmed_10ms')} SHA256=OK", flush=True)
 
 
 if __name__ == "__main__":
@@ -194,7 +230,16 @@ if __name__ == "__main__":
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--include-off", action="store_true")
     ap.add_argument("--serial", action="store_true", help="ten separate 16 KiB + 1 echoes at 60 ms RTT")
+    ap.add_argument("--flows", type=int, default=8, choices=range(1, 33))
+    ap.add_argument("--stall-ms", type=int, default=0, help="pause the first carrier after every MiB")
+    ap.add_argument("--cdn-h2", action="store_true", help="use the local CDN H2 origin")
     opts = ap.parse_args()
+    if opts.serial and (opts.cdn_h2 or opts.stall_ms):
+        ap.error("--serial only supports unmodified direct RTT trials")
+    if opts.window_mib and opts.cdn_h2:
+        ap.error("--window-mib only applies to direct")
+    if not 0 <= opts.stall_ms <= 1000:
+        ap.error("--stall-ms must be in 0..1000")
     binaries = [str(p.resolve()) for p in opts.binaries]
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         lb.certs()
@@ -203,4 +248,7 @@ if __name__ == "__main__":
                 for exe in (binaries if i % 2 == 0 else binaries[::-1]):
                     print(subprocess.check_output([exe, "version"], text=True).strip(), flush=True)
                     for enabled in (([True, False] if i % 2 == 0 else [False, True]) if opts.include_off else [True]):
-                        trial(exe, shared, 8, enabled)
+                        with tempfile.TemporaryDirectory(dir=tmp) as child, contextlib.chdir(child):
+                            for cert in ("ca.pem", "leaf.key", "leaf.pem"):
+                                Path(cert).write_bytes((Path(tmp)/cert).read_bytes())
+                            trial(exe, shared, opts.flows, enabled)

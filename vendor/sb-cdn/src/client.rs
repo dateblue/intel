@@ -129,15 +129,23 @@ impl Pending {
     }
 }
 
+// Each download measures its own delivery. Only the H2 driver may
+// change SETTINGS. Reuse the direct path's initial per-flow budget.
+const CEILING: usize = 8 << 20;
+struct EdgeRamp {
+    credit: std::sync::atomic::AtomicUsize,
+    grow: tokio::sync::Notify,
+}
+
 #[derive(Clone)]
 enum Sender {
-    H2(h2::client::SendRequest<Bytes>),
+    H2(h2::client::SendRequest<Bytes>, Option<Arc<EdgeRamp>>),
     H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>),
 }
 impl Sender {
     fn request(&self, url: &str, post: bool) -> Result<http::Request<()>> {
         let version = match self {
-            Self::H2(_) => http::Version::HTTP_2,
+            Self::H2(..) => http::Version::HTTP_2,
             Self::H3(_) => http::Version::HTTP_3,
         };
         let mut b = http::Request::builder()
@@ -168,19 +176,32 @@ impl Sender {
                 http::HeaderValue::from_static(sb_h2::link::VERSION),
             );
         }
-        let want = link && matches!(self, Self::H2(_)) && sb_h2::link::offer_repair(request.headers_mut());
+        let want = link && matches!(self, Self::H2(..)) && sb_h2::link::offer_repair(request.headers_mut());
         let (mut out, mut sink) = duplex(BUFFER);
         match self.clone() {
-            Self::H2(tx) => {
-                let response = tx.ready().await?.send_request(request, true)?.0.await?;
+            Self::H2(tx, ramp) => {
+                let mut tx = tx.ready().await?;
+                let sent = tokio::time::Instant::now();
+                let response = tx.send_request(request, true)?.0.await?;
+                let rtt = sent.elapsed().as_millis().clamp(6, 300) as usize;
                 check_response(&response)?;
                 supports_fin = field(response.headers(), FIN, VERSION);
                 let mut body = response.into_body();
                 jobs.spawn(async move {
+                    let mut flight = sb_h2::BurstSample::default();
                     while let Some(data) = body.data().await {
                         let buf = data?;
+                        let size = ramp.as_ref().map_or(0, |r| r.credit.load(std::sync::atomic::Ordering::Relaxed));
+                        let started = (size != 0).then(tokio::time::Instant::now);
                         sink.write_all(&buf).await?;
                         body.flow_control().release_capacity(buf.len())?;
+                        if let (Some(r), Some(start)) = (&ramp, started) {
+                            let now = tokio::time::Instant::now();
+                            let blocked = now.duration_since(start) >= Duration::from_millis(2);
+                            if flight.filled(now, buf.len(), size, rtt, blocked) {
+                                r.grow.notify_one();
+                            }
+                        }
                     }
                     Ok(())
                 });
@@ -219,7 +240,7 @@ impl Sender {
             .headers_mut()
             .insert("content-length", data.len().to_string().parse()?);
         match self.clone() {
-            Self::H2(tx) => {
+            Self::H2(tx, _) => {
                 let (r, mut body) = tx.ready().await?.send_request(request, data.is_empty())?;
                 send(&mut body, data, true).await?;
                 let res = r.await?;
@@ -359,6 +380,14 @@ impl Client {
         tcp: T,
         pooled: bool,
     ) -> Result<Carrier> {
+        self.connect_h2_burst(tcp, pooled, || 0).await
+    }
+    pub async fn connect_h2_burst<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        tcp: T,
+        pooled: bool,
+        cold_burst: impl FnOnce() -> usize + Send,
+    ) -> Result<Carrier> {
         let mut tls = self.tls.clone();
         tls.alpn_protocols = vec![b"h2".to_vec()];
         let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
@@ -368,15 +397,35 @@ impl Client {
             stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]),
             "CDN did not negotiate h2"
         );
-        let (tx, connection) = h2::client::Builder::new()
-            .initial_window_size(if pooled { 8 << 20 } else { 4 << 20 })
+        let credit = if pooled { sb_h2::burst_credit(cold_burst()) } else { 0 };
+        let ramp = (credit != 0).then(|| Arc::new(EdgeRamp {
+            credit: credit.into(),
+            grow: tokio::sync::Notify::new(),
+        }));
+        let initial = if credit != 0 { credit } else if pooled { CEILING } else { 4 << 20 };
+        let (tx, mut connection) = h2::client::Builder::new()
+            .initial_window_size(initial as u32)
             .initial_connection_window_size(if pooled { 16 << 20 } else { 8 << 20 })
             .max_header_list_size(HEADERS)
             .handshake(stream)
             .await?;
         Ok(Carrier::new(
-            Sender::H2(tx),
+            Sender::H2(tx, ramp.clone()),
             async move {
+                if let Some(r) = ramp {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    while r.credit.load(Relaxed) != 0 {
+                        tokio::select! {
+                            _ = &mut connection => return,
+                            _ = r.grow.notified() => {
+                                let next = (r.credit.load(Relaxed) * 2).min(CEILING);
+                                if connection.set_initial_window_size(next as u32).is_ok() {
+                                    r.credit.store(if next == CEILING { 0 } else { next }, Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = connection.await;
             },
             pooled,

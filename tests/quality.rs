@@ -93,3 +93,16 @@ fn avoid_only_the_busy_socket_and_keep_short_flows_together() {
     assert_eq!(wait_budget(Some(5000), 1, true), Duration::from_millis(68));
     assert_eq!(wait_budget(None, 4, true), Duration::from_millis(8));
 }
+
+#[test]
+fn pending_tcp_handshakes_spread_only_with_room_and_no_idle_slot() {
+    for health in [Health::Cold, Health::Opening, Health::Warm, Health::Stalled] {
+        let load = Load { active: 1, health, bulk: 0 };
+        let pending = matches!(health, Health::Cold | Health::Opening);
+        assert_eq!(load.spread_opening(1, TCP_WIDTH), pending);
+        assert_eq!(load.spread_opening(3, TCP_WIDTH), pending);
+        assert!(!load.spread_opening(2, 2));
+        assert!(!load.spread_opening(TCP_WIDTH, BUSY_WIDTH));
+        assert!(!Load { active: 0, ..load }.spread_opening(2, TCP_WIDTH));
+    }
+}

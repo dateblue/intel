@@ -15,6 +15,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
     net::SocketAddr,
@@ -32,7 +33,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 use tower::ServiceExt;
 
 fn protected(path: &Path, dir: bool) -> io::Result<()> {
@@ -105,7 +106,7 @@ fn issue(dir: &Path, name: &str) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
-fn load(cwd: &str, name: &str) -> io::Result<(TlsAcceptor, String)> {
+fn load(cwd: &str, name: &str) -> io::Result<(Arc<rustls::ServerConfig>, String)> {
     if !name.contains('.')
         || name.split('.').any(|s| {
             s.is_empty()
@@ -150,7 +151,7 @@ fn load(cwd: &str, name: &str) -> io::Result<(TlsAcceptor, String)> {
     .with_single_cert(vec![cert], key)
     .map_err(io::Error::other)?;
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((TlsAcceptor::from(Arc::new(tls)), token))
+    Ok((Arc::new(tls), token))
 }
 
 async fn validate(State(authority): State<Arc<str>>, req: Request, next: Next) -> Response {
@@ -224,43 +225,77 @@ async fn http1<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .with_upgrades()
         .await;
 }
-#[derive(Clone)]
-pub(super) struct Endpoint {
-    domain: Arc<str>,
-    tls: TlsAcceptor,
+// Keep the certificate, TLS session cache and authenticated router together.
+// No domain is a default. Unknown SNI must never select the first certificate.
+struct Site {
+    tls: Arc<rustls::ServerConfig>,
     remote: Router,
 }
+
+#[derive(Clone)]
+pub(super) struct Endpoint(Arc<HashMap<String, Site>>);
+
 impl Endpoint {
     pub(super) async fn prepare(
-        name: String,
+        names: Vec<String>,
         cwd: String,
         port: u16,
         router: Router,
         has_yacd: bool,
     ) -> io::Result<Self> {
-        let domain: Arc<str> = name.clone().into();
-        let (tls, token) = tokio::task::spawn_blocking(move || load(&cwd, &name))
-            .await
-            .map_err(io::Error::other)??;
-        let app = router.route_layer(super::AuthMiddlewareLayer::new(token));
-        let app = if has_yacd {
-            app.route_layer(middleware::from_fn(super::super::sb_ui::redirect_browser))
-        } else {
-            app
-        };
-        let authority: Arc<str> = if port == 443 {
-            domain.clone()
-        } else {
-            format!("{domain}:{port}").into()
-        };
-        let remote = app.layer(middleware::from_fn_with_state(authority, validate));
-        tracing::info!(%domain,port,"Yacd HTTPS enabled");
-        Ok(Self {
-            domain,
-            tls,
-            remote,
+        tokio::task::spawn_blocking(move || {
+            let mut sites = HashMap::new();
+            for name in names {
+                let domain = name.to_ascii_lowercase();
+                if sites.contains_key(&domain) {
+                    continue;
+                }
+                let (tls, token) = match load(&cwd, &domain) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::error!(%domain, %error, "Yacd HTTPS disabled for this domain");
+                        continue;
+                    }
+                };
+                let app = router
+                    .clone()
+                    .route_layer(super::AuthMiddlewareLayer::new(token));
+                let app = if has_yacd {
+                    app.route_layer(middleware::from_fn(super::super::sb_ui::redirect_browser))
+                } else {
+                    app
+                };
+                let authority: Arc<str> = if port == 443 {
+                    domain.as_str().into()
+                } else {
+                    format!("{domain}:{port}").into()
+                };
+                let remote = app.layer(middleware::from_fn_with_state(authority, validate));
+                tracing::info!(%domain, port, "Yacd HTTPS enabled");
+                sites.insert(domain, Site { tls, remote });
+            }
+            if sites.is_empty() {
+                return Err(io::Error::other("no usable Yacd HTTPS domain"));
+            }
+            Ok(Self(Arc::new(sites)))
         })
+        .await
+        .map_err(io::Error::other)?
     }
+
+    async fn accept(&self, stream: Slot) -> Option<(TlsStream<Slot>, Router)> {
+        let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+            .await
+            .ok()?;
+        let domain = hello.client_hello().server_name()?.to_ascii_lowercase();
+        let site = self.0.get(&domain)?;
+        let tls = hello.into_stream(site.tls.clone()).await.ok()?;
+        if !tls.get_ref().1.server_name()?.eq_ignore_ascii_case(&domain) {
+            return None;
+        }
+        Some((tls, site.remote.clone()))
+    }
+
     pub(super) async fn serve(self, listener: TcpListener, local: Router) -> io::Result<()> {
         let lan = Arc::new(Semaphore::new(128));
         let wan = Arc::new(Semaphore::new(48));
@@ -291,16 +326,9 @@ impl Endpoint {
                         return http1(stream, peer, local).await;
                     }
                 }
-                let Ok(Ok(tls)) = timeout(deadline, endpoint.tls.accept(stream)).await else {
-                    return;
-                };
-                if tls
-                    .get_ref()
-                    .1
-                    .server_name()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&endpoint.domain))
-                {
-                    http1(tls, peer, endpoint.remote).await;
+                // One timeout covers both reading ClientHello and the TLS handshake.
+                if let Ok(Some((tls, remote))) = timeout(deadline, endpoint.accept(stream)).await {
+                    http1(tls, peer, remote).await;
                 }
             });
         }

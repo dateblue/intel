@@ -26,8 +26,8 @@ pub(super) fn lan_origin(
     }
 }
 
-// The one permitted remote hostname is both the TLS identity and HTTP
-// authority. It never comes from X-Forwarded-Host or a request parameter.
+// Each permitted hostname is both a TLS identity and an HTTP authority.
+// Neither comes from X-Forwarded-Host or a request parameter.
 pub(super) fn remote_domain(
     addr: SocketAddr,
     desktop: bool,
@@ -50,9 +50,29 @@ pub(super) fn remote_domain(
                 && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
     {
-        return Err("remote_domain expects one DNS hostname without a scheme, wildcard or port");
+        return Err(
+            "each remote_domain entry must be a DNS hostname without a scheme, wildcard or port",
+        );
     }
     Ok(name.to_ascii_lowercase())
+}
+
+pub(super) fn remote_domains(
+    addr: SocketAddr,
+    desktop: bool,
+    names: &[&str],
+) -> Result<Vec<String>, &'static str> {
+    if names.is_empty() {
+        return Err("remote_domain needs a DNS hostname or a non-empty list of hostnames");
+    }
+    let mut domains = names
+        .iter()
+        .map(|name| remote_domain(addr, desktop, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    // A repeated alias must not create a second set of credentials.
+    domains.sort_unstable();
+    domains.dedup();
+    Ok(domains)
 }
 
 // Keep parent access limited to the two conventional dashboard directories.
@@ -144,6 +164,16 @@ mod tests {
     #[test]
     fn domain_is_an_exact_opt_in() {
         let a = "[::]:9999".parse().unwrap();
+        assert!(remote_domains(a, true, &[]).is_err());
+        assert!(remote_domains(a, true, &["box.example", "*.example"]).is_err());
+        assert!(remote_domains(a, false, &["box.example"]).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            remote_domains(a, true, &["Box.Example", "alias.example", "box.example"]).unwrap(),
+            ["alias.example", "box.example"]
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(remote_domains(a, true, &["box.example", "alias.example"]).is_err());
         for bad in [
             "",
             "localhost",

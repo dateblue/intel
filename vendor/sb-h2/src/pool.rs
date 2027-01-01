@@ -115,10 +115,20 @@ pub(super) struct Permit(
     Mutex<Flight>,
 );
 
-const START_CREDIT: usize = 64 * 1024;
+const START_CREDIT: usize = 128 * 1024;
+
+/// Initial per-stream credit for a cold H2 burst. Zero keeps the normal
+/// single-flow profile. Use the active count at the end of TLS, not a
+/// persistent cap. Later growth depends on actual delivery.
+pub fn burst_credit(active: usize) -> usize {
+    if active < 3 {
+        return 0;
+    }
+    (512 * 1024 / active).clamp(64 * 1024, START_CREDIT)
+}
 
 #[derive(Default)]
-struct Flight {
+pub struct Flight {
     start: Option<Instant>,
     bytes: usize,
     credit: usize,
@@ -127,7 +137,7 @@ struct Flight {
 impl Flight {
     // Ignore the first read, stalls and application backpressure. Grow only
     // for a stream that is filling a substantial share of its own window.
-    fn filled(&mut self, now: Instant, n: usize, credit: usize, rtt: usize, blocked: bool) -> bool {
+    pub fn filled(&mut self, now: Instant, n: usize, credit: usize, rtt: usize, blocked: bool) -> bool {
         if blocked || self.credit != credit || self.start.is_none() {
             self.credit = credit;
             self.start = (!blocked).then_some(now);
@@ -313,7 +323,9 @@ impl State {
         let p = &self.progress;
         // Header responses precede VLESS, target DNS and application data.
         // A fresh dial retains the full handshake allowance.
-        if !p.fast || self.admission.lock().unwrap().requests == 0 {
+        // Concurrent followers can arrive before the first HEADERS. An
+        // admission is not evidence that the peer has answered yet.
+        if !p.fast || !self.admission.lock().unwrap().warm {
             return super::DIAL;
         }
         let baseline = self.low_ms.load(Ordering::Relaxed).clamp(1, 1250) as u64;
@@ -466,6 +478,18 @@ impl MuxConn {
         hint: &Hint,
         burst: bool,
     ) -> io::Result<Self> {
+        Self::with_load(io, host, path, window, fast, hint, if burst { 4 } else { 0 }).await
+    }
+
+    pub async fn with_load<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        io: S,
+        host: &str,
+        path: &str,
+        window: usize,
+        fast: bool,
+        hint: &Hint,
+        active: usize,
+    ) -> io::Result<Self> {
         if !valid_path(path) || (window != 0 && !(MIB..=16 * MIB).contains(&window)) {
             return Err(invalid("invalid SB-XHTTP mux profile"));
         }
@@ -475,8 +499,12 @@ impl MuxConn {
         // A full stream must leave other streams some connection credit.
         // The 4 MiB reserve is per connection even when a stream grows.
         let initial = lease.n as u32;
-        let probe = burst && window == 0 && initial == BASE_WINDOW;
-        let stream = if probe { START_CREDIT as u32 } else { initial };
+        let probe = if window == 0 && initial == BASE_WINDOW {
+            burst_credit(active)
+        } else {
+            0
+        };
+        let stream = if probe != 0 { probe as u32 } else { initial };
         let (sender, mut conn) = h2::client::Builder::new()
             .initial_window_size(stream)
             .initial_connection_window_size(initial + BASE_WINDOW)
@@ -508,7 +536,7 @@ impl MuxConn {
             progress: Progress::new(fast),
             ramp: Ramp {
                 rtt: AtomicUsize::new(usize::MAX),
-                credit: AtomicUsize::new(if probe { START_CREDIT } else { 0 }),
+                credit: AtomicUsize::new(probe),
                 grow: Notify::new(),
             },
             ping_started: AtomicUsize::new(0),
@@ -977,13 +1005,28 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_budget_tracks_concurrency() {
+        for n in 0..3 {
+            assert_eq!(burst_credit(n), 0);
+        }
+        assert_eq!(burst_credit(3), 128 * 1024);
+        assert_eq!(burst_credit(4), 128 * 1024);
+        for n in 4..=8 {
+            assert!(n * burst_credit(n) <= 512 * 1024);
+            assert!(burst_credit(n) >= burst_credit(n + 1));
+        }
+        assert_eq!(burst_credit(8), 64 * 1024);
+        assert_eq!(burst_credit(64), 64 * 1024);
+    }
+
+    #[test]
     fn burst_uses_per_post_delivery_and_ignores_read_stalls() {
         let t = Instant::now();
         let mut f = Flight::default();
         for (ms, n, blocked, grow) in [
             (0, 128000, false, false),
-            (80, 32000, false, false),
-            (160, 90000, false, true),
+            (80, START_CREDIT / 2, false, false),
+            (160, START_CREDIT, false, true),
             (240, 95000, true, false),
             (320, 120000, false, false),
             (820, 900000, false, false),
@@ -1132,6 +1175,9 @@ mod tests {
     async fn stalled_headers_retire_admission_without_resetting_a_live_post() {
         let (conn, mut rx) = pair(&Hint::default(), MIB).await;
         assert_eq!(conn.0.state.header_limit(), super::super::DIAL);
+        let (_, opening) = conn.0.state.begin().unwrap();
+        assert_eq!(conn.0.state.header_limit(), super::super::DIAL);
+        drop(opening);
         let (mut client, mut remote) = open(&conn, &mut rx).await;
         assert!(conn.0.state.header_limit() <= Duration::from_millis(4200));
         let (result, held) = tokio::join!(conn.open(false), rx.recv());

@@ -16,7 +16,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
                 .external_controller
                 .clone()
                 .filter(|addr| !addr.is_empty()),
-            sb_remote_domain: c.sb_remote_domain.clone(),
+            sb_remote_domain: c.sb_remote_domain.as_ref().map(|v| v.as_slice().to_vec()),
             external_ui: c.external_ui.clone(),
             external_ui_download_url: c.external_ui_url.clone(),
             secret: c.secret.clone(),

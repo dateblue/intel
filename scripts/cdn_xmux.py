@@ -19,6 +19,25 @@ import loopback as lb
 import mux_loopback as mux
 
 
+def edge_pair(exe, origin, link_port, socks, enabled, mode):
+    label = mode + ("-pool" if enabled else "-per-session")
+    out = Path("pair-" + label)
+    subprocess.run([sys.executable, "-B", str(lb.ROOT/"docs/cdn/new_pair.py"), "--exe",exe,
+                    "--domain","edge.example.test","--port",str(origin),"--cert","leaf.pem",
+                    "--key","leaf.key","--out",str(out)],check=True,timeout=40)
+    node = json.loads((out/"client-outbound.json").read_text())
+    listener = json.loads((out/"kr-inbound.json").read_text())
+    listener["listen"] = lb.H
+    node.update(server=lb.H, server_port=link_port, tag="edge")
+    node["tls"].update(server_name="localhost",certificate_path="ca.pem")
+    node["transport"].update(xmux=enabled,cdn_protocol=mode)
+    listener["transport"]["xmux"] = enabled
+    server = dict(inbounds=[listener],outbounds=[dict(type="direct",tag="local")])
+    client = dict(inbounds=[dict(type="socks",listen=lb.H,listen_port=socks)],
+                  outbounds=[node],route=dict(final="edge"))
+    return server, client
+
+
 def run(exe, mode, enabled, timing=False, older=None, reverse=False):
     label = mode + ("-pool" if enabled else "-per-session")
     with contextlib.ExitStack() as st:
@@ -38,21 +57,8 @@ def run(exe, mode, enabled, timing=False, older=None, reverse=False):
             if origin == link.port:
                 raise RuntimeError("port collision")
         token = secrets.token_hex(16)
-        out = Path("pair-" + label)
-        subprocess.run([sys.executable, "-B", str(lb.ROOT/"docs/cdn/new_pair.py"), "--exe",exe,
-                        "--domain","edge.example.test","--port",str(origin),"--cert","leaf.pem",
-                        "--key","leaf.key","--out",str(out)],check=True,timeout=40)
-        node = json.loads((out/"client-outbound.json").read_text())
-        listener = json.loads((out/"kr-inbound.json").read_text())
-        listener["listen"] = lb.H
-        node.update(server=lb.H, server_port=link.port, tag="edge")
-        node["tls"].update(server_name="localhost",certificate_path="ca.pem")
-        node["transport"].update(xmux=enabled,cdn_protocol=mode)
-        listener["transport"]["xmux"] = enabled
-        server = dict(inbounds=[listener],outbounds=[dict(type="direct",tag="local")])
-        client = dict(inbounds=[dict(type="socks",listen=lb.H,listen_port=socks)],
-                      outbounds=[node],route=dict(final="edge"),experimental=dict(
-                          clash_api=dict(external_controller=f"{lb.H}:{ctl}",secret=token)))
+        server, client = edge_pair(exe, origin, link.port, socks, enabled, mode)
+        client['experimental'] = dict(clash_api=dict(external_controller=f'{lb.H}:{ctl}', secret=token))
         cli,service = (older,exe) if older and reverse else (exe,older or exe)
         jobs = [lb.start(st,service,server,"origin.json"),lb.start(st,cli,client,"client.json")]
         for port in (origin,socks,ctl):
