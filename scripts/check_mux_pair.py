@@ -13,8 +13,14 @@ with tempfile.TemporaryDirectory() as tmp:
                                     (server, "inbounds", "PrivateKey", "private_key")]:
         obj = json.loads(Path(file).read_text(encoding="utf8"))
         node = obj[side][0]
-        assert node["transport"]["fec"] == ("auto" if Path(client).name.startswith("auto-") else "xor-2+1")
+        assert node["transport"]["xmux"] is True
+        assert "fec" not in node["transport"]
         node["tls"]["reality"][field] = keys[name]
         cfg = Path(tmp) / Path(file).name
         cfg.write_text(json.dumps(obj), encoding="utf8")
         subprocess.run([exe, "check", "-c", str(cfg)], check=True, timeout=10)
+        for retired in ["auto", "off", "xor-2+1"]:
+            node["transport"]["fec"] = retired
+            cfg.write_text(json.dumps(obj), encoding="utf8")
+            result = subprocess.run([exe, "check", "-c", str(cfg)], capture_output=True, timeout=10)
+            assert result.returncode and b"remove transport.fec" in result.stdout + result.stderr

@@ -528,6 +528,7 @@ pub struct Config {
     pub ipv6: bool,
     /// external controller address
     pub external_controller: Option<String>,
+    pub sb_remote_domain: Option<String>,
 
     #[cfg_attr(not(unix), serde(alias = "external-controller-pipe"))]
     #[cfg_attr(unix, serde(alias = "external-controller-unix"))]

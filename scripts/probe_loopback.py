@@ -14,7 +14,8 @@ from urllib.parse import urlencode
 
 import loopback as lb
 import mux_loopback as mux
-import repair_loopback as repair
+import socket
+import time
 
 
 class Target(socketserver.BaseRequestHandler):
@@ -59,7 +60,23 @@ def run(binary):
             return start(stack, exe, cfg, name)
 
         with patch.object(lb, 'start', with_api):
-            _, _, socks = repair.boot(st, binary, binary, True)
+            origin, socks = lb.port(), lb.port()
+            while socks == origin:
+                socks = lb.port()
+            cover = lb.serve(st, lb.Cover)
+            link = mux.Listener(st, mux.Link, origin=origin, join_timeout=4)
+            server, client = mux.pair(binary, origin, cover, link.port, socks, True, True, True)
+            jobs = [lb.start(st, binary, server, "origin.json"),
+                    lb.start(st, binary, client, "client.json")]
+            for _ in range(160):
+                assert all(p.poll() is None for p in jobs)
+                try:
+                    with socket.create_connection((lb.H, socks), .15):
+                        break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise TimeoutError("SOCKS unavailable")
         target = mux.Listener(st, Target, first=threading.Event(), gone=threading.Event())
         echo = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
         live = st.enter_context(mux.connect(socks, echo, None))

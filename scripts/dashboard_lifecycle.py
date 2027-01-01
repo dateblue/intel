@@ -158,15 +158,13 @@ def run(exe):
         status, payload, _ = fetch(ctl, "/sb/transport", auth)
         assert status == 200 and json.loads(payload)["peers"] == []
         assert json.loads(payload)["quic_attempts"] == []
-        fec = json.loads(payload)["fec"]
-        assert "verified_40ms" in fec
-        for key in ("cc_streams", "cc_delivered", "cc_samples", "cc_backoffs",
-                    "cc_paced", "cc_saved_parity", "cc_reports",
-                    "standby_ready", "standby_failed", "cc_first_grants",
-                    "delivered_rx", "submitted_tx", "verified_40ms_bytes", "cc_timed_reports",
-                    "cc_forward_queued", "cc_return_queued", "cc_consumer_busy", "cc_probe_lost",
-                    "cc_budget_skips", "cc_feedback_bytes", "mux_first_checks", "mux_retired_headers"):
-            assert fec[key] == 0, key
+        assert "fec" not in json.loads(payload)
+        assert all(v == 0 for v in json.loads(payload)["cdn_xmux"].values())
+        stats = json.loads(payload)["xmux"]
+        for key in ("tcp_opened","tcp_live","posts","in_flight","reused","expanded",
+                    "busy_avoided","pool_waits","header_retries","first_checks","header_timeouts",
+                    "stream_resets","posted_tx","read_rx","bulk_uploads","bulk_downloads"):
+            assert stats[key] == 0, key
         assert b"sb-transport.js" in body
         manifest = ROOT/"vendor/clash-lib/src/app/api/yacd-files.txt"
         for name in manifest.read_text().splitlines():

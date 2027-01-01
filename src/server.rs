@@ -29,9 +29,6 @@ use wind_tuic::quinn::{
     inbound::{TlsProvider, TuicInbound, TuicInboundOpts},
 };
 
-#[path = "fec_group.rs"]
-mod fec_group;
-use fec_group::Groups;
 #[path = "mux_server.rs"]
 mod mux_server;
 use mux_server::DirectProfile;
@@ -105,7 +102,8 @@ impl Server {
             only(v,"type tag listen listen_port users tls transport decryption")?;
             only(t,"enabled alpn server_name min_version certificate_path key_path")?;
             let tr=&v["transport"];
-            only(tr,"type mode path")?;
+            let mux = config::mux_enabled(v)?;
+            only(tr,"type mode path xmux")?;
             ensure!(tr["type"]=="sbxhttp" && (t["alpn"].is_null() || t["alpn"]==serde_json::json!(["h2"])),
                 "CDN origin requires HTTP/2");
             ensure!(t["min_version"].is_null() || t["min_version"]=="1.2","unsupported TLS minimum");
@@ -116,7 +114,7 @@ impl Server {
                 ensure!(ids.insert(uuid(user)?),"duplicate user");
             }
             let origin=sb_cdn::origin::Origin::new(string(t,"certificate_path")?,string(t,"key_path")?,
-                string(v,"decryption")?,string(tr,"path")?)?;
+                string(v,"decryption")?,string(tr,"path")?)?.with_xmux(mux);
             return Ok(Self::Cdn(addr,Arc::new(origin),Arc::new(ids)));
         }
         only(v, "type tag listen listen_port users tls transport")?;
@@ -173,7 +171,7 @@ impl Server {
         let profile = DirectProfile::new(
             path.to_owned(), w as u32, fast, ids,
             config::vision_enabled(v)?.then(sb_vision::Acceptor::new).transpose()?,
-            config::fec_enabled(v)?, config::mux_enabled(v)?,
+            config::mux_enabled(v)?,
         );
         Ok(Self::Direct(addr, Arc::new(Direct { tls, profile: Arc::new(profile) })))
     }
@@ -290,7 +288,7 @@ pub async fn serve_h2<T: AsyncRead + AsyncWrite + Unpin>(
     users: &HashSet<Uuid>,
 ) -> Result<()> {
     Arc::new(DirectProfile::new(
-        path.to_owned(), window, fast, users.clone(), None, false, false,
+        path.to_owned(), window, fast, users.clone(), None, false,
     )).serve(io).await
 }
 async fn header<T: AsyncRead + Unpin>(
@@ -352,18 +350,11 @@ async fn read_header<T: AsyncRead + Unpin>(
 }
 
 async fn relay_vision(
-    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor, groups: Option<&Groups>, budgets: Option<fec_group::Budgets>,
+    stream: sb_h2::Stream, users: &HashSet<Uuid>, acceptor: &sb_vision::Acceptor,
 ) -> Result<()> {
     let stall = stream.stall_timeout();
-    let standby = stream.standby();
     let mut inner = acceptor.accept(stream).await?;
     let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut inner, users, true)).await??;
-    if let Some(groups) = groups {
-        ensure!(!udp, "SB-FEC requires TCP");
-        inner.write_all(&[0, 0]).await?;
-        inner.flush().await?;
-        return groups.join_with(user, host, port, inner.frame_server(*user.as_bytes()), budgets, standby).await;
-    }
     if udp {
         inner.write_all(&[0, 0]).await?;
         inner.flush().await?;
@@ -377,15 +368,8 @@ async fn relay_vision(
     sb_h2::relay_guarded(&mut framed, &mut remote, stall).await?;
     Ok(())
 }
-async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>, groups: Option<&Groups>, budgets: Option<fec_group::Budgets>) -> Result<()> {
-    let (user, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut io, users, false)).await??;
-    if let Some(groups) = groups {
-        ensure!(!udp, "SB-FEC requires TCP");
-        io.write_all(&[0, 0]).await?;
-        io.flush().await?;
-        let standby = io.standby();
-        return groups.join_with(user, host, port, io, budgets, standby).await;
-    }
+async fn relay(mut io: sb_h2::Stream, users: &HashSet<Uuid>) -> Result<()> {
+    let (_, udp, host, port) = timeout(sb_h2::DIAL, read_header(&mut io, users, false)).await??;
     if !udp {
         let mut remote = timeout(sb_h2::DIAL, egress::tcp(&host, port)).await??;
         remote.set_nodelay(true)?;

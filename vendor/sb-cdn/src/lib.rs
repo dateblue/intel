@@ -3,13 +3,14 @@ mod enc;
 mod client;
 #[cfg(target_os="linux")]
 pub mod origin;
-pub use client::{Client,Pending,Tunnel};
+pub use client::{Carrier,Client,Pending,Tunnel, snapshot};
 pub use enc::{ClientKey,ServerKey,generate};
 use anyhow::{ensure,Context,Result};
 use bytes::Bytes;
 use std::{future::poll_fn, time::Duration};
 
 const VERSION: &str="1";
+const FIN:&str="x-sbxhttp-cdn-fin";
 const HEADER: &str="x-sbxhttp-cdn";
 const PREAMBLE: &[u8;4]=b"SBX1";
 const BINARY: &str="application/octet-stream";

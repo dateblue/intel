@@ -12,6 +12,7 @@
   "transport": {
     "type": "sbxhttp",
     "mode": "cdn",
+    "xmux": true,
     "path": "/sbx-cdn",
     "cdn_protocol": "h2"
   }

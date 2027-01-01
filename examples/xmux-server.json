@@ -25,7 +25,7 @@
         "path": "/r1-test",
         "recovery_profile": "fast",
         "vision_inner_tls": true,
-        "fec": "xor-2+1"
+        "xmux": true
       },
       "tls": {
         "enabled": true,

@@ -2,33 +2,36 @@
 (() => {
   const host = document.createElement('div')
   const root = host.attachShadow({mode:'closed'})
-  root.innerHTML = '<style>button{cursor:pointer;color:inherit;font:inherit;border:1px solid #82939b80;border-radius:12px;padding:6px 11px;background:#193541;color:#f6fbff}#open{position:fixed;bottom:calc(12px + env(safe-area-inset-bottom));right:12px;font:13px system-ui;z-index:950}dialog{width:min(90vw,430px);box-sizing:border-box;background:#10262e;color:#eaf9fc;font:14px/1.55 system-ui;border:0;border-radius:18px;padding:20px;max-height:84vh}dialog::backdrop{background:#132d3c66}h2{margin:2px 0;font-size:18px}h3{font-size:13px;color:#90e3d0;margin:20px 0 6px}small{color:#afc4cf;display:block;line-height:1.6;overflow-wrap:anywhere}#close{float:right}p{display:flex;justify-content:space-between;gap:12px;margin:0;padding:7px 0;border-bottom:1px solid #ffffff19;overflow-wrap:anywhere}b{flex-shrink:0;font-variant-numeric:tabular-nums}</style><button id="open" title="查看客户端连接 VPS 的地址族与纠错统计">链路 · FEC</button><dialog><button id="close">关闭</button><h2>SB-Rust 链路</h2><small>当前控制器 · 每 3 秒刷新</small><section></section></dialog>'
+  root.innerHTML = '<style>button{cursor:pointer;color:inherit;font:inherit;border:1px solid #82939b80;border-radius:12px;padding:6px 11px;background:#193541;color:#f6fbff}#open{position:fixed;bottom:calc(12px + env(safe-area-inset-bottom));right:12px;font:13px system-ui;z-index:950}dialog{width:min(90vw,430px);box-sizing:border-box;background:#10262e;color:#eaf9fc;font:14px/1.55 system-ui;border:0;border-radius:18px;padding:20px;max-height:84vh}dialog::backdrop{background:#132d3c66}h2{margin:2px 0;font-size:18px}h3{font-size:13px;color:#90e3d0;margin:20px 0 6px}small{color:#afc4cf;display:block;line-height:1.6;overflow-wrap:anywhere}#close{float:right}p{display:flex;justify-content:space-between;gap:12px;margin:0;padding:7px 0;border-bottom:1px solid #ffffff19;overflow-wrap:anywhere}b{flex-shrink:0;font-variant-numeric:tabular-nums}</style><button id="open" title="查看节点地址族、测速阶段和 XMUX 复用情况">链路 · XMUX</button><dialog><button id="close">关闭</button><h2>SB-Rust 链路</h2><small>当前控制器 · 每 3 秒刷新</small><section></section></dialog>'
   document.body.appendChild(host)
   const pane = root.querySelector('dialog')
   const view = root.querySelector('section')
   let timer, request, previous
-  function recent(f) {
-    const now = performance.now()
-    const fields = ['delivered_rx','submitted_tx','verified_40ms','verified_40ms_bytes','cc_forward_queued','cc_return_queued','cc_consumer_busy']
-    if (!fields.every(k => Number.isSafeInteger(f[k]) && f[k] >= 0)) {
+  function recent(m) {
+    line('h3','XMUX · 本机全部直连节点')
+    const fields = ['posted_tx','read_rx','tcp_opened','posts','reused','pool_waits','header_timeouts']
+    if (!m || !fields.every(k => Number.isSafeInteger(m[k]) && m[k] >= 0)) {
+      line('small','当前控制器未提供 XMUX 统计')
       previous = undefined
       return
     }
-    const last = previous
-    previous = {now, f}
-    line('h3','FEC 业务 · 全部节点最近一段')
-    if (!last || now - last.now < 500 || now - last.now > 10000 || fields.some(k => f[k] < last.f[k])) {
+    const now = performance.now(), last = previous
+    previous = {now, m}
+    line('p','当前 TCP / 处理中请求',m.tcp_live+' / '+m.in_flight)
+    if (!last || now - last.now < 500 || now - last.now > 10000 || fields.some(k => m[k] < last.m[k])) {
       line('small','正在采样，约 3 秒后显示速率')
       return
     }
     const ms = now - last.now
-    const delta = k => f[k] - last.f[k]
+    const delta = k => m[k] - last.m[k]
     const rate = k => (delta(k) * 8 / ms / 1000).toFixed(2)
-    line('p','接收交付 / 发送提交',rate('delivered_rx')+' / '+rate('submitted_tx')+' Mbps')
-    line('p','确认提前 ≥40 ms',delta('verified_40ms')+' 块 · '+bytes(delta('verified_40ms_bytes')))
-    line('p','发送排队 / 反馈排队',delta('cc_forward_queued')+' / '+delta('cc_return_queued'))
-    line('p','对端写入阻塞',delta('cc_consumer_busy')+' 次')
-    line('small','最近 '+(ms/1000).toFixed(1)+' 秒。本端发送方向与反馈方向分别采样，发送提交不代表对端已收到。提前交付按整块计，无法据此推算节省的流量。')
+    line('p','下载 / 上传',rate('read_rx')+' / '+rate('posted_tx')+' Mbps')
+    line('p','新建 TCP / 成功请求',delta('tcp_opened')+' / '+delta('posts'))
+    const done = delta('posts')
+    const ratio = done > 0 && delta('reused') <= done ? (100 * delta('reused') / done).toFixed(0)+'%' : '—'
+    line('p','复用比例',ratio)
+    line('p','等候空位 / 响应头超时',delta('pool_waits')+' / '+delta('header_timeouts'))
+    line('small','最近 '+(ms/1000).toFixed(1)+' 秒。速率按本机 H2 流读写字节统计，包含协议开销。复用指同一条 TCP 上首个成功请求之后的请求。')
   }
   function line(tag, label, value) {
     const row = document.createElement(tag)
@@ -62,10 +65,10 @@
         return
       }
       if (!reply.ok) throw Error()
-      const {peers, fec:f, quic_attempts:attempts = [], probes = []} = await reply.json()
+      const {peers, xmux:m, cdn_xmux:c, quic_attempts:attempts = [], probes = []} = await reply.json()
       if (signal.aborted) return
       view.replaceChildren()
-      recent(f)
+      recent(m)
       if (probes.length) {
         line('h3','节点测速 · 最近一次手动探测')
         const phases = {setup:'准备', connect:'建连', tls:'目标 TLS', http:'HTTP'}
@@ -94,37 +97,26 @@
         }
         line('small','记录新建连接的尝试，不含复用和后台复查。尝试地址不代表收到回包。')
       }
-      line('h3','本进程累计 · 全部节点')
-      line('p','动态会话 / 加路失败', f.live_opened+' / '+f.attach_failed)
-      if (f.standby_ready !== undefined) {
-        line('p','辅助路预热成功 / 失败', f.standby_ready+' / '+f.standby_failed)
-        line('p','首块优先发送',f.cc_first_grants+' 次')
-        line('small','预热指两条辅助路完成确认。首块优先只统计降载时实际跳过等待的业务。')
+      if (c && Number.isSafeInteger(c.sessions) && (c.sessions || c.active || c.h2_opened || c.h3_opened)) {
+        line('h3','CDN · XMUX')
+        line('p','新建 H2 / H3',c.h2_opened+' / '+c.h3_opened)
+        line('p','当前会话 / 累计建立',c.active+' / '+c.sessions)
+        line('p','复用边缘连接',c.reused+' 次')
+        line('p','下载 / 上传',bytes(c.rx)+' / '+bytes(c.tx))
+        line('small','客户端到 CDN 边缘的连接。每条会话单独认证，流量按本端会话统计。')
       }
-      line('p','发送升档 / 退回单路', f.wide_tx+' / '+f.solo_tx)
-      line('p','单路 / 分片发送', bytes(f.whole_bytes)+' / '+bytes(f.data_piece_bytes))
-      line('p','XOR 片 / 按需补发',bytes(f.xor_piece_bytes)+' / '+bytes(f.repair_bytes))
-      line('p','接收重建 / 升档前补回',bytes(f.reconstructed_bytes)+' / '+bytes(f.rescued_solo_bytes))
-      line('p','按需补齐 / 确认提前 ≥40 ms', f.gap_fills+' / '+f.verified_40ms)
-      if (f.cc_streams !== undefined) {
-        line('h3','协同发送 · 本端累计')
-        line('p','协商业务 / 发出反馈', f.cc_streams+' / '+f.cc_reports)
-        line('p','对端确认交付 / 采样',bytes(f.cc_delivered)+' / '+f.cc_samples)
-        line('p','共同降载 / 节奏等待',f.cc_backoffs+' / '+f.cc_paced)
-        line('p','跳过的可选校验',bytes(f.cc_saved_parity))
+      if (m && Number.isSafeInteger(m.posts)) {
+        line('h3','XMUX · 本进程累计')
+        line('p','成功请求 / 复用请求',m.posts+' / '+m.reused)
+        line('p','新建 TCP / 扩充连接池',m.tcp_opened+' / '+m.expanded)
+        if (Number.isSafeInteger(m.prepared)) line('p','忙时预建就绪',m.prepared+' 次')
+        line('p','避开繁忙连接 / 等候空位',m.busy_avoided+' / '+m.pool_waits)
+        line('p','大流量下载 / 上传',m.bulk_downloads+' / '+m.bulk_uploads)
+        line('p','首包探测 / 响应头超时',m.first_checks+' / '+m.header_timeouts)
+        line('p','建连重试 / 响应前流重置',m.header_retries+' / '+m.stream_resets)
+        line('p','下载 / 上传',bytes(m.read_rx)+' / '+bytes(m.posted_tx))
+        line('small','只统计客户端 XMUX。含独立的 UDP 转发池。当前 TCP 数含空闲及正在退出的连接。大流量按单个请求每个方向达到 64 KiB 计一次。')
       }
-      if (f.cc_timed_reports !== undefined) {
-        line('h3','方向判断与连接 · 本端累计')
-        line('p','带到达时间的反馈',f.cc_timed_reports+' 次')
-        line('p','发送排队 / 反馈排队',f.cc_forward_queued+' / '+f.cc_return_queued)
-        line('p','对端写入阻塞',f.cc_consumer_busy+' 次')
-        line('p','确认提前 ≥40 ms 的数据块',bytes(f.verified_40ms_bytes))
-        line('p','交付反馈流量',bytes(f.cc_feedback_bytes))
-        line('p','缓存额度不足 / 原片先到',f.cc_budget_skips+' / '+f.cc_probe_lost)
-        line('p','首包探测 / 响应头超时退役',f.mux_first_checks+' / '+f.mux_retired_headers)
-        line('small','下载时，发送排队判断在 VPS 端。方向采样反映排队变化，无法测量绝对单程延迟。')
-      }
-      line('small','按应用分块统计。XOR 片可能替代原片，重建次数不能换算成 TCP 丢包率。')
     } catch {
       if (!signal.aborted) view.textContent='当前控制器暂时不可用，稍后自动重试。'
     } finally {

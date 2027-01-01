@@ -22,7 +22,6 @@ use std::{collections::HashMap, io, sync::Arc};
 use tracing::debug;
 
 mod cdn;
-mod fec;
 mod xmux;
 mod stream;
 mod vision;
@@ -80,27 +79,13 @@ impl Handler {
             // Include the full transport handshake in one family attempt.
             // SendHeader remains lazy. No target bytes are replayed on failure.
             let resolver=&resolver;
-            let (mut stream,selected)=peer::dial_xhttp(resolver,self.name(),host,self.opts.port,&self.direct_peers,|addr| async move {
+            let (stream,selected)=peer::dial_xhttp(resolver,self.name(),host,self.opts.port,&self.direct_peers,|addr| async move {
                 let started=std::time::Instant::now();
                 let connected=self.tcp_peer(sess,resolver,connector,addr).await?;
                 Ok(self.wrap_peer(connected,sess,udp,Some((addr,started))).await?)
             }).await.map_err(io::Error::other)?;
             if stamp!=quic_dial::epoch() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted,"uplink changed during SB-XHTTP handshake"));
-            }
-            if !udp && matches!(self.opts.transport.as_ref(), Some(TransportLayer::Xhttp(x)) if x.fec) {
-                // Pin the group to one authenticated endpoint. No additional
-                // destination connection is made during family selection.
-                let extra = || async {
-                    let started = std::time::Instant::now();
-                    let conn = self.tcp_peer(sess, resolver, connector, selected).await?;
-                    self.wrap_peer(conn, sess, false, Some((selected, started))).await
-                };
-                let (a, b) = tokio::try_join!(extra(), extra())?;
-                if stamp != quic_dial::epoch() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "uplink changed during SB-FEC setup"));
-                }
-                stream.io = fec::client([stream.io, a.io, b.io]).await?;
             }
             crate::app::dns::sb::peer_ready(stamp,self.name(),selected);
             Ok(stream)
@@ -157,7 +142,7 @@ impl Handler {
             let hint = x.hint.for_peer(peer, started.elapsed());
             let vision = self.opts.flow.as_deref() == Some(sb_vision::FLOW);
             let (io, cert) = sb_h2::dial_profile(
-                tls, &x.host, x.path.as_str(), x.window, x.fast, &hint, vision, x.fec && !is_udp,
+                tls, &x.host, x.path.as_str(), x.window, x.fast, &hint, vision,
             ).await?;
             if vision {
                 let cert = cert.ok_or_else(|| io::Error::other("missing Vision certificate"))?;

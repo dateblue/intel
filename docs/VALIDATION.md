@@ -1,20 +1,13 @@
-# R2.7.6 验证范围
+# R2.7.7 验证范围
 
-[本版验证方法](R2.7.6.md)覆盖双向排队、旧版协商、缓存额度、连接并发、TUN、回程与 Yacd。Linux 网络命名空间和设备实测须单独确认。
+[本版验证方法](R2.7.7.md)涵盖两端升级、性能对照和管理面板。交付包由用户推送到 Actions 构建，各目标平台以本次 CI 日志为准。
 
-## R2.7.1 验证范围
-
-[R2.7.1 说明](R2.7.1.md)列出两端协议、迁移与实机验收方法。以下是应执行的验证项目，构建和运行结果以对应提交的 Actions 日志为准。
-
-- `scripts/mux_loopback.py` 计数实际 TCP 套接字和目标连接，检查普通模式、Vision、单个业务取消、持续并发扩容、能力不匹配、旧客户端兼容和空闲复用。
-- `scripts/auto_loopback.py` 用两个真实进程和本机 TCP 中继，注入单路停顿和多路同步延迟，检查新流决策、迟到原片去重与健康组选择。`scripts/auto_compare.py` 单独运行，比较共享带宽下降时的有效载荷和外层开销。
-- `scripts/window_rtt.py` 在 150 ms 往返延迟场景增加 XMUX 固定窗口和自适应上传、下载窗口对照。
-- `tests/quality.rs` 覆盖样本去重、增强与退避到期。`tests/linux_routes.rs` 复用实际 netlink 消息解析代码验证出口选择。
-- `scripts/fec_loopback.py` 通过本机真实 TCP 与两个独立进程，检查三路汇合、校验恢复、迟到去重、普通与 Vision、双向 FIN、旧模式拒绝、UDP 保持单连接，并测量共享瓶颈。可用 `--legacy` 指定单独编译的旧程序。回环测试不要求获得固定的测速结果。
-- 服务端配组单测覆盖重复号、UUID 隔离、目标不符、未配齐超时、取消、并发上限和单次拨号。独立纠错测试依次挡住三条线路之一并检查收尾确认。
-- `tests` 和 `windows-amd64` 通过 `clash-lib` 的 `mtu_budget` 集成测试运行本机 IPv6 Quinn 收发，记录封装前的最大 UDP 载荷，检查 65,537 字节数据逐字节一致。附加开销和 Gecko 填充单独校验。回环无法覆盖运营商链路。
-- `sb-h2` 测试检查自动窗口采样、探测间隔、固定窗口、内存额度和静默连接。`linux-amd64-musl` 增加一次传输中改变路径延迟的双进程测试，记录应用层 RTT 和收发数据摘要。
-- 使用原配置更新 Windows 客户端，复查至少两个默认路径探测周期。对比同一节点、相近时段的有效吞吐和 CPU 占用。保留可回退版本。
+- 运行 `python3 -B scripts/profile.py`、`python3 -B scripts/migrate_xmux.py --self-test` 和 `node scripts/transport_panel.cjs`，验证工作流、源码、配置迁移和面板统计。
+- `scripts/mux_loopback.py` 统计实际 TCP 套接字。对照八条独立连接和八条复用流，普通与 Vision 都校验取消隔离、两种半关闭顺序和大块数据的 SHA-256。
+- `scripts/cdn_xmux.py` 启动两个真实进程，校验 H2 边缘连接总数、空闲复用、独立关闭及响应。安装 aioquic 与 httpx[http2] 后可加 `--h3` 验证本机 H3 边缘转 H2 回源。
+- `scripts/window_rtt.py` 比较不同延迟与窗口下的数据交付。`scripts/xmux_compare.py` 用限速中继对比并发下载与小请求延迟，不设绝对跑分门槛。
+- `scripts/remote_yacd.py` 验证 HTTPS 域名、证书复用、WSS、密钥隔离、Origin 与 Host。面板及日志、超时探测与浏览器入口由 `dashboard_lifecycle.py` 和 `probe_loopback.py` 验证。
+- 附加平台检查包含 IPv6 断开与恢复、纯 IPv4、Windows UDP 长度与接口选择、Android 会话及热点策略。真实 Wi-Fi、VPS 与 Linux 网络命名空间仍需各自验证。
 
 ## R2.6.5 验证范围
 

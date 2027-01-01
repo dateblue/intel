@@ -181,32 +181,22 @@ fn android_sharing_does_not_relax_imported_listeners() {
 }
 
 #[test]
-fn fec_requires_an_explicit_direct_profile() {
-    let mut node = serde_json::json!({"transport":{"type":"sbxhttp"}});
-    for mode in ["off", "xor-2+1", "auto"] {
-        node["transport"]["fec"] = serde_json::json!(mode);
+fn retired_profiles_fail_before_start_on_both_ends() {
+    for side in ["inbounds", "outbounds"] {
+        let mut node = json!({"transport":{"type":"sbxhttp","xmux":true}});
+        if side == "inbounds" { node["users"] = json!([{}]); }
         assert!(sb_rust::config::direct(&node).is_ok());
+        for value in [json!("auto"), json!("off"), json!("xor-2+1"), json!(false), json!(null)] {
+            node["transport"]["fec"] = value;
+            let err = sb_rust::config::direct(&node).unwrap_err();
+            assert!(err.to_string().contains("remove transport.fec"));
+        }
+        node["transport"].as_object_mut().unwrap().remove("fec");
+        for invalid in [json!(null), json!(2), json!("true")] {
+            node["transport"]["xmux"] = invalid;
+            assert!(sb_rust::config::direct(&node).is_err());
+        }
     }
-    for mode in [
-        serde_json::json!("automatic"),
-        serde_json::json!("xor-1+1"),
-        serde_json::json!(true),
-        serde_json::json!(null),
-        serde_json::json!(1),
-    ] {
-        node["transport"]["fec"] = mode;
-        assert!(sb_rust::config::direct(&node).is_err());
-    }
-    node["transport"]["fec"] = json!("auto");
-    for invalid in [json!(null), json!(false), json!(2), json!("true")] {
-        node["transport"]["xmux"] = invalid;
-        assert!(sb_rust::config::direct(&node).is_err());
-    }
-    node["transport"]["xmux"] = json!(true);
-    assert!(sb_rust::config::direct(&node).is_ok());
-    node["transport"]["fec"] = serde_json::json!("xor-2+1");
-    node["transport"]["mode"] = serde_json::json!("cdn");
-    assert!(sb_rust::config::direct(&node).is_err());
 }
 
 #[test]

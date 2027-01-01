@@ -1,0 +1,13 @@
+round,mode,rtt_ms,outer_tcp_total,first_ms,next9_median_ms,echo_bytes
+1,direct-pool,60,1,281.7,132.7,16385
+1,direct-per-session,60,10,279.5,193.5,16385
+2,direct-per-session,60,10,288.5,196.7,16385
+2,direct-pool,60,1,362.7,131.0,16385
+3,direct-pool,60,1,525.7,129.6,16385
+3,direct-per-session,60,10,278.6,196.7,16385
+1,h2-per-session,60,10,929.3,340.7,16385
+1,h2-pool,60,1,452.6,280.8,16385
+2,h2-per-session,60,10,489.5,327.3,16385
+2,h2-pool,60,1,534.5,265.3,16385
+3,h2-per-session,60,10,487.9,289.9,16385
+3,h2-pool,60,1,378.9,242.3,16385

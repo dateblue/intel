@@ -231,6 +231,7 @@ async fn serve(root: Option<&PathBuf>, name: &str, h: &HeaderMap) -> Response {
         } else if name == "sw.js"
             && std::str::from_utf8(&data).is_ok_and(|s| {
                 s.contains(r#""9dd8ab0bc2fc2755808bb2b17df93ead","url":"index.html""#)
+                    || s.contains(r#""url":"sb-transport.js""#)
             })
         {
             Body::from(&include_bytes!("../../../../../yacd/sw.js")[..])

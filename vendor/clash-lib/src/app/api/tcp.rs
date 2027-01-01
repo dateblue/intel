@@ -13,6 +13,10 @@ use super::middlewares::{
     websocket_uri_rewrite::rewrite_websocket_uri,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "remote.rs"]
+mod remote;
+
 pub async fn serve_tcp(
     bind_addr: String,
     router: Router,
@@ -20,6 +24,7 @@ pub async fn serve_tcp(
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
     has_yacd: bool,
+    #[cfg(target_os = "linux")] remote_domain: Option<(String, String)>,
 ) -> Result<(), crate::Error> {
     let mut failure = 0u32;
     loop {
@@ -35,6 +40,8 @@ pub async fn serve_tcp(
                     cors_allow_origins.clone(),
                     origin_policy.clone(),
                     has_yacd,
+                    #[cfg(target_os = "linux")]
+                    remote_domain.clone(),
                 )
                 .await?;
                 if result.is_ok() {
@@ -97,6 +104,7 @@ async fn run_listener(
     cors_allow_origins: Option<Vec<String>>,
     origin_policy: Arc<OriginPolicy>,
     has_yacd: bool,
+    #[cfg(target_os = "linux")] remote_domain: Option<(String, String)>,
 ) -> Result<std::io::Result<()>, crate::Error> {
     let local_addr = listener.local_addr()?;
     let is_loopback = local_addr.ip().is_loopback();
@@ -126,6 +134,21 @@ async fn run_listener(
                 .to_string(),
         ));
     }
+    #[cfg(target_os = "linux")]
+    let secure =
+        if let Some((name, cwd)) = remote_domain.filter(|_| local_addr.ip().is_unspecified()) {
+            match remote::Endpoint::prepare(name, cwd, local_addr.port(), router.clone(), has_yacd)
+                .await
+            {
+                Ok(endpoint) => Some(endpoint),
+                Err(e) => {
+                    error!("Yacd HTTPS disabled, local API remains available: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let guard = RequestGuard::new(origin_policy, is_loopback, !auth_secret.is_empty());
     let app = router.route_layer(AuthMiddlewareLayer::new(auth_secret));
     // Peer, Host and Origin checks wrap even the public dashboard redirect.
@@ -144,6 +167,10 @@ async fn run_listener(
     } else {
         app
     };
+    #[cfg(target_os = "linux")]
+    if let Some(endpoint) = secure {
+        return Ok(endpoint.serve(listener, app).await);
+    }
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(app);
     Ok(axum::serve(
         listener,

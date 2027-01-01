@@ -1,6 +1,4 @@
-use std::{
-    sync::{Arc, Mutex, RwLock},
-};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::{
     Router, middleware,
@@ -125,19 +123,12 @@ impl Runner for ApiRunner {
         let cancellation_token = self.cancellation_token.clone();
         #[cfg(feature = "mcp")]
         let mcp_state = controller_cfg.mcp.then(|| {
-            super::mcp::McpShared::new(
-                &cwd,
-                controller_cfg.secret.clone(),
-                components.clone(),
-            )
-            .inspect_err(|e| {
-                error!("MCP OAuth disabled, cannot open its state: {e}")
-            })
-            .ok()
+            super::mcp::McpShared::new(&cwd, controller_cfg.secret.clone(), components.clone())
+                .inspect_err(|e| error!("MCP OAuth disabled, cannot open its state: {e}"))
+                .ok()
         });
         #[cfg(feature = "mcp")]
-        let (mcp_components, log_source) =
-            (components.clone(), self.log_source.clone());
+        let (mcp_components, log_source) = (components.clone(), self.log_source.clone());
         let handle = tokio::spawn(async move {
             let router = Router::new()
                 .route("/", get(handlers::hello::handle))
@@ -198,13 +189,8 @@ impl Runner for ApiRunner {
                     super::mcp::LogBuffer::spawn(&log_source, cancel.clone()),
                 );
                 router = router.merge(
-                    super::mcp::routes(
-                        tools,
-                        shared,
-                        controller_cfg.secret.clone(),
-                        cancel,
-                    )
-                    .route_layer(mcp_cors),
+                    super::mcp::routes(tools, shared, controller_cfg.secret.clone(), cancel)
+                        .route_layer(mcp_cors),
                 );
             }
 
@@ -242,6 +228,11 @@ impl Runner for ApiRunner {
                     cors_allow_origins,
                     origin_policy,
                     has_yacd,
+                    #[cfg(target_os = "linux")]
+                    controller_cfg
+                        .sb_remote_domain
+                        .clone()
+                        .map(|name| (name, cwd.clone())),
                 )
             });
             // Handle IPC listening
@@ -259,10 +250,9 @@ impl Runner for ApiRunner {
             });
 
             match (tcp_addr_display.as_deref(), ipc_addr_display.as_deref()) {
-                (Some(tcp), Some(ipc)) => debug!(
-                    "API server is running on both TCP {} and IPC {}",
-                    tcp, ipc
-                ),
+                (Some(tcp), Some(ipc)) => {
+                    debug!("API server is running on both TCP {} and IPC {}", tcp, ipc)
+                }
                 (Some(tcp), None) => debug!("API server is running on TCP {}", tcp),
                 (None, Some(ipc)) => debug!("API server is running on IPC {}", ipc),
                 (None, None) => {

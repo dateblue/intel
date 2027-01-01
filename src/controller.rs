@@ -26,6 +26,35 @@ pub(super) fn lan_origin(
     }
 }
 
+// The one permitted remote hostname is both the TLS identity and HTTP
+// authority. It never comes from X-Forwarded-Host or a request parameter.
+pub(super) fn remote_domain(
+    addr: SocketAddr,
+    desktop: bool,
+    name: &str,
+) -> Result<String, &'static str> {
+    if !cfg!(target_os = "linux") || !desktop || !addr.is_ipv6() || !addr.ip().is_unspecified() {
+        return Err("remote_domain needs Linux and external_controller [::]:port");
+    }
+    if name.len() > 253
+        || !name.contains('.')
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.bytes().any(|c| c.is_ascii_alphabetic()))
+        || !name.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return Err("remote_domain expects one DNS hostname without a scheme, wildcard or port");
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
 // Keep parent access limited to the two conventional dashboard directories.
 // Any absolute, UNC, multi-parent and Windows device paths are invalid.
 pub(super) fn ui_dir(input: &str, desktop: bool) -> Result<String, &'static str> {
@@ -110,6 +139,37 @@ mod tests {
             assert!(ui_dir(s, true).is_err(), "{s}");
         }
         assert_eq!(ui_dir("./yacd", true).unwrap(), "yacd");
+    }
+
+    #[test]
+    fn domain_is_an_exact_opt_in() {
+        let a = "[::]:9999".parse().unwrap();
+        for bad in [
+            "",
+            "localhost",
+            "127.0.0.1",
+            "1.0.0.5",
+            "::1",
+            "*.example.org",
+            "a:b",
+            "a.example:9999",
+            "a@foo.bar",
+            "http://a.example",
+            "x.bad.",
+            "a..b",
+            "-a.example",
+            "a.example/path",
+            "../x.example",
+        ] {
+            assert!(remote_domain(a, true, bad).is_err());
+        }
+        assert!(remote_domain(a, false, "box.example").is_err());
+        assert!(remote_domain("127.0.0.1:9999".parse().unwrap(), true, "box.example").is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            remote_domain(a, true, "Box.Example").unwrap(),
+            "box.example"
+        );
     }
 
     #[test]

@@ -12,8 +12,6 @@ pub struct Client {
     pub hint: sb_h2::Hint,
     pub window:usize,
     pub fast:bool,
-    pub fec:bool,
-    pub fec_auto: bool,
     pub xmux: bool,
     pub host: String,
     pub path: http::uri::PathAndQuery,
@@ -24,8 +22,8 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn with_direct(mut self,window:usize,fast:bool,fec:bool,auto:bool,mux:bool)->Self{
-        self.window=window; self.fast=fast; self.fec=fec; self.fec_auto=auto; self.xmux=mux; self
+    pub fn with_direct(mut self,window:usize,fast:bool,mux:bool)->Self{
+        self.window=window; self.fast=fast; self.xmux=mux; self
     }
 
     pub fn new(
@@ -36,7 +34,7 @@ impl Client {
         x_padding_bytes: Option<String>,
     ) -> Self {
         Self {
-            hint:Default::default(), window:0, fast:false, fec:false, fec_auto:false, xmux:false,
+            hint:Default::default(), window:0, fast:false, xmux:false,
             host,
             path,
             mode,

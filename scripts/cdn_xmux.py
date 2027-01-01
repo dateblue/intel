@@ -1,0 +1,147 @@
+"""Real local CDN clients and origin. Optional --h3 needs aioquic and httpx[http2]."""
+import argparse
+import contextlib
+import http.client
+import json
+from pathlib import Path
+import os
+import secrets
+import statistics
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+
+import loopback as lb
+import mux_loopback as mux
+
+
+def run(exe, mode, enabled, timing=False):
+    label = mode + ("-pool" if enabled else "-per-session")
+    with contextlib.ExitStack() as st:
+        target = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
+        origin = lb.port()
+        if timing:
+            from window_rtt import Link
+            link = mux.Listener(st, Link, remote=origin, rtt=60, step=None)
+        elif mode == "h3":
+            from test_h3_edge import edge
+            link = st.enter_context(edge(origin))
+        else:
+            link = mux.Listener(st, mux.Link, origin=origin, join_timeout=4)
+        ctl, socks = lb.port(), lb.port()
+        while len({origin, link.port, ctl, socks}) != 4:
+            ctl, socks = lb.port(), lb.port()
+            if origin == link.port:
+                raise RuntimeError("port collision")
+        token = secrets.token_hex(16)
+        out = Path("pair-" + label)
+        subprocess.run([sys.executable, "-B", str(lb.ROOT/"docs/cdn/new_pair.py"), "--exe",exe,
+                        "--domain","edge.example.test","--port",str(origin),"--cert","leaf.pem",
+                        "--key","leaf.key","--out",str(out)],check=True,timeout=40)
+        node = json.loads((out/"client-outbound.json").read_text())
+        listener = json.loads((out/"kr-inbound.json").read_text())
+        listener["listen"] = lb.H
+        node.update(server=lb.H, server_port=link.port, tag="edge")
+        node["tls"].update(server_name="localhost",certificate_path="ca.pem")
+        node["transport"].update(xmux=enabled,cdn_protocol=mode)
+        listener["transport"]["xmux"] = enabled
+        server = dict(inbounds=[listener],outbounds=[dict(type="direct",tag="local")])
+        client = dict(inbounds=[dict(type="socks",listen=lb.H,listen_port=socks)],
+                      outbounds=[node],route=dict(final="edge"),experimental=dict(
+                          clash_api=dict(external_controller=f"{lb.H}:{ctl}",secret=token)))
+        jobs = [lb.start(st,exe,server,"origin.json"),lb.start(st,exe,client,"client.json")]
+        for port in (origin,socks,ctl):
+            for _ in range(180):
+                assert all(p.poll() is None for p in jobs)
+                try:
+                    with socket.create_connection((lb.H,port),.1):
+                        break
+                except OSError:
+                    time.sleep(.04)
+            else:
+                raise TimeoutError(port)
+        def stats():
+            with contextlib.closing(http.client.HTTPConnection(lb.H,ctl,timeout=5)) as c:
+                c.request("GET","/sb/transport",headers={"Authorization":"Bearer "+token})
+                r = c.getresponse()
+                assert r.status == 200
+                return json.loads(r.read())["cdn_xmux"]
+        if timing:
+            # Real TLS, H2 and application authentication. Exclude only the
+            # explicit wait for a previous session to finish between probes.
+            samples = []
+            for _ in range(10):
+                start = time.monotonic()
+                with mux.connect(socks, target, None):
+                    samples.append(1000 * (time.monotonic() - start))
+                end = time.monotonic() + 5
+                while stats()["active"] and time.monotonic() < end:
+                    time.sleep(.01)
+                assert stats()["active"] == 0
+            assert len(target.accepted) == 10
+            assert len(link.accepted) == (1 if enabled else 10)
+            print(f"BENCH {label} RTT=60ms outer={len(link.accepted)} "
+                  f"first={samples[0]:.1f}ms next9_median={statistics.median(samples[1:]):.1f}ms "
+                  f"echo=16385B OK", flush=True)
+            return
+        pool = st.enter_context(ThreadPoolExecutor(8))
+        jobs = [pool.submit(mux.connect, socks, target, None) for _ in range(8)]
+        live = [st.enter_context(f.result(25)) for f in jobs]
+        expected = 4 if enabled else 8
+        assert len(link.accepted) == expected, (label, len(link.accepted), stats())
+        mux.cancel(live.pop(0))
+        for f in [pool.submit(mux.roundtrip, s, 98377) for s in live]:
+            f.result(20)
+        for s in live:
+            s.close()
+        end=time.monotonic()+6
+        while stats()["active"] and time.monotonic()<end:
+            time.sleep(.05)
+        assert stats()["active"] == 0, stats()
+        with mux.connect(socks,target,None) as s:
+            mux.roundtrip(s, 393263)
+        assert len(link.accepted) == expected + int(not enabled), (label,len(link.accepted))
+        m = stats()
+        if enabled:
+            assert m["sessions"]==9 and m["reused"]==5 and m[mode+"_opened"]==4, m
+            assert m["tx"]>393263 and m["rx"]>393263, m
+        else:
+            assert not any(m.values()), m
+        assert len(target.accepted)==9, len(target.accepted)
+        for first in (False, True):
+            endpoint = mux.Listener(st, mux.HalfCloseTarget, target_first=first, finished=Future(),
+                                    upload=os.urandom(1048576 + 37), download=os.urandom(1048576 + 91))
+            with lb.proxy(socks) as raw:
+                raw.settimeout(30)
+                lb.request(raw, 1, endpoint.port)
+                mux.half_close(raw, endpoint)
+        print(f"PASS {label}, eight active sessions on {expected} transports, cancellation, idle reuse and data",flush=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("exe",type=Path)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--h3",action="store_true")
+    mode.add_argument("--bench-h2",action="store_true")
+    opts = ap.parse_args()
+    binary = str(opts.exe.resolve())
+    with tempfile.TemporaryDirectory(prefix="sb-cdn-") as tmp, contextlib.chdir(tmp):
+        lb.certs()
+        try:
+            if opts.bench_h2:
+                run(binary,"h2",False,True)
+                run(binary,"h2",True,True)
+            elif opts.h3:
+                run(binary,"h3",True)
+            else:
+                run(binary,"h2",False)
+                run(binary,"h2",True)
+        except Exception:
+            for path in Path().glob("*.log"):
+                print(path.name,path.read_text(errors="replace")[-1500:],file=sys.stderr)
+            raise

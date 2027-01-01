@@ -1,4 +1,4 @@
-//! SB-Rust R2.7.6. The Android VpnService and the CLI use the same JSON loader.
+//! SB-Rust R2.7.7. The Android VpnService and the CLI use the same JSON loader.
 #[cfg(any(target_os = "android", test))]
 mod android;
 pub mod config;
@@ -143,6 +143,21 @@ pub fn launch(
         let _redirects = hy2_redirects.into_iter()
             .map(hy2_redirect::Redirect::install)
             .collect::<Result<Vec<_>>>()?;
+        // Register SIGTERM synchronously before any listener or SRS worker
+        // becomes visible to procd. A spawned registration can lose a restart.
+        #[cfg(not(target_os = "android"))]
+        {
+            #[cfg(unix)]
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let quit = stop.clone();
+            tokio::spawn(async move {
+                #[cfg(unix)]
+                tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+                #[cfg(not(unix))]
+                let _ = tokio::signal::ctrl_c().await;
+                quit.cancel();
+            });
+        }
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         #[cfg(target_os = "linux")]
         for srv in servers {
@@ -159,22 +174,6 @@ pub fn launch(
             });
         }
         ensure!(!tasks.is_empty(), "no enabled runtime");
-        #[cfg(not(target_os = "android"))]
-        tokio::spawn({
-            let quit = stop.clone();
-            async move {
-                #[cfg(unix)]
-                if let Ok(mut term) =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                {
-                    tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
-                    quit.cancel();
-                    return;
-                }
-                let _ = tokio::signal::ctrl_c().await;
-                quit.cancel();
-            }
-        });
         let result = tokio::select! {
             _=stop.cancelled()=>Ok(()),
             r=tasks.join_next()=>r.context("missing runner")?.context("runner failed")?,

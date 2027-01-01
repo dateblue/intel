@@ -35,7 +35,7 @@ impl TryFrom<&OutboundVless> for Handler {
                 common_opts:HandlerCommonOptions{connector:s.common_opts.connect_via.clone()},
                 server:s.common_opts.server.clone(),port:s.common_opts.port,uuid:s.uuid.clone(),
                 udp:s.udp.unwrap_or(true),transport:None,tls:None,flow:None,
-            }).with_cdn(client,cfg.protocol.clone()))
+            }).with_cdn(client,cfg.protocol.clone(), cfg.xmux))
         }
         let skip_cert_verify = s.skip_cert_verify.unwrap_or_default();
         if skip_cert_verify {

@@ -115,32 +115,21 @@ pub(crate) fn vision_enabled(v: &J) -> Result<bool> {
     Ok(enabled)
 }
 
-pub(crate) fn fec_enabled(v: &J) -> Result<bool> {
-    match v["transport"].get("fec") {
-        None => Ok(false),
-        Some(mode) if mode == "off" => Ok(false),
-        Some(mode) if mode == "xor-2+1" || mode == "auto" => Ok(true),
-        _ => bail!("SB-XHTTP fec must be off, auto or xor-2+1"),
-    }
-}
-
 pub(crate) fn mux_enabled(v: &J) -> Result<bool> {
     let t = &v["transport"];
-    let auto = t["fec"] == "auto";
-    let mux = match t.get("xmux") {
-        None => auto,
-        Some(J::Bool(on)) => *on,
+    ensure!(t.get("fec").is_none(),
+        "SB-XHTTP: remove transport.fec on both ends, use a boolean transport.xmux instead");
+    match t.get("xmux") {
+        None => Ok(false),
+        Some(J::Bool(on)) => Ok(*on),
         _ => bail!("SB-XHTTP xmux must be a boolean"),
-    };
-    ensure!(mux || !auto, "automatic FEC requires xmux");
-    Ok(mux)
+    }
 }
 
 pub fn direct(v: &J) -> Result<(&str, usize, bool)> {
     let t = &v["transport"];
-    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable fec xmux")?;
-    fec_enabled(v)?;
     mux_enabled(v)?;
+    only(t, "type mode path recovery_profile direct_receive_window vision_inner_tls reliable xmux")?;
     ensure!(!flag(t, "reliable", false)?, "SB-XHTTP replay is not available");
     vision_enabled(v)?;
     ensure!(
@@ -190,7 +179,8 @@ fn proxy(v: &J) -> Result<J> {
             only(v,&(allowed.to_owned()+"uuid transport encryption flow"))?;
             only(t,"enabled server_name alpn insecure certificate_path")?;
             let tr=&v["transport"];
-            only(tr,"type mode path cdn_protocol")?;
+            let mux = mux_enabled(v)?;
+            only(tr,"type mode path cdn_protocol xmux")?;
             ensure!(tr["type"]=="sbxhttp" && (v["flow"].is_null() || v["flow"]==""),
                 "ENC CDN requires SB-XHTTP, empty flow and standard TLS");
             let path=string(tr,"path")?;
@@ -211,7 +201,7 @@ fn proxy(v: &J) -> Result<J> {
             out["servername"]=json!(sni);
             out["uuid"]=json!(uuid(v)?.to_string());
             out["udp"]=json!(true);
-            out["sb-cdn"]=json!({"path":path,"protocol":protocol,"encryption":enc,"ca":ca});
+            out["sb-cdn"]=json!({"path":path,"protocol":protocol,"encryption":enc,"ca":ca,"xmux":mux});
         }
         "vless" => {
             only(v, &(allowed.to_owned() + "uuid transport flow"))?;
@@ -252,7 +242,7 @@ fn proxy(v: &J) -> Result<J> {
             out["reality-opts"] = json!({"public-key":key,"short-id":sid});
             out["network"] = json!("xhttp");
             out["xhttp-opts"] =
-                json!({"host":sni,"path":path,"mode":"sb-direct","direct-window":w,"fast":fast,"fec":fec_enabled(v)?,"fec-auto":v["transport"]["fec"]=="auto","xmux":mux_enabled(v)?});
+                json!({"host":sni,"path":path,"mode":"sb-direct","direct-window":w,"fast":fast,"xmux":mux_enabled(v)?});
         }
         "tuic" | "hysteria2" => {
             only(t, "enabled server_name alpn insecure certificate_path")?;
@@ -887,7 +877,7 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
     if !e.is_null() {
         only(e, "clash_api")?;
         let api = &e["clash_api"];
-        only(api, "external_controller external_ui secret")?;
+        only(api, "external_controller external_ui secret remote_domain")?;
         let a = string(api, "external_controller")?.parse::<SocketAddr>()?;
         let desktop = cfg!(any(target_os = "linux", windows)) && fd.is_none();
         let origins = controller::lan_origin(a, string(api, "secret")?, desktop)
@@ -900,6 +890,12 @@ pub fn translate(root: &J, fd: Option<i32>, available_v6: bool) -> Result<Plan> 
         }
         rt["external-controller"] = json!(a.to_string());
         rt["secret"] = api["secret"].clone();
+        if api.get("remote_domain").is_some() {
+            let domain = controller::remote_domain(a, desktop, string(api, "remote_domain")?)
+                .map_err(anyhow::Error::msg)?;
+            rt["sb-remote-domain"] = json!(domain);
+            rt["external-ui"] = json!("yacd");
+        }
         if !api["external_ui"].is_null() {
             let dir = string(api, "external_ui")?;
             rt["external-ui"] =

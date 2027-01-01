@@ -20,10 +20,11 @@ const document = {
 }
 let now = 0
 let tick
-let fec, probes
+let xmux, probes
 function sample(n) {
-  return {delivered_rx:n,submitted_tx:n/2,verified_40ms:n?1:0,verified_40ms_bytes:n?1024:0,
-    cc_forward_queued:2,cc_return_queued:3,cc_consumer_busy:0}
+  return {read_rx:n,posted_tx:n/2,tcp_opened:n?1:0,tcp_live:1,posts:n?4:0,reused:n?3:0,
+    in_flight:2,expanded:0,prepared:2,busy_avoided:0,pool_waits:2,header_retries:0,first_checks:0,
+    header_timeouts:0,stream_resets:0,bulk_uploads:0,bulk_downloads:0}
 }
 vm.runInNewContext(source, {
   document, AbortController, performance:{now:()=>now}, localStorage:{getItem:()=>null},
@@ -31,26 +32,29 @@ vm.runInNewContext(source, {
   async fetch(url,options) {
     assert.equal(url,'/sb/transport')
     assert.equal(options.mode,'same-origin')
-    return {ok:true, status:200, json:async()=>({peers:[],fec,probes})}
+    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400}})}
   }
 })
 async function run() {
-  const speed = () => rows.find(row=>row[0]==='接收交付 / 发送提交')?.[1]
-  const update = async (ms,data) => {now+=ms;fec=data;await tick()}
-  fec=sample(0)
+  const speed = () => rows.find(row=>row[0]==='下载 / 上传' && row[1].includes('Mbps'))?.[1]
+  const update = async (ms,data) => {now+=ms;xmux=data;await tick()}
+  xmux=sample(0)
   buttons['#open'].onclick()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(speed(),undefined)
   await update(4000,sample(4000000))
   assert.equal(speed(),'8.00 / 4.00 Mbps')
-  assert.ok(rows.some(row=>row[1]==='1 块 · 1.0 KiB'))
+  assert.ok(rows.some(row=>row[0]==='新建 H2 / H3' && row[1]==='3 / 1'))
+  assert.ok(rows.some(row=>row[0]==='复用边缘连接' && row[1]==='5 次'))
+  assert.ok(rows.some(row=>row[0]==='忙时预建就绪' && row[1]==='2 次'))
+  assert.ok(rows.some(row=>row[0]==='复用比例' && row[1]==='75%'))
   await update(3000,sample(0))
   assert.equal(speed(),undefined)
   await update(12000,sample(8000000))
   assert.equal(speed(),undefined)
   await update(3000,{})
   assert.equal(speed(),undefined)
-  assert.ok(rows.some(row=>row[0]==='本进程累计 · 全部节点'))
+  assert.ok(rows.some(row=>row[0]==='当前控制器未提供 XMUX 统计'))
   probes = [
     {node:'loop-xhttp',status:'timeout',stage:'http',connect_ms:75,tls_ms:0,http_ms:4926,total_ms:5001,age_s:2},
     {node:'loop-direct',status:'ok',stage:'http',connect_ms:9,tls_ms:37,http_ms:12,total_ms:58,age_s:3},
@@ -67,6 +71,6 @@ async function run() {
   buttons['#close'].onclick()
   assert.equal(tick,undefined)
   assert.equal(rows.length,0)
-  console.log('PASS panel probe stages, rates, confirmed blocks, reset, background, legacy, close')
+  console.log('PASS panel probe stages, rates, XMUX reuse, reset, background, legacy, close')
 }
 run().catch(err=>{console.error(err);process.exitCode=1})

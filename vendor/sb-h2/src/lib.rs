@@ -17,57 +17,25 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::{Instant, Sleep, sleep, timeout},
 };
-pub mod fec;
+pub mod mux_stats;
 mod pool;
 pub use pool::MuxConn;
 
 pub const MUX_HEADER: &str = "x-sbxhttp-mux";
 pub const MUX_MODE: &str = "h2-v1";
-pub const AUTO_HEADER: &str = "x-sbxhttp-repair";
-pub const AUTO_MODE: &str = "auto-v1";
-
 pub fn matches_mux(headers: &HeaderMap, enabled: bool) -> bool {
     matches_mode(headers, MUX_HEADER, MUX_MODE, enabled)
 }
-pub fn matches_auto(headers: &HeaderMap, enabled: bool) -> bool {
-    matches_mode(headers, AUTO_HEADER, AUTO_MODE, enabled)
+
+// Never interpret a retired wire format as a VLESS payload, in either direction.
+pub const RETIRED_HEADERS: [&str; 7] = [
+    "x-sbxhttp-fec", "x-sbxhttp-repair", "x-sbxhttp-elastic", "x-sbxhttp-gap",
+    "x-sbxhttp-budget", "x-sbxhttp-timing", "x-sbxhttp-standby",
+];
+pub fn has_retired_headers(headers: &HeaderMap) -> bool {
+    RETIRED_HEADERS.iter().any(|&name| headers.contains_key(name))
 }
 
-pub const ELASTIC_HEADER:&str="x-sbxhttp-elastic";
-pub const ELASTIC_MODE:&str="xor-v1";
-// Optional on elastic POSTs. Only an exact echo authorizes the authenticated
-// standby ticket. It neither starts a target connection nor requests parity.
-pub const STANDBY_HEADER: &str = "x-sbxhttp-standby";
-pub const STANDBY_MODE: &str = "ticket-v1";
-pub const STANDBY_LANE: u8 = 4;
-pub fn matches_standby(headers: &HeaderMap, enabled: bool) -> bool {
-    matches_mode(headers, STANDBY_HEADER, STANDBY_MODE, enabled)
-}
-pub fn matches_elastic(headers:&HeaderMap,enabled:bool)->bool{
-    matches_mode(headers,ELASTIC_HEADER,ELASTIC_MODE,enabled)
-}
-pub const TIMING_HEADER: &str = "x-sbxhttp-timing";
-pub const TIMING_MODE: &str = "arrival-v1";
-pub fn matches_timing(headers: &http::HeaderMap, enabled: bool) -> bool {
-    matches_mode(headers, TIMING_HEADER, TIMING_MODE, enabled)
-}
-pub const BUDGET_HEADER: &str = "x-sbxhttp-budget";
-pub const BUDGET_MODE: &str = "delivery-v1";
-pub fn matches_budget(headers: &HeaderMap, enabled: bool) -> bool {
-    matches_mode(headers, BUDGET_HEADER, BUDGET_MODE, enabled)
-}
-pub const GAP_HEADER: &str = "x-sbxhttp-gap";
-pub const GAP_MODE: &str = "feedback-v1";
-pub fn matches_gap(headers: &HeaderMap, enabled: bool) -> bool {
-    matches_mode(headers, GAP_HEADER, GAP_MODE, enabled)
-}
-
-pub const FEC_HEADER: &str = "x-sbxhttp-fec";
-pub const FEC_MODE: &str = "xor-2+1-v1";
-
-pub fn matches_fec(headers: &HeaderMap, enabled: bool) -> bool {
-    matches_mode(headers, FEC_HEADER, FEC_MODE, enabled)
-}
 fn matches_mode(headers: &HeaderMap, name: &'static str, value: &'static str, enabled: bool) -> bool {
     let mut values = headers.get_all(name).iter();
     let mode = values.next();
@@ -192,11 +160,24 @@ impl Progress {
 }
 struct Driver {
     task: tokio::task::JoinHandle<()>,
+    drain: Option<tokio::sync::oneshot::Sender<()>>,
+    local_fin: bool,
+    peer_fin: bool,
     progress: Arc<Progress>,
 }
 impl Drop for Driver {
     fn drop(&mut self) {
-        self.task.abort();
+        // END_STREAM is queued, not flushed, by send_data. When the
+        // peer closed first we can drop both stream handles in the very
+        // same poll that enqueued the last DATA. Give the sole connection
+        // driver a bounded chance to write it. Cancellation stays immediate.
+        if self.local_fin && self.peer_fin {
+            if let Some(finish) = self.drain.take() {
+                let _ = finish.send(());
+            }
+        } else {
+            self.task.abort();
+        }
     }
 }
 
@@ -226,21 +207,11 @@ pub struct Stream {
     mux_upload: Option<UploadWindow>,
     driver: Option<Driver>,
     pooled: Option<pool::Permit>,
-    coordinated: bool,
-    timed: bool,
     header_ms: usize,
-    standby: bool,
 }
 impl Stream {
     /// Time from handing the request to H2 until response headers, excluding admission.
     pub fn header_ms(&self) -> usize { self.header_ms }
-    pub fn timed(&self) -> bool { self.timed }
-    pub fn coordinated(&self) -> bool { self.coordinated }
-    pub fn standby(&self) -> bool { self.standby }
-    pub fn with_standby(mut self, negotiated: bool) -> Self {
-        self.standby = negotiated;
-        self
-    }
     pub fn stall_timeout(&self) -> Duration {
         self.send.stall
     }
@@ -276,10 +247,7 @@ impl Stream {
             mux_upload: None,
             driver: None,
             pooled: None,
-            coordinated: false,
-            timed: false,
             header_ms: 0,
-            standby: false,
         }
     }
 }
@@ -457,7 +425,13 @@ impl AsyncRead for Stream {
                 polls+=1;
                 match s.rx.poll_data(cx) {
                     Poll::Pending if n==0 => return Poll::Pending,
-                    Poll::Pending | Poll::Ready(None) => break,
+                    Poll::Pending => break,
+                    Poll::Ready(None) => {
+                        if let Some(driver) = &mut s.driver {
+                            driver.peer_fin = true;
+                        }
+                        break;
+                    }
                     Poll::Ready(Some(Err(error))) => {
                         if n==0 { return Poll::Ready(Err(io::Error::other(error))); }
                         s.read_error=Some(io::Error::other(error));
@@ -531,6 +505,9 @@ impl AsyncWrite for Stream {
                 .send_data(Bytes::new(), true)
                 .map_err(io::Error::other)?;
             self.send.done = true;
+            if let Some(driver) = &mut self.driver {
+                driver.local_fin = true;
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -544,18 +521,11 @@ fn route(host: &str, path: &str) -> io::Result<http::Uri> {
         .map_err(io::Error::other)
 }
 
-fn post(uri: http::Uri, vision: bool, fec: bool, mux: bool, auto: bool) -> io::Result<Request<()>> {
-    // AUTO is a capability check on the first plain request too. The FEC
-    // header alone decides whether this POST carries coded pieces.
-    if auto && !mux {
-        return Err(invalid("SB-XHTTP automatic repair requires multiplexing"));
-    }
+fn post(uri: http::Uri, vision: bool, mux: bool) -> io::Result<Request<()>> {
     let mut req = Request::post(uri).version(Version::HTTP_2);
     for (enabled, name, mode) in [
         (vision, VISION_HEADER, VISION_MODE),
-        (fec, FEC_HEADER, FEC_MODE),
         (mux, MUX_HEADER, MUX_MODE),
-        (auto, AUTO_HEADER, AUTO_MODE),
     ] {
         if enabled { req = req.header(name, mode); }
     }
@@ -566,13 +536,10 @@ fn post(uri: http::Uri, vision: bool, fec: bool, mux: bool, auto: bool) -> io::R
 }
 
 fn response_profile<T>(
-    r: &Response<T>, vision: bool, fec: bool, mux: bool, auto: bool,
+    r: &Response<T>, vision: bool, mux: bool,
 ) -> io::Result<Option<http::HeaderValue>> {
-    if !matches_mux(r.headers(), mux) || !matches_auto(r.headers(), auto) {
-        return Err(invalid("SB-XHTTP mux or automatic repair mode mismatch"));
-    }
-    if !matches_fec(r.headers(), fec) {
-        return Err(invalid("SB-XHTTP FEC mode mismatch"));
+    if !matches_mux(r.headers(), mux) || has_retired_headers(r.headers()) {
+        return Err(invalid("SB-XHTTP response framing mismatch"));
     }
     if r.status() == 426 || !matches_vision(r.headers(), vision) {
         return Err(invalid("SB-XHTTP Vision mode mismatch"));
@@ -596,7 +563,7 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     fast: bool,
     hint: &Hint,
 ) -> io::Result<Stream> {
-    dial_profile(io, host, path, window, fast, hint, false, false).await.map(|x| x.0)
+    dial_profile(io, host, path, window, fast, hint, false).await.map(|x| x.0)
 }
 
 /// Only called after the client's REALITY authentication and h2 ALPN check.
@@ -604,19 +571,19 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 pub async fn dial_vision<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: S, host: &str, path: &str, window: usize, fast: bool, hint: &Hint,
 ) -> io::Result<(Stream, http::HeaderValue)> {
-    let (s, certificate) = dial_profile(io, host, path, window, fast, hint, true, false).await?;
+    let (s, certificate) = dial_profile(io, host, path, window, fast, hint, true).await?;
     Ok((s, certificate.ok_or_else(|| invalid("missing Vision inner certificate"))?))
 }
 
 pub async fn dial_profile<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: S, host: &str, path: &str, window: usize, fast: bool, hint: &Hint,
-    vision: bool, fec: bool,
+    vision: bool,
 ) -> io::Result<(Stream, Option<http::HeaderValue>)> {
     let timers = (
         Duration::from_secs(if fast { 20 } else { 40 }),
         Duration::from_secs(if fast { 8 } else { 15 }),
     );
-    dial_with_timers(io, host, path, window, fast, hint, timers, vision, fec).await
+    dial_with_timers(io, host, path, window, fast, hint, timers, vision).await
 }
 
 async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -628,14 +595,13 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     hint: &Hint,
     (interval, deadline): (Duration, Duration),
     vision: bool,
-    fec: bool,
 ) -> io::Result<(Stream, Option<http::HeaderValue>)> {
     if !valid_path(path) || (window != 0 && !(MIB..=16 * MIB).contains(&window)) {
         return Err(invalid("invalid SB-XHTTP profile"));
     }
     let mut lease = hint.reserve(window);
     let mut updates = lease.updates();
-    let req = post(route(host, path)?, vision, fec, false, false)?;
+    let req = post(route(host, path)?, vision, false)?;
     let (mut sender, mut conn) = h2::client::Builder::new()
         .initial_window_size(lease.n as u32)
         .initial_connection_window_size(lease.n as u32)
@@ -648,6 +614,7 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut ping = conn.ping_pong().ok_or_else(|| invalid("no ping handle"))?;
     let progress = Arc::new(Progress::new(fast));
     let monitor = progress.clone();
+    let (drain, mut finish) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let keepalive = async move {
             let mut gap = interval;
@@ -703,6 +670,12 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             tokio::select! {
                 _ = &mut conn => break,
                 _ = &mut keepalive => break,
+                closing = &mut finish => {
+                    if closing.is_err() { break; }
+                    // h2 closes itself when all stream references are gone.
+                    let _ = timeout(Duration::from_secs(8), &mut conn).await;
+                    break;
+                },
                 n = updates.next() => {
                     // SETTINGS can already be in flight. A refused resize
                     // never fails the data stream or increases only one limit.
@@ -718,10 +691,12 @@ async fn dial_with_timers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
     });
-    let driver = Driver { task, progress };
+    let driver = Driver {
+        task, progress, drain: Some(drain), local_fin: false, peer_fin: false,
+    };
     let (reply, tx) = sender.send_request(req, false).map_err(io::Error::other)?;
     let r = reply.await.map_err(io::Error::other)?;
-    let cert = response_profile(&r, vision, fec, false, false)?;
+    let cert = response_profile(&r, vision, false)?;
     lease.start();
     let mut s = Stream::new(r.into_body(), tx, fast);
     s.lease = Some(lease);
@@ -812,15 +787,12 @@ mod tests {
     #[test]
     fn strict_headers() {
         let mut headers = HeaderMap::new();
-        assert!(matches_fec(&headers, false));
-        assert!(!matches_fec(&headers, true));
-        headers.insert(FEC_HEADER, http::HeaderValue::from_static("unknown"));
-        assert!(!matches_fec(&headers, true));
-        headers.insert(FEC_HEADER, http::HeaderValue::from_static(FEC_MODE));
-        assert!(matches_fec(&headers, true));
-        assert!(!matches_fec(&headers, false));
-        headers.append(FEC_HEADER, http::HeaderValue::from_static(FEC_MODE));
-        assert!(!matches_fec(&headers, true));
+        assert!(!has_retired_headers(&headers));
+        for name in RETIRED_HEADERS {
+            headers.clear();
+            headers.insert(name, http::HeaderValue::from_static("unknown"));
+            assert!(has_retired_headers(&headers));
+        }
         for path in ["x", "/..", "/x?", "/x#fragment", "/%20"] {
             assert!(!valid_path(path));
         }
@@ -928,7 +900,7 @@ mod relay_tests {
         };
         let hint = Hint::default();
         let timers = (Duration::from_millis(750), Duration::from_millis(300));
-        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers, false, false);
+        let client = dial_with_timers(b, "test.invalid", "/silent", MIB, true, &hint, timers, false);
         timeout(Duration::from_secs(12), async {
             let (held, stream) = tokio::join!(server, client);
             let (mut stream, _) = stream.unwrap();

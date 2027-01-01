@@ -1,6 +1,7 @@
 //! One multiplexed physical connection, selected by the owning outbound.
 //! A permit follows each HTTP/2 stream, including while awaiting headers.
 //! Retiring a connection stops new admissions but preserves existing streams.
+use super::mux_stats as stats;
 use super::{
     AsyncRead, AsyncWrite, BASE_WINDOW, Bytes, FRAME, HEADERS, Hint, Instant, Lease, MIB, Progress,
     Stream, invalid, post, response_profile, route, valid_path,
@@ -18,12 +19,20 @@ use tokio::{
     time::{sleep, sleep_until, timeout},
 };
 
-const MAX_AGE: Duration = Duration::from_secs(600);
-const IDLE: Duration = Duration::from_secs(45);
+// Stagger retirements even if a burst created all sockets in one clock tick.
+static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+fn rotation() -> (usize, Duration) {
+    let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    (
+        600 + id.wrapping_mul(113) % 301,
+        Duration::from_secs(540 + (id.wrapping_mul(47) % 121) as u64),
+    )
+}
+// Spare connections must expire before the origin’s first POST deadline.
+const IDLE: Duration = Duration::from_secs(10);
 // Below the server's 90 s idle limit. Idle health checks never extend it.
 const WARM_IDLE: Duration = Duration::from_secs(75);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
-const MAX_REQUESTS: usize = 1024;
 const MAX_ACTIVE: usize = 16;
 
 type Sender = h2::client::SendRequest<Bytes>;
@@ -33,6 +42,7 @@ struct Admission {
     // already-admitted requests have submitted HEADERS.
     sender: Option<Sender>,
     requests: usize,
+    rotation: (usize, Duration),
     active: usize,
     idle_since: Instant,
     warm: bool,
@@ -44,8 +54,8 @@ impl Admission {
     }
 
     fn expire(&mut self, born: Instant) {
-        if self.requests >= MAX_REQUESTS
-            || born.elapsed() >= MAX_AGE
+        if self.requests >= self.rotation.0
+            || born.elapsed() >= self.rotation.1
             || (self.active == 0 && self.idle_since.elapsed() >= self.idle_limit())
         {
             self.sender.take();
@@ -62,10 +72,12 @@ struct State {
     progress: Progress,
     // One window lease per physical connection, not per concurrent POST.
     lease: Mutex<Option<Lease>>,
-    elastic: std::sync::atomic::AtomicBool,
+    // On a concurrent cold start, probe the download BDP before
+    // exposing a full multi-MiB stream window on every socket.
+    ramp: Ramp,
     ping_started: AtomicUsize,
     low_ms: AtomicUsize,
-    bulk_tick: AtomicUsize,
+    bulk_tick: [AtomicUsize; 2],
 }
 
 struct Owner {
@@ -92,15 +104,63 @@ impl fmt::Debug for MuxConn {
 
 // The third field is 0 before data, 1 waiting for the first reply, 2 done.
 // No per-stream timer task survives cancellation.
-pub(super) struct Permit(Arc<State>, AtomicUsize, std::sync::atomic::AtomicU8);
+pub(super) struct Permit(
+    Arc<State>,
+    [AtomicUsize; 2],
+    std::sync::atomic::AtomicU8,
+    Mutex<Flight>,
+);
+
+const START_CREDIT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct Flight {
+    start: Option<Instant>,
+    bytes: usize,
+    credit: usize,
+}
+
+impl Flight {
+    // Ignore the first read, stalls and application backpressure. Grow only
+    // for a stream that is filling a substantial share of its own window.
+    fn filled(&mut self, now: Instant, n: usize, credit: usize, rtt: usize, blocked: bool) -> bool {
+        if blocked || self.credit != credit || self.start.is_none() {
+            self.credit = credit;
+            self.start = (!blocked).then_some(now);
+            self.bytes = 0;
+            return false;
+        }
+        let dt = now.saturating_duration_since(self.start.unwrap());
+        self.bytes = self.bytes.saturating_add(n);
+        let span = (2 * rtt).clamp(12, 450);
+        if dt < Duration::from_millis(span as u64) {
+            return false;
+        }
+        let grow = dt <= Duration::from_millis((4 * span) as u64)
+            && self.bytes as u128 * (rtt as u128) * 2 >= dt.as_millis() * credit as u128;
+        self.start = Some(now);
+        self.bytes = 0;
+        grow
+    }
+}
+
+struct Ramp {
+    rtt: AtomicUsize,
+    credit: AtomicUsize, // zero when normal automatic window control has taken over
+    grow: Notify,
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
         self.finish_first();
+        stats::ACTIVE.fetch_sub(1, Ordering::Relaxed);
         let mut a = self.0.admission.lock().unwrap();
         a.active -= 1;
         self.0.available.notify_waiters();
         if a.active == 0 {
+            for tick in &self.0.bulk_tick {
+                tick.store(0, Ordering::Relaxed);
+            }
             a.idle_since = Instant::now();
             self.0.changed.notify_one();
         }
@@ -112,12 +172,23 @@ impl Permit {
         self.0.progress.check()
     }
 
-    // Per POST, so many tiny responses do not masquerade as one download.
-    fn account(&self, n: usize) {
-        let old = self.1.fetch_add(n, Ordering::Relaxed);
+    // Count each POST and direction separately. A hundred small responses
+    // never qualify one stream as bulk. No timers are scheduled per stream.
+    fn account(&self, n: usize, dir: usize) {
+        const BULK: usize = 64 * 1024;
+        let old = self.1[dir].fetch_add(n, Ordering::Relaxed);
         let new = old.wrapping_add(n);
-        if new >= 512 * 1024 && old >> 16 != new >> 16 {
-            self.0.bulk_tick.store(self.0.tick(), Ordering::Relaxed);
+        if dir == 0 {
+            stats::TX.fetch_add(n as u64, Ordering::Relaxed);
+        } else {
+            stats::RX.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if new >= BULK && old >> 16 != new >> 16 {
+            self.0.bulk_tick[dir].store(self.0.tick(), Ordering::Relaxed);
+            if old < BULK {
+                let count = if dir == 0 { &stats::UP } else { &stats::DOWN };
+                count.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     fn finish_first(&self) {
@@ -138,7 +209,7 @@ impl Permit {
                 self.0.awaiting.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        self.account(n);
+        self.account(n, 0);
         self.0.progress.measure.notify_one();
     }
 
@@ -146,9 +217,22 @@ impl Permit {
         if n != 0 && self.2.load(Ordering::Relaxed) != 2 {
             self.finish_first();
         }
-        self.account(n);
+        self.account(n, 1);
         let p = &self.0.progress;
         let now = p.received();
+        let ramp = &self.0.ramp;
+        let credit = ramp.credit.load(Ordering::Relaxed);
+        if credit != 0 && n != 0 {
+            let rtt = ramp.rtt.load(Ordering::Relaxed).clamp(6, 300);
+            if self
+                .3
+                .lock()
+                .unwrap()
+                .filled(now, n, credit, rtt, downstream_blocked)
+            {
+                ramp.grow.notify_one();
+            }
+        }
         p.measure.notify_one();
         if let Some(lease) = self.0.lease.lock().unwrap().as_mut() {
             if downstream_blocked {
@@ -185,6 +269,7 @@ impl State {
             ));
         }
         a.active += 1;
+        stats::ACTIVE.fetch_add(1, Ordering::Relaxed);
         a.requests += 1;
         if a.active == 1 {
             self.changed.notify_one();
@@ -192,7 +277,12 @@ impl State {
         self.progress.measure.notify_one();
         Ok((
             sender,
-            Permit(self.clone(), AtomicUsize::new(0), Default::default()),
+            Permit(
+                self.clone(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            ),
         ))
     }
 
@@ -234,7 +324,7 @@ impl State {
                     }
                     None
                 } else {
-                    let age = self.progress.start + MAX_AGE;
+                    let age = self.progress.start + a.rotation.1;
                     Some(if a.active == 0 {
                         age.min(a.idle_since + a.idle_limit())
                     } else {
@@ -254,6 +344,15 @@ impl State {
 
     fn tick(&self) -> usize {
         (self.progress.start.elapsed().as_millis() as usize).wrapping_add(1)
+    }
+
+    fn bulk_mask(&self) -> u8 {
+        let now = self.tick();
+        let busy = |dir: usize| {
+            let at = self.bulk_tick[dir].load(Ordering::Relaxed);
+            u8::from(at != 0 && now.wrapping_sub(at) < 750)
+        };
+        busy(0) | (busy(1) << 1)
     }
 
     fn stalled(&self) -> bool {
@@ -300,7 +399,7 @@ impl State {
                 if self.awaiting.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
-                super::fec::stats::first_check();
+                stats::CHECK.fetch_add(1, Ordering::Relaxed);
             } else if Instant::now() < earliest {
                 if urgent {
                     continue;
@@ -335,10 +434,10 @@ impl State {
             progress.sampled(elapsed);
             last_probe = Some(Instant::now());
             // PINGs are activity-triggered, with one outstanding per TCP.
-            // Limit detection delay for an active elastic download.
+            // Sample active bulk sockets more often without probing idle sockets.
             earliest = Instant::now()
-                + if self.elastic.load(Ordering::Relaxed) {
-                    (elapsed * 3).clamp(Duration::from_millis(400), SAMPLE_INTERVAL)
+                + if self.bulk_mask() != 0 {
+                    (elapsed * 4).clamp(Duration::from_millis(700), SAMPLE_INTERVAL)
                 } else {
                     SAMPLE_INTERVAL
                 };
@@ -356,6 +455,7 @@ impl MuxConn {
         window: usize,
         fast: bool,
         hint: &Hint,
+        burst: bool,
     ) -> io::Result<Self> {
         if !valid_path(path) || (window != 0 && !(MIB..=16 * MIB).contains(&window)) {
             return Err(invalid("invalid SB-XHTTP mux profile"));
@@ -366,8 +466,10 @@ impl MuxConn {
         // A full stream must leave other streams some connection credit.
         // The 4 MiB reserve is per connection even when a stream grows.
         let initial = lease.n as u32;
+        let probe = burst && window == 0 && initial == BASE_WINDOW;
+        let stream = if probe { START_CREDIT as u32 } else { initial };
         let (sender, mut conn) = h2::client::Builder::new()
-            .initial_window_size(initial)
+            .initial_window_size(stream)
             .initial_connection_window_size(initial + BASE_WINDOW)
             .max_frame_size(FRAME)
             .max_header_list_size(HEADERS)
@@ -383,6 +485,7 @@ impl MuxConn {
             admission: Mutex::new(Admission {
                 sender: Some(sender),
                 requests: 0,
+                rotation: rotation(),
                 active: 0,
                 idle_since: Instant::now(),
                 warm: false,
@@ -393,16 +496,22 @@ impl MuxConn {
             awaiting: AtomicUsize::new(0),
             lease: Mutex::new(Some(lease)),
             progress: Progress::new(fast),
-            elastic: Default::default(),
+            ramp: Ramp {
+                rtt: AtomicUsize::new(usize::MAX),
+                credit: AtomicUsize::new(if probe { START_CREDIT } else { 0 }),
+                grow: Notify::new(),
+            },
             ping_started: AtomicUsize::new(0),
             low_ms: AtomicUsize::new(0),
-            bulk_tick: AtomicUsize::new(0),
+            bulk_tick: Default::default(),
         });
         let owner = Arc::new(Owner {
             state: state.clone(),
             uri,
         });
+        let physical = stats::Physical::opened();
         tokio::spawn(async move {
+            let _physical = physical;
             let monitor = state.monitor(ping);
             let retiring = state.retired();
             tokio::pin!(monitor, retiring);
@@ -416,9 +525,19 @@ impl MuxConn {
                         let _ = timeout(Duration::from_secs(2), &mut conn).await;
                         break;
                     }
+                    _ = state.ramp.grow.notified() => {
+                        let old = state.ramp.credit.load(Ordering::Relaxed);
+                        if old != 0 {
+                            let next = (old * 2).min(initial as usize);
+                            if conn.set_initial_window_size(next as u32).is_ok() {
+                                state.ramp.credit.store(if next == initial as usize {0} else {next},Ordering::Relaxed);
+                            }
+                        }
+                    }
                     size = updates.next() => {
                         updates.apply(size, |n| {
                             if conn.set_initial_window_size(n).is_err() { return false; }
+                            state.ramp.credit.store(0,Ordering::Relaxed);
                             conn.set_target_window_size(n + BASE_WINDOW);
                             if std::env::var_os("SB_TEST_TRACE").is_some() {
                                 eprintln!("SB-XHTTP rx window {n}");
@@ -442,10 +561,13 @@ impl MuxConn {
         a.sender.is_some() && !state.progress.expired.load(Ordering::Acquire)
     }
 
-    pub fn bulk_active(&self) -> bool {
-        let state = &self.0.state;
-        let last = state.bulk_tick.load(Ordering::Relaxed);
-        last != 0 && state.tick().wrapping_sub(last) < 900 && state.active() > 0
+    /// Bit 0 upload, bit 1 download. Count only transports with active POSTs.
+    pub fn bulk_mask(&self) -> u8 {
+        if self.active() == 0 {
+            0
+        } else {
+            self.0.state.bulk_mask()
+        }
     }
 
     pub fn active(&self) -> usize {
@@ -465,74 +587,8 @@ impl MuxConn {
         (sample >> 11, sample & 2047)
     }
 
-    pub async fn open(
-        &self,
-        vision: bool,
-        fec: bool,
-        auto: bool,
-    ) -> io::Result<(Stream, Option<http::HeaderValue>)> {
-        self.open_profile(vision, fec, auto, false)
-            .await
-            .map(|(s, c, _)| (s, c))
-    }
-
-    /// Missing acknowledgement means a v1 server. Only a full, exact echo
-    /// enables the additional authenticated control POST.
-    pub async fn open_profile(
-        &self,
-        vision: bool,
-        fec: bool,
-        auto: bool,
-        offer: bool,
-    ) -> io::Result<(Stream, Option<http::HeaderValue>, bool)> {
-        self.open_extended(vision, fec, auto, offer, false)
-            .await
-            .map(|(s, c, g, _)| (s, c, g))
-    }
-    pub async fn open_extended(
-        &self,
-        vision: bool,
-        fec: bool,
-        auto: bool,
-        offer: bool,
-        elastic: bool,
-    ) -> io::Result<(Stream, Option<http::HeaderValue>, bool, bool)> {
-        let mut req = post(self.0.uri.clone(), vision, fec, true, auto)?;
-        if elastic {
-            if !auto || fec || offer {
-                return Err(invalid("invalid elastic offer"));
-            }
-            req.headers_mut().insert(
-                super::TIMING_HEADER,
-                http::HeaderValue::from_static(super::TIMING_MODE),
-            );
-            req.headers_mut().insert(
-                super::STANDBY_HEADER,
-                http::HeaderValue::from_static(super::STANDBY_MODE),
-            );
-            req.headers_mut().insert(
-                super::ELASTIC_HEADER,
-                http::HeaderValue::from_static(super::ELASTIC_MODE),
-            );
-        }
-        if offer {
-            if !auto || !fec {
-                return Err(invalid("feedback requires adaptive FEC"));
-            }
-            req.headers_mut().insert(
-                super::GAP_HEADER,
-                http::HeaderValue::from_static(super::GAP_MODE),
-            );
-        }
-        if offer || elastic {
-            req.headers_mut().insert(
-                super::BUDGET_HEADER,
-                http::HeaderValue::from_static(super::BUDGET_MODE),
-            );
-        }
-        if elastic {
-            self.0.state.elastic.store(true, Ordering::Relaxed);
-        }
+    pub async fn open(&self, vision: bool) -> io::Result<(Stream, Option<http::HeaderValue>)> {
+        let req = post(self.0.uri.clone(), vision, true)?;
         let limit = self.0.state.header_limit();
         // A saturated pool is healthy. Never retire it for a local wait.
         let (sender, permit) = timeout(limit, self.0.state.admit()).await.map_err(|_| {
@@ -549,57 +605,50 @@ impl MuxConn {
                 io::Error::other(e)
             })?;
             drop(ready);
-            let response = reply.await.map_err(io::Error::other)?;
+            // A target cancellation / RST_STREAM is scoped to this POST.
+            // Only a real connection failure can make siblings drain.
+            let response = reply.await.map_err(|e| {
+                if e.is_reset() {
+                    stats::RESET.fetch_add(1, Ordering::Relaxed);
+                } else if e.is_go_away() || e.is_io() {
+                    self.retire();
+                }
+                io::Error::other(e)
+            })?;
             let header_ms = issued.elapsed().as_millis().clamp(1, 60_000) as usize;
             Ok::<_, io::Error>((response, tx, header_ms))
         };
         let (r, tx, header_ms) = timeout(limit, heads).await.map_err(|_| {
             self.retire();
-            super::fec::stats::retired_headers();
+            stats::TIMEOUT.fetch_add(1, Ordering::Relaxed);
             io::Error::new(io::ErrorKind::TimedOut, "SB-XMUX header deadline")
         })??;
-        let cert = response_profile(&r, vision, fec, true, auto)?;
+        let cert = response_profile(&r, vision, true)?;
+        self.0
+            .state
+            .ramp
+            .rtt
+            .fetch_min(header_ms, Ordering::Relaxed);
         self.0.state.progress.received();
-        let r_gap = r.headers().contains_key(super::GAP_HEADER);
-        if (r_gap && !offer) || !super::matches_gap(r.headers(), r_gap) {
-            return Err(invalid("unexpected feedback capability"));
-        }
-        let accepted = r.headers().contains_key(super::ELASTIC_HEADER);
-        if (accepted && !elastic) || !super::matches_elastic(r.headers(), accepted) {
-            return Err(invalid("unexpected elastic capability"));
-        }
-        let coordinated = r.headers().contains_key(super::BUDGET_HEADER);
-        if (coordinated && !(accepted || r_gap)) || !super::matches_budget(r.headers(), coordinated)
+        stats::POSTS.fetch_add(1, Ordering::Relaxed);
         {
-            return Err(invalid("unexpected delivery feedback capability"));
-        }
-        let standby = r.headers().contains_key(super::STANDBY_HEADER);
-        if (standby && !accepted) || !super::matches_standby(r.headers(), standby) {
-            return Err(invalid("unexpected standby capability"));
-        }
-        let timed = r.headers().contains_key(super::TIMING_HEADER);
-        if (timed && !(elastic && accepted && coordinated))
-            || !super::matches_timing(r.headers(), timed)
-        {
-            return Err(invalid("unexpected timing capability"));
+            let mut admission = self.0.state.admission.lock().unwrap();
+            if admission.warm {
+                stats::REUSED.fetch_add(1, Ordering::Relaxed);
+            }
+            admission.warm = true;
         }
         let mut stream = Stream::new(r.into_body(), tx, self.0.state.progress.fast);
         stream.header_ms = header_ms;
-        stream.timed = timed;
-        stream.coordinated = coordinated;
-        stream.standby = standby;
-        if stream.standby {
-            self.0.state.admission.lock().unwrap().warm = true;
-        }
         stream.pooled = Some(permit);
-        Ok((stream, cert, r_gap, accepted))
+        Ok((stream, cert))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AUTO_HEADER, AUTO_MODE, FEC_HEADER, FEC_MODE, MUX_HEADER, MUX_MODE};
+    use crate::{MUX_HEADER, MUX_MODE};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::sync::mpsc;
 
@@ -623,7 +672,7 @@ mod tests {
                 }
             }
         });
-        let conn = MuxConn::new(client, "example.org", "/m", window, true, hint)
+        let conn = MuxConn::new(client, "example.org", "/m", window, true, hint, false)
             .await
             .unwrap();
         (conn, rx)
@@ -633,17 +682,15 @@ mod tests {
         let (req, mut reply) = rx.recv().await.unwrap();
         assert!(crate::matches_mux(req.headers(), true));
         let mut resp = crate::response();
-        for name in [MUX_HEADER, FEC_HEADER, AUTO_HEADER] {
-            if let Some(v) = req.headers().get(name) {
-                resp.headers_mut().insert(name, v.clone());
-            }
-        }
+        assert!(!crate::has_retired_headers(req.headers()));
+        resp.headers_mut()
+            .insert(MUX_HEADER, MUX_MODE.parse().unwrap());
         let tx = reply.send_response(resp, false).unwrap();
         Stream::new(req.into_body(), tx, true)
     }
 
     async fn open(conn: &MuxConn, rx: &mut mpsc::UnboundedReceiver<Request>) -> (Stream, Stream) {
-        let (request, remote) = tokio::join!(conn.open(false, false, false), accept(rx));
+        let (request, remote) = tokio::join!(conn.open(false), accept(rx));
         (request.unwrap().0, remote)
     }
 
@@ -690,11 +737,9 @@ mod tests {
             let hint = Hint::default();
             hint.remember(8 * MIB, Instant::now(), crate::window::generation());
             let (conn, mut rx) = pair(&hint, 0).await;
-            let (a, b, mut peers) = tokio::join!(
-                conn.open(false, false, false),
-                conn.open(false, true, true),
-                async { [accept(&mut rx).await, accept(&mut rx).await] },
-            );
+            let (a, b, mut peers) = tokio::join!(conn.open(false), conn.open(false), async {
+                [accept(&mut rx).await, accept(&mut rx).await]
+            },);
             let a = a.unwrap().0;
             let mut b = b.unwrap().0;
             let i = peers
@@ -708,7 +753,7 @@ mod tests {
             assert_eq!(conn.active(), 1);
             conn.retire();
             assert!(!conn.reusable());
-            assert!(conn.open(false, false, false).await.is_err());
+            assert!(conn.open(false).await.is_err());
             drop(conn);
             let mut bytes = [0; 2];
             b.write_all(b"up").await.unwrap();
@@ -736,7 +781,7 @@ mod tests {
             let (a, mut peer) = open(&conn, &mut rx).await;
             // Fill the entire per-stream window, then leave it unread.
             peer.write_all(&vec![3; MIB]).await.unwrap();
-            let mut cancelled = Box::pin(conn.open(false, false, false));
+            let mut cancelled = Box::pin(conn.open(false));
             let pending = tokio::select! {
                 req = rx.recv() => req.unwrap(),
                 _ = &mut cancelled => panic!("no response yet"),
@@ -761,71 +806,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mux_and_auto_require_unique_response_acknowledgements() {
-        timeout(Duration::from_secs(3), async {
-            let (conn, mut rx) = pair(&Hint::default(), 0).await;
-            // An XMUX-only server cannot accept even the first (uncoded)
-            // auto request. Never wait until the first slowdown to find out.
-            let (plain, ()) = tokio::join!(conn.open(false, false, true), async {
-                let (req, mut reply) = rx.recv().await.unwrap();
-                assert_eq!(req.headers()[AUTO_HEADER], AUTO_MODE);
-                assert!(!req.headers().contains_key(FEC_HEADER));
-                let mut resp = crate::response();
-                resp.headers_mut()
-                    .insert(MUX_HEADER, MUX_MODE.parse().unwrap());
-                reply.send_response(resp, true).unwrap();
+    async fn mux_requires_unique_ack_and_rejects_retired_framing() {
+        let (conn, mut rx) = pair(&Hint::default(), 0).await;
+        for mode in 0..3 {
+            let (out, ()) = tokio::join!(conn.open(false), async {
+                let (_req, mut reply) = rx.recv().await.unwrap();
+                let mut res = crate::response();
+                let h = res.headers_mut();
+                if mode != 0 {
+                    h.insert(MUX_HEADER, MUX_MODE.parse().unwrap());
+                }
+                if mode == 1 {
+                    h.append(MUX_HEADER, MUX_MODE.parse().unwrap());
+                }
+                if mode == 2 {
+                    h.insert("x-sbxhttp-elastic", "xor-v1".parse().unwrap());
+                }
+                reply.send_response(res, true).unwrap();
             });
-            assert!(plain.is_err());
-            for mode in 0..4 {
-                let (out, ()) = tokio::join!(conn.open(false, true, true), async {
-                    let (req, mut reply) = rx.recv().await.unwrap();
-                    for (name, value) in [
-                        (MUX_HEADER, MUX_MODE),
-                        (FEC_HEADER, FEC_MODE),
-                        (AUTO_HEADER, AUTO_MODE),
-                    ] {
-                        assert_eq!(req.headers()[name], value);
-                    }
-                    let mut resp = crate::response();
-                    let h = resp.headers_mut();
-                    h.insert(FEC_HEADER, FEC_MODE.parse().unwrap());
-                    if mode != 0 {
-                        h.insert(MUX_HEADER, MUX_MODE.parse().unwrap());
-                    }
-                    if mode != 1 {
-                        h.insert(AUTO_HEADER, AUTO_MODE.parse().unwrap());
-                    }
-                    if mode == 2 {
-                        h.append(MUX_HEADER, MUX_MODE.parse().unwrap());
-                    }
-                    if mode == 3 {
-                        h.append(AUTO_HEADER, AUTO_MODE.parse().unwrap());
-                    }
-                    reply.send_response(resp, true).unwrap();
-                });
-                assert!(out.is_err());
-                assert_eq!(conn.active(), 0);
-            }
+            assert!(out.is_err());
+            assert_eq!(conn.active(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_reset_before_headers_preserves_other_streams_and_reuse() {
+        timeout(Duration::from_secs(4), async {
+            let (conn, mut rx) = pair(&Hint::default(), MIB).await;
+            let (mut live, mut peer) = open(&conn, &mut rx).await;
+            let (out, ()) = tokio::join!(conn.open(false), async {
+                let (_req, mut send) = rx.recv().await.unwrap();
+                send.send_reset(h2::Reason::CANCEL);
+            });
+            assert!(out.is_err() && conn.reusable());
+            peer.write_all(b"Z").await.unwrap();
+            assert_eq!(live.read_u8().await.unwrap(), b'Z');
+            let _more = open(&conn, &mut rx).await;
+            assert_eq!(conn.active(), 2);
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn burst_uses_per_post_delivery_and_ignores_read_stalls() {
+        let t = Instant::now();
+        let mut f = Flight::default();
+        for (ms, n, blocked, grow) in [
+            (0, 128000, false, false),
+            (80, 32000, false, false),
+            (160, 90000, false, true),
+            (240, 95000, true, false),
+            (320, 120000, false, false),
+            (820, 900000, false, false),
+        ] {
+            assert_eq!(
+                f.filled(t + Duration::from_millis(ms), n, START_CREDIT, 40, blocked),
+                grow
+            );
+        }
+        assert!(!f.filled(
+            t + Duration::from_millis(900),
+            200000,
+            2 * START_CREDIT,
+            40,
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn small_transfers_do_not_sum_into_a_bulk_signal() {
+        let (conn, _rx) = pair(&Hint::default(), MIB).await;
+        let (_, a) = conn.0.state.begin().unwrap();
+        let (_, b) = conn.0.state.begin().unwrap();
+        a.sent(40_000);
+        b.sent(40_000);
+        a.received(40_000, false);
+        assert_eq!(conn.bulk_mask(), 0);
+        a.sent(40_000);
+        assert_eq!(conn.bulk_mask(), 1);
+        b.received(300_000, false);
+        assert_eq!(conn.bulk_mask(), 3);
+        drop((a, b));
+        assert_eq!(conn.bulk_mask(), 0);
     }
 
     #[tokio::test]
     async fn idle_and_request_limits_stop_admission_only() {
         timeout(Duration::from_secs(4), async {
             let (conn, mut rx) = pair(&Hint::default(), 0).await;
-            conn.0.state.admission.lock().unwrap().requests = MAX_REQUESTS - 1;
+            {
+                let mut a = conn.0.state.admission.lock().unwrap();
+                a.requests = a.rotation.0 - 1;
+            }
             let (mut a, mut server) = open(&conn, &mut rx).await;
             assert!(!conn.reusable());
-            assert!(conn.open(false, false, false).await.is_err());
+            assert!(conn.open(false).await.is_err());
             server.write_all(b"q").await.unwrap();
             assert_eq!(a.read_u8().await.unwrap(), b'q');
             drop((a, server));
             assert!(rx.recv().await.is_none());
             let (conn, mut rx) = pair(&Hint::default(), MIB).await;
             drop(open(&conn, &mut rx).await);
-            conn.0.state.admission.lock().unwrap().idle_since = Instant::now() - IDLE;
+            {
+                let mut a = conn.0.state.admission.lock().unwrap();
+                a.warm = false;
+                a.idle_since = Instant::now() - IDLE;
+            }
             conn.0.state.changed.notify_one();
             assert!(rx.recv().await.is_none());
             assert!(!conn.reusable());
@@ -852,12 +939,20 @@ mod tests {
             // Hold the peer without reading the preface. It cannot reply to
             // the active probe until the client cancels the request.
             let (client, _peer) = duplex(65536);
-            let conn = MuxConn::new(client, "example.org", "/", MIB, true, &Hint::default())
-                .await
-                .unwrap();
+            let conn = MuxConn::new(
+                client,
+                "example.org",
+                "/",
+                MIB,
+                true,
+                &Hint::default(),
+                false,
+            )
+            .await
+            .unwrap();
             assert_eq!(conn.sample(), (0, 0));
             assert!(!conn.stalled());
-            let mut pending = Box::pin(conn.open(false, false, false));
+            let mut pending = Box::pin(conn.open(false));
             tokio::select! {
                 _ = &mut pending => panic!("the peer returned no headers"),
                 _ = async {
@@ -911,7 +1006,7 @@ mod tests {
         assert_eq!(conn.0.state.header_limit(), super::super::DIAL);
         let (mut client, mut remote) = open(&conn, &mut rx).await;
         assert!(conn.0.state.header_limit() <= Duration::from_millis(4200));
-        let (result, held) = tokio::join!(conn.open(false, false, false), rx.recv());
+        let (result, held) = tokio::join!(conn.open(false), rx.recv());
         assert!(held.is_some());
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
         assert!(!conn.reusable());

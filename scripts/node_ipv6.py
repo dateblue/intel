@@ -90,7 +90,7 @@ def run(exe, listen):
                 server['tls']['reality'].update(private_key=kp['PrivateKey'],handshake=dict(server=lb.H,server_port=cover))
                 node['tls']['reality'].update(public_key=kp['PublicKey'])
                 for side in (node,server):
-                    side['transport'].update(fec='auto',vision_inner_tls=True)
+                    side['transport'].update(xmux=True,vision_inner_tls=True)
                 server['users'][0]['flow']=node['flow']='xtls-rprx-vision'
             else:
                 server['users'][0]['password']=node['password']=secrets.token_hex(16)
@@ -135,7 +135,7 @@ def run(exe, listen):
             peer=next(p['family'] for p in view['peers'] if p['node']==tag)
             assert peer==('IPv6' if ':' in listen else 'IPv4'), (tag,peer)
             print('PASS',tag,peer,'transport, dual-stack, IPv6-only and IPv4-only targets',flush=True)
-        assert view['fec']['live_opened']>=3
+        assert view['xmux']['posts']>=3
         if listen==lb.H and '--recover' in sys.argv[2:]:
             for s in srv['inbounds']:
                 s['listen']='::1'

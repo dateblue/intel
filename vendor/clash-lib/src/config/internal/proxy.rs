@@ -397,8 +397,6 @@ pub struct GrpcOpt {
 pub struct XhttpOpt {
     pub direct_window: Option<usize>,
     pub fast: Option<bool>,
-    pub fec: Option<bool>,
-    pub fec_auto: Option<bool>,
     pub xmux: Option<bool>,
     pub path: Option<String>,
     pub host: Option<String>,
@@ -498,6 +496,8 @@ pub struct OutboundVmess {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SbCdnOpt {
+    #[serde(default)]
+    pub xmux: bool,
     pub path: String,
     pub protocol: String,
     pub encryption: String,
