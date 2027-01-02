@@ -143,6 +143,17 @@
         line('p','复用边缘连接',c.reused+' 次')
         line('p','下载 / 上传',bytes(c.rx)+' / '+bytes(c.tx))
         line('small','客户端到 CDN 边缘的连接。每条会话单独认证，流量按本端会话统计。')
+        if (Number.isSafeInteger(c.stripe_dual) && (c.stripe_up_1 || c.stripe_down_1 || c.stripe_failed)) {
+          line('h3','CDN · 单流分片')
+          line('p','第二路 / 第三路接入',c.stripe_dual+' / '+c.stripe_triple)
+          for (let i=1;i<=3;i++) {
+            const down = c['stripe_down_'+i], up = c['stripe_up_'+i]
+            if (down || up) line('p','第 '+i+' 路下载 / 上传',bytes(down)+' / '+bytes(up))
+          }
+          line('p','辅路异常 / 本端缩路',c.stripe_failed+' / '+c.stripe_narrow)
+          line('p','本端补发',bytes(c.stripe_rescue_bytes))
+          line('small','本进程累计，按会话接入顺序统计。下载只计首次收到的分片。请看第二、三路字节是否增长，接入次数不能代表实际提速。')
+        }
       }
       if (m && Number.isSafeInteger(m.posts)) {
         line('h3','XMUX · 本进程累计')

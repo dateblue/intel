@@ -43,3 +43,27 @@ fn cdn_requires_verified_tls_and_enc(){
     r["outbounds"][0]["flow"]=json!("xtls-rprx-vision");
     assert!(translate(&r,None,true).is_err());
 }
+
+#[test]
+fn cdn_edge_list_is_explicit_and_canonical() {
+    let mut cfg = config();
+    cfg["outbounds"][0]["transport"]["xmux"] = json!(true);
+    for bad in [
+        json!(["192.0.2.1"]),
+        json!(["192.0.2.1","::ffff:192.0.2.1"]),
+        json!(["192.0.2.1:443","192.0.2.2"]),
+        json!(["example.net","192.0.2.2"]),
+        json!(["192.0.2.1","0.0.0.0"]),
+        json!(["192.0.2.1","ff02::1"]),
+        json!(["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4"]),
+        Value::Null,
+    ] {
+        cfg["outbounds"][0]["transport"]["cdn_ips"] = bad;
+        assert!(translate(&cfg,None,true).is_err());
+    }
+    cfg["outbounds"][0]["transport"]["cdn_ips"] = json!(["192.0.2.1","2001:db8::1","192.0.2.2"]);
+    let plan = translate(&cfg,None,false).unwrap();
+    assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],json!(["2001:db8::1","192.0.2.1","192.0.2.2"]));
+    cfg["outbounds"][0]["transport"]["xmux"] = json!(false);
+    assert!(translate(&cfg,None,true).is_err());
+}

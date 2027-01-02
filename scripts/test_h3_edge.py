@@ -13,7 +13,9 @@ import loopback as lb
 
 
 @contextlib.contextmanager
-def edge(port):
+def edge(port, bind=lb.H, edge_port=None, limit=None):
+    import ipaddress
+    assert ipaddress.ip_address(bind).is_loopback
     import httpx
     from aioquic.asyncio import serve, QuicConnectionProtocol
     from aioquic.h3.connection import H3_ALPN, H3Connection
@@ -21,7 +23,7 @@ def edge(port):
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.events import ProtocolNegotiated, StreamReset, StopSendingReceived, ConnectionTerminated
 
-    target = SimpleNamespace(port=lb.port(udp=True), accepted=[])
+    target = SimpleNamespace(port=edge_port or lb.port(udp=True), accepted=[], sent=0)
     started = Future()
 
     class Protocol(QuicConnectionProtocol):
@@ -48,6 +50,9 @@ def edge(port):
                 if isinstance(item, HeadersReceived):
                     self.data[item.stream_id] = (dict(item.headers),bytearray())
                 elif isinstance(item, DataReceived):
+                    # A cancelled upload can have queued DATA after reset.
+                    if item.stream_id not in self.data:
+                        continue
                     self.data[item.stream_id][1].extend(item.data)
                 else:
                     continue
@@ -77,6 +82,9 @@ def edge(port):
                     self.h3.send_headers(idx,out)
                     self.transmit()
                     async for chunk in res.aiter_raw():
+                        if limit:
+                            await asyncio.sleep(len(chunk)/limit)
+                        target.sent += len(chunk)
                         self.h3.send_data(idx,chunk,end_stream=False)
                         self.transmit()
                     self.h3.send_data(idx,b"",end_stream=True)
@@ -95,7 +103,7 @@ def edge(port):
         async with httpx.AsyncClient(http2=True,verify=tls,trust_env=False,timeout=18) as client:
             Protocol.client = client
             Protocol.tls = tls
-            api = await serve(lb.H,target.port,configuration=cfg,create_protocol=Protocol)
+            api = await serve(bind,target.port,configuration=cfg,create_protocol=Protocol)
             stop = asyncio.Event()
             started.set_result((asyncio.get_running_loop(),stop))
             try:

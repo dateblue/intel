@@ -10,7 +10,7 @@ use std::{
 
 use quinn::{
     AsyncUdpSocket, UdpPoller,
-    udp::{EcnCodepoint, RecvMeta, Transmit},
+    udp::{RecvMeta, Transmit},
 };
 
 use super::sender::{Queued, Sender};
@@ -19,14 +19,13 @@ super::crypto::deferred_crypto!(quinn_proto, &ConnectionId);
 
 struct Meta {
     destination: SocketAddr,
-    ecn: Option<EcnCodepoint>,
     src_ip: Option<IpAddr>,
 }
 
 fn transmit(queued: &Queued<Meta>) -> Transmit<'_> {
     Transmit {
         destination: queued.meta.destination,
-        ecn: queued.meta.ecn,
+        ecn: None,
         contents: &queued.contents,
         segment_size: queued.segment_size,
         src_ip: queued.meta.src_ip,
@@ -39,6 +38,7 @@ fn transmit(queued: &Queued<Meta>) -> Transmit<'_> {
 pub struct OffloadSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     sender: Sender<Meta>,
+    wildcard: bool,
 }
 
 impl OffloadSocket {
@@ -58,7 +58,8 @@ impl OffloadSocket {
                 }
             }
         })?;
-        Ok(Self { inner, sender })
+        let wildcard = inner.local_addr()?.ip().is_unspecified();
+        Ok(Self { inner, sender, wildcard })
     }
 }
 
@@ -100,8 +101,10 @@ impl AsyncUdpSocket for OffloadSocket {
             transmit.segment_size,
             Meta {
                 destination: transmit.destination,
-                ecn: transmit.ecn,
-                src_ip: transmit.src_ip,
+                // A temporary source may be removed between receive and send.
+                // Let the kernel select it again on wildcard client sockets.
+                // Explicit source/interface bindings and marks stay in effect.
+                src_ip: if self.wildcard { None } else { transmit.src_ip },
             },
         )
     }

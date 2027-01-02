@@ -204,6 +204,28 @@ impl Pool {
         Self { h3: true, ..Self::default() }
     }
 
+    // Read only groups for this route, mark, NIC and network generation.
+    // An idle warm carrier wins over a fresh dial. When every carrier has
+    // a bulk transfer, prefer another edge for the next primary session.
+    pub(super) fn edge_rank(&self, sess: &Session, addr: SocketAddr, stamp: u64)
+        -> (u8, usize, usize)
+    {
+        let scope = scope_for(sess, addr, stamp);
+        let now = Instant::now();
+        let groups = self.groups.lock().unwrap();
+        groups.iter().filter(|g| g.scope == scope).map(|g| {
+            let (load, cost) = g.load(now);
+            let rank = match load.health {
+                Health::Warm if load.bulk == 0 || load.active == 0 => 0,
+                Health::Opening | Health::Cold => 1,
+                Health::Warm => 2,
+                Health::Delayed => 3,
+                Health::Stalled => 4,
+            };
+            (rank, load.active, cost.unwrap_or(usize::MAX))
+        }).min().unwrap_or((1, 0, usize::MAX))
+    }
+
     pub(super) fn cold_edge_load(&self, sess: &Session, addr: SocketAddr, stamp: u64) -> usize {
         let scope = scope_for(sess, addr, stamp);
         let groups = self.groups.lock().unwrap();
@@ -587,6 +609,7 @@ impl Pool {
         stamp: u64,
         udp: bool,
         client: &sb_cdn::Client,
+        striped: bool,
         tag: &str,
         connect: F,
     ) -> anyhow::Result<(sb_cdn::Pending, Vec<String>, Option<Lease>)>
@@ -623,7 +646,7 @@ impl Pool {
                 anyhow::bail!("CDN pool transport mismatch")
             };
             let start = Instant::now();
-            let open = client.start_link(wire, !udp);
+            let open = client.start_mode(wire, !udp, striped);
             let result = if reused {
                 match tokio::time::timeout(Duration::from_secs(3), open).await {
                     Ok(r) => r,

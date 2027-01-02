@@ -9,13 +9,12 @@ use quinn_proto::congestion::{Bbr, BbrConfig, Controller, ControllerFactory};
 pub struct DynCongestion;
 
 impl ControllerFactory for DynCongestion {
-    fn build(
-        self: Arc<Self>,
-        _now: Instant,
-        current_mtu: u16,
-    ) -> Box<dyn Controller> {
+    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         let bbr = Bbr::new(Arc::new(BbrConfig::default()), current_mtu);
-        Box::new(DynController(Arc::new(RwLock::new(Box::new(bbr)))))
+        Box::new(DynController(Arc::new(RwLock::new(State {
+            cc: Box::new(bbr),
+            startup: Some(Default::default()),
+        }))))
     }
 }
 
@@ -179,31 +178,70 @@ impl Controller for Brutal {
     }
 }
 
-pub struct DynController(Arc<RwLock<Box<dyn Controller>>>);
+// A receiver can emit thousands of small ACK/control packets before its
+// first upload. Do not count those ACK rounds towards a full-bandwidth
+// plateau. Preserve Quinn's RTT and bandwidth samples and its loss response.
+#[derive(Default)]
+struct Startup {
+    last_data: Option<Instant>,
+    burst: u64,
+}
+
+impl Startup {
+    fn sending_data(&mut self, now: Instant, bytes: u64) -> bool {
+        if bytes < 512 {
+            return false;
+        }
+        if self
+            .last_data
+            .is_none_or(|t| now.saturating_duration_since(t).as_millis() > 250)
+        {
+            self.burst = 0;
+        }
+        self.last_data = Some(now);
+        self.burst = self.burst.saturating_add(bytes);
+        self.burst >= 8 * 1024
+    }
+}
+
+struct State {
+    cc: Box<dyn Controller>,
+    startup: Option<Startup>,
+}
+
+pub struct DynController(Arc<RwLock<State>>);
 impl DynController {
     pub fn set_controller(&self, controller: Box<dyn Controller>) {
-        *self.0.write().unwrap() = controller;
+        *self.0.write().unwrap() = State {
+            cc: controller,
+            startup: None,
+        };
     }
 }
 
 impl Controller for DynController {
     fn initial_window(&self) -> u64 {
-        self.0.read().unwrap().initial_window()
+        self.0.read().unwrap().cc.initial_window()
     }
 
     fn window(&self) -> u64 {
-        self.0.read().unwrap().window()
+        self.0.read().unwrap().cc.window()
     }
 
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        self.0
-            .write()
-            .unwrap()
-            .on_sent(now, bytes, last_packet_number)
+        let mut state = self.0.write().unwrap();
+        if state
+            .startup
+            .as_mut()
+            .is_some_and(|s| s.sending_data(now, bytes))
+        {
+            state.startup = None;
+        }
+        state.cc.on_sent(now, bytes, last_packet_number)
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.0.write().unwrap().on_mtu_update(new_mtu)
+        self.0.write().unwrap().cc.on_mtu_update(new_mtu)
     }
 
     fn on_end_acks(
@@ -213,12 +251,14 @@ impl Controller for DynController {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
-        self.0.write().unwrap().on_end_acks(
-            now,
-            in_flight,
-            app_limited,
-            largest_packet_num_acked,
-        )
+        let mut state = self.0.write().unwrap();
+        if state.startup.is_some() && in_flight >= state.cc.window() / 2 {
+            state.startup = None;
+        }
+        let limited = app_limited || state.startup.is_some();
+        state
+            .cc
+            .on_end_acks(now, in_flight, limited, largest_packet_num_acked)
     }
 
     fn on_congestion_event(
@@ -228,12 +268,11 @@ impl Controller for DynController {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        self.0.write().unwrap().on_congestion_event(
-            now,
-            sent,
-            is_persistent_congestion,
-            lost_bytes,
-        )
+        let mut state = self.0.write().unwrap();
+        state.startup = None;
+        state
+            .cc
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes)
     }
 
     fn on_ack(
@@ -247,6 +286,7 @@ impl Controller for DynController {
         self.0
             .write()
             .unwrap()
+            .cc
             .on_ack(now, sent, bytes, app_limited, rtt)
     }
 
@@ -256,5 +296,33 @@ impl Controller for DynController {
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_reverse_traffic_is_not_an_upload_plateau() {
+        let mut startup = Startup::default();
+        let now = Instant::now();
+        for _ in 0..4000 {
+            assert!(!startup.sending_data(now, 79));
+        }
+        assert!(!startup.sending_data(now, 6000));
+        let later = now + std::time::Duration::from_secs(1);
+        assert!(!startup.sending_data(later, 4000));
+        assert!(startup.sending_data(later, 4800));
+    }
+
+    #[test]
+    fn switching_to_brutal_disables_startup_guard() {
+        let cc = Arc::new(DynCongestion).build(Instant::now(), 1200);
+        let dyn_cc = cc.into_any().downcast::<DynController>().ok().unwrap();
+        assert!(dyn_cc.0.read().unwrap().startup.is_some());
+        dyn_cc.set_controller(Box::new(Brutal::new(100_000)));
+        assert!(dyn_cc.0.read().unwrap().startup.is_none());
+        assert_eq!(dyn_cc.window(), 10240);
     }
 }

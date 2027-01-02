@@ -1,5 +1,7 @@
 # SB-XHTTP ENC + CDN
 
+**2.8.0 多 IP 用户请先看 [分片配置和升级顺序](R2.8.0.md)。** 默认单 IP 和旧版协商沿用下文说明。指定 `transport.cdn_ips` 后，边缘须透传 `x-sbxhttp-stripe`、`x-sbxhttp-cdn-fin` 以及原协议所需的头。通过 SBX4 协商的每条路各有一个下载 GET 和对应的上传 POST，共用同一目标 TCP 会话。
+
 从 2.7.9-fix2 起，CDN H2 下载按流、H3 下载按连接自动调整接收窗口。回源 H2 调整连接总额度，每个上传 POST 仍有独立的长度限制。见[窗口与混合流量测试](R2.7.9-fix2.md)。
 
 既有 CDN 节点保留原域名、密钥、UUID、路径和端口。升级两端后，在对应的 `transport` 增加 `"xmux": true` 即可。模板已开启。每个业务有独立的 GET、编号 POST、会话 ID 和认证。H2 和 H3 各用自己的连接池。CDN 边缘至源站仍为 H2，由服务商调度回源连接。

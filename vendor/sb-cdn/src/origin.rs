@@ -158,6 +158,7 @@ impl Drop for Registration<'_> {
     }
 }
 pub struct Origin {
+    pairs: stripe::Registry,
     upload_budget: sb_h2::Hint,
     scope: u64,
     xmux: bool,
@@ -215,6 +216,7 @@ impl Origin {
         .with_single_cert(certs, sk)?;
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Self {
+            pairs: Default::default(),
             scope: sb_h2::link::listener_id(),
             upload_budget: sb_h2::Hint::default(),
             xmux: false,
@@ -449,8 +451,9 @@ impl Origin {
         let reply = reply.body(())?;
         let mut tx = res.send_response(reply, false)?;
         // The prefix survives proxies which strip response extension headers.
-        let link = (self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
-        let prefix = if link.as_ref().is_some_and(|l| l.negotiated()) {
+        let striped = self.xmux && negotiated && field(req.headers(), STRIPE, VERSION);
+        let link = (!striped && self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
+        let prefix = if striped { STRIPE_PREAMBLE } else if link.as_ref().is_some_and(|l| l.negotiated()) {
             REPAIR_PREAMBLE
         } else if link.is_some() {
             LINK_PREAMBLE
@@ -463,7 +466,11 @@ impl Origin {
         let dispatch = async {
             let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
             let (plain, inner) = duplex(BUFFER);
-            tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
+            if striped {
+                tokio::try_join!(keys.pump(wire, inner),self.pairs.serve(plain,|io|relay(io,None)))?;
+            } else {
+                tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
+            }
             Ok::<_, anyhow::Error>(())
         };
         let response = async {

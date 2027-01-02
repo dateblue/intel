@@ -1,6 +1,10 @@
 //! SB-XHTTP's optional split HTTP transport. The direct path is independent.
 mod enc;
 mod client;
+mod stripe;
+pub use stripe::OpenLane;
+const STRIPE: &str = "x-sbxhttp-stripe";
+const STRIPE_PREAMBLE: &[u8;4]=b"SBX4";
 #[cfg(target_os="linux")]
 pub mod origin;
 pub use client::{Carrier,Client,Pending,Tunnel, snapshot};

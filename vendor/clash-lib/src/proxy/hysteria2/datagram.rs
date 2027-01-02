@@ -49,7 +49,13 @@ pub async fn new_datagram(
 
     tokio::spawn(async move {
         let mut next_pkt_id: u16 = 0;
-        while let Some(next_send) = send_rx.recv().await {
+        // Retire idle UDP mappings on peer shutdown as well. Waiting only
+        // for the next local datagram can strand a session after a restart.
+        loop {
+            let next_send = tokio::select! {
+                _ = conn.conn.closed() => break,
+                next = send_rx.recv() => match next { Some(p) => p, None => break },
+            };
             let pkt_id = next_pkt_id;
             next_pkt_id = next_pkt_id.wrapping_add(1);
             if let Err(e) = conn.send_packet(

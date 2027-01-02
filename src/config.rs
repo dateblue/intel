@@ -180,7 +180,20 @@ fn proxy(v: &J) -> Result<J> {
             only(t,"enabled server_name alpn insecure certificate_path")?;
             let tr=&v["transport"];
             let mux = mux_enabled(v)?;
-            only(tr,"type mode path cdn_protocol xmux")?;
+            only(tr,"type mode path cdn_protocol xmux cdn_ips")?;
+            let mut peers=Vec::new();
+            if let Some(raw)=tr.get("cdn_ips") {
+                let list=raw.as_array().context("cdn_ips requires an array of 2 or 3 IP addresses")?;
+                ensure!(mux && (2..=3).contains(&list.len()),"cdn_ips requires xmux=true and two or three distinct IPs");
+                for item in list {
+                    let ip=item.as_str().context("invalid cdn_ips entry")?
+                        .parse::<std::net::IpAddr>().context("cdn_ips entries must be IP literals without ports")?.to_canonical();
+                    ensure!(!ip.is_unspecified() && !ip.is_multicast() && !peers.contains(&ip),
+                        "cdn_ips requires distinct unicast addresses");
+                    peers.push(ip);
+                }
+                peers.sort_by_key(|ip|ip.is_ipv4());
+            }
             ensure!(tr["type"]=="sbxhttp" && (v["flow"].is_null() || v["flow"]==""),
                 "ENC CDN requires SB-XHTTP, empty flow and standard TLS");
             let path=string(tr,"path")?;
@@ -201,7 +214,7 @@ fn proxy(v: &J) -> Result<J> {
             out["servername"]=json!(sni);
             out["uuid"]=json!(uuid(v)?.to_string());
             out["udp"]=json!(true);
-            out["sb-cdn"]=json!({"path":path,"protocol":protocol,"encryption":enc,"ca":ca,"xmux":mux});
+            out["sb-cdn"]=json!({"path":path,"protocol":protocol,"encryption":enc,"ca":ca,"xmux":mux,"ips":peers});
         }
         "vless" => {
             only(v, &(allowed.to_owned() + "uuid transport flow"))?;

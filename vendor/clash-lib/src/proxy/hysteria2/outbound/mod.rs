@@ -25,7 +25,7 @@ use crate::{
     session::{Session, SocksAddr},
 };
 use anyhow::anyhow;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use erased_serde::Serialize as ErasedSerialize;
 use futures::{SinkExt, StreamExt};
 use h3::client::SendRequest;
@@ -524,9 +524,26 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
         let epoch = crate::proxy::utils::quic_dial::epoch();
-        let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
+        let mut authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
+        // A graceful close can race with a cache hit. Retry only the stream
+        // reservation, never a sent target address or application payload.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+        let reserve = async {
+            match authed_conn.conn.open_bi().await {
+                Ok(pair) => Ok(pair),
+                Err(error) if authed_conn.conn.close_reason().is_some()
+                    && epoch == crate::proxy::utils::quic_dial::epoch() => {
+                    debug!("HY2 reopening a closed connection before the request: {error}");
+                    authed_conn = self.new_authed_connection(sess, resolver).await?;
+                    authed_conn.conn.open_bi().await.map_err(std::io::Error::from)
+                }
+                Err(error) => Err(std::io::Error::from(error)),
+            }
+        };
+        let streams = tokio::time::timeout_at(deadline, reserve).await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HY2 stream deadline"))??;
         let actual_peer = authed_conn.conn.remote_address();
-        let hy_stream = authed_conn.connect_tcp(sess).await?;
+        let hy_stream = authed_conn.connect_tcp(sess, streams, deadline).await?;
         crate::app::dns::sb::peer_ready(epoch,self.name(),actual_peer);
         Ok(Connected::new(hy_stream, self.name()))
     }
@@ -635,6 +652,11 @@ impl HysteriaConnection {
                     this.recv_packet(pkt).await;
                 }
                 Err(quinn::ConnectionError::LocallyClosed) => return,
+                Err(quinn::ConnectionError::ApplicationClosed(reason))
+                    if reason.error_code == 0u32.into() => {
+                    debug!("HY2 peer closed the connection");
+                    return;
+                }
                 Err(_) if this.strong_count() == 0 => return,
                 Err(e) => break e,
             }
@@ -642,15 +664,15 @@ impl HysteriaConnection {
         warn!("hysteria2 connection error: {err}");
     }
 
-    pub async fn connect_tcp(
+    async fn connect_tcp(
         self: Arc<Self>,
         sess: &Session,
+        (mut tx, rx): (quinn::SendStream, quinn::RecvStream),
+        deadline: tokio::time::Instant,
     ) -> std::io::Result<AnyStream> {
         // One budget for stream credit, request and response. A stalled
         // stream must not block other streams or retire the QUIC connection.
-        let deadline = tokio::time::Instant::now()+std::time::Duration::from_secs(12);
         let expired = |_| std::io::Error::new(std::io::ErrorKind::TimedOut,"HY2 TCP response deadline");
-        let (mut tx, rx) = tokio::time::timeout_at(deadline,self.conn.open_bi()).await.map_err(expired)??;
         tokio::time::timeout_at(deadline,tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination))
             .await.map_err(expired)??;
@@ -767,8 +789,7 @@ impl HysteriaConnection {
 
     pub async fn recv_packet(&self, pkt: Bytes) {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
-        let mut buf: BytesMut = pkt.into();
-        let pkt = match codec::HysUdpPacket::decode(&mut buf) {
+        let pkt = match codec::HysUdpPacket::decode(&pkt) {
             Ok(pkt) => pkt,
             Err(e) => {
                 tracing::warn!("hysteria2 dropping malformed udp datagram: {e}");

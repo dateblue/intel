@@ -28,14 +28,28 @@ impl TryFrom<&OutboundVless> for Handler {
             if s.network.as_deref()!=Some("sb-enc-cdn") || s.tls!=Some(true)
                 || s.skip_cert_verify==Some(true) || s.reality_opts.is_some() || s.flow.is_some()
                 || !matches!(cfg.protocol.as_str(),"h2"|"h3"|"auto") {return Err(err())}
-            let client=sb_cdn::Client::new(s.server_name.as_deref().ok_or_else(err)?,
-                &cfg.path,&cfg.encryption,cfg.ca.as_deref()).map_err(|_|err())?;
+            let new_client=|| sb_cdn::Client::new(s.server_name.as_deref().ok_or_else(err)?,
+                &cfg.path,&cfg.encryption,cfg.ca.as_deref()).map_err(|_|err());
+            let client=new_client()?;
+            let mut peers=Vec::new();
+            if !cfg.ips.is_empty() {
+                if !cfg.xmux || !(2..=3).contains(&cfg.ips.len()) || s.common_opts.connect_via.is_some() {
+                    return Err(err());
+                }
+                for ip in &cfg.ips {
+                    let ip=ip.to_canonical();
+                    if ip.is_multicast() || ip.is_unspecified() || peers.iter().any(|(p,_)| *p==ip) {
+                        return Err(err());
+                    }
+                    peers.push((ip,new_client()?));
+                }
+            }
             return Ok(Handler::new(HandlerOptions{
                 name:s.common_opts.name.clone(),
                 common_opts:HandlerCommonOptions{connector:s.common_opts.connect_via.clone()},
                 server:s.common_opts.server.clone(),port:s.common_opts.port,uuid:s.uuid.clone(),
                 udp:s.udp.unwrap_or(true),transport:None,tls:None,flow:None,
-            }).with_cdn(client,cfg.protocol.clone(), cfg.xmux))
+            }).with_cdn(client,cfg.protocol.clone(), cfg.xmux, peers))
         }
         let skip_cert_verify = s.skip_cert_verify.unwrap_or_default();
         if skip_cert_verify {

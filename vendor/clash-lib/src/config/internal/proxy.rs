@@ -497,6 +497,8 @@ pub struct OutboundVmess {
 #[serde(rename_all = "kebab-case")]
 pub struct SbCdnOpt {
     #[serde(default)]
+    pub ips: Vec<std::net::IpAddr>,
+    #[serde(default)]
     pub xmux: bool,
     pub path: String,
     pub protocol: String,

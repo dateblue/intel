@@ -32,7 +32,7 @@ vm.runInNewContext(source, {
   async fetch(url,options) {
     assert.equal(url,'/sb/transport')
     assert.equal(options.mode,'same-origin')
-    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400}})}
+    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400,stripe_up_1:10,stripe_down_1:1200,stripe_dual:3,stripe_triple:1,stripe_up_2:20,stripe_down_2:800,stripe_failed:0,stripe_narrow:0,stripe_rescue_bytes:0}})}
   }
 })
 async function run() {
@@ -45,6 +45,8 @@ async function run() {
   await update(4000,sample(4000000))
   assert.equal(speed(),'8.00 / 4.00 Mbps')
   assert.ok(rows.some(row=>row[0]==='新建 H2 / H3' && row[1]==='3 / 1'))
+  assert.ok(rows.some(row=>row[0]==='第二路 / 第三路接入' && row[1]==='3 / 1'))
+  assert.ok(rows.some(row=>row[0]==='第 2 路下载 / 上传'))
   assert.ok(rows.some(row=>row[0]==='复用边缘连接' && row[1]==='5 次'))
   assert.ok(rows.some(row=>row[0]==='忙时预建就绪' && row[1]==='2 次'))
   assert.ok(rows.some(row=>row[0]==='复用比例' && row[1]==='75%'))

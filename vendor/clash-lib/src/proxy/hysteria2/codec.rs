@@ -323,7 +323,7 @@ impl std::fmt::Debug for HysUdpPacket {
 
 impl HysUdpPacket {
     /// `decode` method, `encode` has been moved to Fragments
-    pub fn decode(buf: &mut BytesMut) -> anyhow::Result<Self> {
+    pub fn decode(mut buf: &[u8]) -> anyhow::Result<Self> {
         if buf.len() < 4 + 2 + 1 + 1 {
             return Err(anyhow!("packet too short"));
         }
@@ -334,7 +334,7 @@ impl HysUdpPacket {
         if frag_id >= frag_count {
             return Err(anyhow!("hysteria2 udp packet: invalid fragment index or count"));
         }
-        let addr_len = VarInt::decode(buf).map_err(|_| anyhow!(""))?.into_inner();
+        let addr_len = VarInt::decode(&mut buf).map_err(|_| anyhow!("invalid HY2 address length"))?.into_inner();
         let addr_len = usize::try_from(addr_len).unwrap_or(usize::MAX);
         // `addr_len` is attacker-controlled; guard against an oversized value
         // so `split_to` cannot panic on a malformed datagram.
@@ -345,7 +345,8 @@ impl HysUdpPacket {
         }
         let addr = to_socksaddr(&buf[..addr_len])?;
         buf.advance(addr_len);
-        let data = buf.split().to_vec();
+        // Only the payload crosses the owned UDP packet boundary.
+        let data = buf.to_vec();
         Ok(Self {
             session_id,
             pkt_id,
@@ -612,7 +613,7 @@ fn udp_decode_oversized_addr_len_does_not_panic() {
     buf.put_u8(0); // frag_id
     buf.put_u8(1); // frag_count
     buf.put_u8(63); // varint addr_len = 63, but zero address bytes follow
-    let err = HysUdpPacket::decode(&mut buf);
+    let err = HysUdpPacket::decode(&buf);
     assert!(err.is_err(), "oversized addr_len must be a decode error");
 }
 

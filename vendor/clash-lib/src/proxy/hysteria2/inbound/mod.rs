@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{Connection, Endpoint, ServerConfig};
@@ -636,8 +636,7 @@ async fn handle_udp_datagrams(
             }
         };
 
-        let mut buf = BytesMut::from(data.as_ref());
-        let pkt = match HysUdpPacket::decode(&mut buf) {
+        let pkt = match HysUdpPacket::decode(&data) {
             Ok(p) => p,
             Err(e) => {
                 debug!(

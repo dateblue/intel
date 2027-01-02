@@ -3,6 +3,8 @@
 //! Linux CI also exercises the Windows policy; no external address is used.
 #[path = "../src/proxy/hysteria2/outbound/mtu_budget.rs"]
 mod budget;
+#[path = "../src/proxy/hysteria2/congestion.rs"]
+mod congestion;
 
 use std::{
     net::SocketAddr,
