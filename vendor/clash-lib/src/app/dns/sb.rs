@@ -189,7 +189,8 @@ pub(crate) fn transport_stats()->serde_json::Value{
     let sessions:Vec<_>=TRANSPORT.lock().unwrap().iter().filter(|(_,v)|v.0==current)
         .map(|(tag,(_,family,at))|serde_json::json!({"node":tag,"family":family,"age_s":at.elapsed().as_secs()})).collect();
     let cdn_edges:Vec<_>=sb_cdn::edge_views(current).into_iter().map(|v|serde_json::json!({
-        "node":v.node,"slot":v.slot,"id":v.id,"down":v.down,"up":v.up,"failures":v.failures,"cooling":v.cooling
+        "node":v.node,"slot":v.slot,"id":v.id,"family":if v.v6{"IPv6"}else{"IPv4"},
+        "primary":v.opened,"slow":v.slow,"down":v.down,"up":v.up,"failures":v.failures,"cooling":v.cooling
     })).collect();
     let cdn_xmux:std::collections::BTreeMap<_,_>=sb_cdn::snapshot().into_iter().collect();
     let xmux:std::collections::BTreeMap<_,_>=sb_h2::mux_stats::snapshot().into_iter().collect();

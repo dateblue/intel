@@ -19,6 +19,7 @@ use tokio::{
 
 #[derive(Default)]
 struct Tasks {
+    paired: bool,
     reports: bool,
     session: Option<carrier::Session>,
     lease: Option<Box<dyn Send + Sync>>,
@@ -56,17 +57,19 @@ pub struct Tunnel {
     tasks: Tasks,
 }
 impl Tunnel {
+    pub(crate) fn paired(&self) -> bool { self.tasks.paired }
     pub fn retain(mut self, lease: impl Send + Sync + 'static) -> Self {
         self.tasks.lease=Some(Box::new(lease));
         self
     }
-    pub async fn striped(self, extras:Vec<stripe::OpenLane>, paths:Vec<Arc<EdgeHistory>>)->Result<Self> {
+    pub async fn striped(self, extra:stripe::OpenLane, paths:[Arc<EdgeHistory>; 2])->Result<Self> {
         let (io,inner)=duplex(BUFFER);
         let (done,finish)=tokio::sync::oneshot::channel();
         let mut tasks=Tasks::default(); tasks.finish=Some(finish);
         let reports=self.tasks.reports;
+        let paired=self.tasks.paired;
         let token=enc::random::<32>()?;
-        tasks.spawn(stripe::client(self,inner,token,extras,paths,done,reports));
+        tasks.spawn(stripe::client(self,inner,token,extra,paths,done,reports,paired));
         Ok(Self{io,tasks})
     }
     fn check(&self) -> io::Result<()> {
@@ -132,7 +135,8 @@ pub struct Pending {
     tasks: Tasks,
 }
 impl Pending {
-    // Switching carriers is only allowed before entering this method.
+    // Never migrate a handshake. A failed attempt can only be replaced by
+    // a fresh session, before any VLESS request or payload has been written.
     pub async fn authenticate(mut self, key: &ClientKey) -> Result<Tunnel> {
         let keys = timeout(Duration::from_secs(12), key.handshake(&mut self.io))
             .await
@@ -194,6 +198,7 @@ impl Sender {
         let supports_fin;
         let mut request = self.request(url, false)?;
         if stripe {
+            request.headers_mut().insert(PAIR,http::HeaderValue::from_static(VERSION));
             request.headers_mut().insert(STRIPE_STATUS,http::HeaderValue::from_static(VERSION));
             request.headers_mut().insert(STRIPE,http::HeaderValue::from_static(VERSION));
         }
@@ -253,7 +258,8 @@ impl Sender {
         }
         let mut pre = [0; 4];
         out.read_exact(&mut pre).await?;
-        jobs.reports = stripe && supports_fin && &pre == STATUS_PREAMBLE;
+        jobs.paired = stripe && supports_fin && &pre == PAIR_PREAMBLE;
+        jobs.reports = jobs.paired || (stripe && supports_fin && &pre == STATUS_PREAMBLE);
         let striped = jobs.reports || (stripe && supports_fin && &pre == STRIPE_PREAMBLE);
         let repair = want && &pre == REPAIR_PREAMBLE;
         let adaptive = repair || link && &pre == LINK_PREAMBLE;

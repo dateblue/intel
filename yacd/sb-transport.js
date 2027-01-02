@@ -59,7 +59,7 @@
       if (!Number.isSafeInteger(e.slot) || !Number.isSafeInteger(e.down) || !Number.isSafeInteger(e.up)) continue
       if (!nodes.has(e.node)) nodes.set(e.node, new Map())
       const slots = nodes.get(e.node)
-      if (!slots.has(e.slot)) slots.set(e.slot,{rx:0,tx:0,down:0,up:0,errors:0,cooling:false,valid:true})
+      if (!slots.has(e.slot)) slots.set(e.slot,{rx:0,tx:0,down:0,up:0,errors:0,cooling:false,slow:false,primary:0,family:e.family,valid:true})
       const slot = slots.get(e.slot)
       const before = last?.rows.get(e.id)
       if (!before || before.node !== e.node || before.slot !== e.slot || elapsed < 500 || elapsed > 10000 ||
@@ -69,6 +69,8 @@
       slot.up += e.up
       slot.errors += e.failures
       slot.cooling ||= e.cooling
+      slot.slow ||= e.slow
+      if (Number.isSafeInteger(e.primary)) slot.primary += e.primary
     }
     for (const [node,slots] of nodes) {
       line('h3',node+' · CDN 分片流量')
@@ -80,9 +82,10 @@
       const speed = n => n && mbps(n) < .01 ? '<0.01' : mbps(n).toFixed(2)
       const pct = (part,total) => part && part*100 < total*.01 ? '<0.01%' : (100*part/total).toFixed(2)+'%'
       for (const [i,s] of rows) {
-        line('p','配置 IP #'+i+(s.cooling ? ' · 暂降优先级' : ''),
+        const family = ['IPv4','IPv6'].includes(s.family) ? ' · '+s.family : ''
+        line('p','配置 IP #'+i+family+(s.cooling ? ' · 冷却中' : s.slow ? ' · 近期积压' : ''),
           s.valid ? speed(s.rx)+' / '+speed(s.tx)+' Mbps' : '采样中')
-        line('small','累计 '+bytes(s.down)+' / '+bytes(s.up)+' · 异常 '+s.errors+' 次')
+        line('small','累计 '+bytes(s.down)+' / '+bytes(s.up)+(family ? ' · 首路建成 '+s.primary+' 次' : '')+' · 异常 '+s.errors+' 次')
         const shares = []
         if (down) shares.push('累计下载占比 '+pct(s.down,down))
         if (comparable && rx) {
@@ -92,7 +95,7 @@
         }
         if (shares.length) line('small',shares.join(' · '))
       }
-      line('small','编号按 cdn_ips 配置顺序。占比按本节点首次收到的分片计算。累计值覆盖当前网络下多个会话。近期合计下载低于 0.01 Mbps 时显示字节数，空闲时省略近期占比。')
+      line('small','编号按 cdn_ips 配置顺序。首路建成含测速和单路回退。下载占比仅计首次收到的分片。累计值覆盖当前网络下多个会话。近期合计下载低于 0.01 Mbps 时显示字节数，空闲时省略近期占比。')
     }
   }
   function deliveryPanel(all) {
@@ -194,23 +197,25 @@
         line('small','客户端到 CDN 边缘的连接。每条会话单独认证，流量按本端会话统计。')
         edgePanel(edges)
         if (Array.isArray(edges) && edges.length && !c.stripe_up_1 && !c.stripe_down_1) {
-          line('small','尚未记录分片流量。请核对两端 CDN 入站和出站的 xmux 开关，并使用 TCP 业务。')
+          line('small','暂未记录分片。单栈网络、单路回退和 UDP 业务可正常使用单路。双路需客户端与 VPS 同时启用 XMUX。')
         }
         if (Number.isSafeInteger(c.stripe_dual) && (c.stripe_up_1 || c.stripe_down_1 || c.stripe_failed)) {
           line('h3','CDN · 单流分片')
-          line('p','第二路 / 第三路接入',c.stripe_dual+' / '+c.stripe_triple)
-          for (let i=1;i<=3;i++) {
+          line('p','第二路接入',c.stripe_dual+' 次')
+          if (Number.isSafeInteger(c.stripe_pair_sessions)) {
+            line('p','已协商双路保护 / 首路断开后接管',c.stripe_pair_sessions+' / '+c.stripe_takeover)
+          }
+          for (let i=1;i<=2;i++) {
             const down = c['stripe_down_'+i], up = c['stripe_up_'+i]
             if (down || up) line('p','第 '+i+' 路下载 / 上传',bytes(down)+' / '+bytes(up))
           }
-          if (Number.isSafeInteger(c.stripe_substitute)) {
-            line('p','替补接入 / 延迟加拨',c.stripe_substitute+' / '+c.stripe_hedge)
-            line('p','辅路接入失败 / 中途断开',c.stripe_open_failed+' / '+c.stripe_disconnected)
-            line('p','上传停发辅路 / 重新试用',c.stripe_narrow+' / '+c.stripe_reprobe)
+          if (Number.isSafeInteger(c.stripe_disconnected)) {
+            line('p','第二路接入失败 / 通道断开',c.stripe_open_failed+' / '+c.stripe_disconnected)
+            line('p','上传暂停分流 / 重新试用',c.stripe_narrow+' / '+c.stripe_reprobe)
             line('p','上传主力切换 / 补发',c.stripe_switch+' / '+bytes(c.stripe_rescue_bytes))
             if (c.stripe_feedback_sessions) {
               line('p','已协商 VPS 反馈',c.stripe_feedback_sessions+' 次')
-              line('p','下载停发辅路 / 重新试用',c.stripe_remote_narrow+' / '+c.stripe_remote_reprobe)
+              line('p','下载暂停分流 / 重新试用',c.stripe_remote_narrow+' / '+c.stripe_remote_reprobe)
               line('p','下载主力切换 / 补发',c.stripe_remote_switch+' / '+bytes(c.stripe_remote_rescue_bytes))
             } else line('small','尚未协商 VPS 下载调度反馈。')
           } else {

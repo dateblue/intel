@@ -3,6 +3,9 @@ mod enc;
 mod client;
 mod stripe;
 pub use stripe::{OpenLane, edges::{edge_views, EdgeHistory}};
+// Both endpoints must opt in before a surviving lane can carry control frames.
+const PAIR: &str = "x-sbxhttp-pair";
+const PAIR_PREAMBLE: &[u8;4] = b"SBX6";
 const STRIPE: &str = "x-sbxhttp-stripe";
 // Optional origin-to-client dispatch notices. SBX4 framing stays unchanged
 // when either peer is 2.8.0 or a proxy removes the extra offer.

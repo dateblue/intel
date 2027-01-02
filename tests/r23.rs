@@ -49,7 +49,11 @@ fn cdn_edge_list_is_explicit_and_canonical() {
     let mut cfg = config();
     cfg["outbounds"][0]["transport"]["xmux"] = json!(true);
     for bad in [
+        json!([]),
         json!(["192.0.2.1"]),
+        json!(["192.0.2.1","192.0.2.1"]),
+        json!(["2001:db8::1","2001:0db8:0::1"]),
+        json!(["2001:db8::1","192.0.2.1","2001:db8::2"]),
         json!(["192.0.2.1","::ffff:192.0.2.1"]),
         json!(["192.0.2.1:443","192.0.2.2"]),
         json!(["example.net","192.0.2.2"]),
@@ -61,11 +65,21 @@ fn cdn_edge_list_is_explicit_and_canonical() {
         cfg["outbounds"][0]["transport"]["cdn_ips"] = bad;
         assert!(translate(&cfg,None,true).is_err());
     }
-    cfg["outbounds"][0]["transport"]["cdn_ips"] = json!(["192.0.2.1","2001:db8::1","192.0.2.2"]);
+    for pair in [
+        json!(["192.0.2.1","192.0.2.2"]),
+        json!(["2001:db8::1","2001:db8::2"]),
+        json!(["192.0.2.1","2001:db8::1"]),
+        json!(["2001:db8::1","192.0.2.1"]),
+    ] {
+        cfg["outbounds"][0]["transport"]["cdn_ips"] = pair.clone();
+        let plan = translate(&cfg,None,false).unwrap();
+        // Preserve the configured slot order regardless of the address family.
+        assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],pair);
+        assert!(translate(&cfg,None,true).is_ok());
+    }
+    cfg["outbounds"][0]["transport"]["cdn_ips"] = json!(["192.0.2.1","::ffff:192.0.2.2"]);
     let plan = translate(&cfg,None,false).unwrap();
-    // Slot numbering must survive a mixed-family config. Family preference
-    // is evaluated at dial time, after the current link is known.
-    assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],cfg["outbounds"][0]["transport"]["cdn_ips"]);
+    assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],json!(["192.0.2.1","192.0.2.2"]));
     cfg["outbounds"][0]["transport"]["xmux"] = json!(false);
     assert!(translate(&cfg,None,true).is_err());
 }

@@ -108,8 +108,8 @@ impl Handler {
             let resolver = &resolver;
             let shared =
                 route.multiplex && std::ptr::addr_eq(connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
-            if !udp && shared && !route.peers.is_empty() {
-                return multi::connect(route, self, sess, resolver, stamp).await;
+            if shared && !route.peers.is_empty() {
+                return multi::connect(route, self, sess, resolver, stamp, udp).await;
             }
             // In auto mode try H3, then H2 on this SAME address. Only a
             // failed transport may advance to another address or family.

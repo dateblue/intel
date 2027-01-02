@@ -10,6 +10,7 @@ pub(super) enum Frame {
     Accepted(u64),
     Ready,
     Status(metrics::Changes),
+    Lagging(usize),
 }
 impl Frame {
     // Encode once. The queue and the uncommitted range share these bytes.
@@ -22,6 +23,9 @@ impl Frame {
         b.freeze()
     }
     pub fn encode(self) -> Bytes {
+        self.packet(true)
+    }
+    pub fn packet(self, paired: bool) -> Bytes {
         let mut b = bytes::BytesMut::with_capacity(42);
         match self {
             Self::Data(off, d) => return Self::data(off, &d),
@@ -30,6 +34,10 @@ impl Frame {
                 b.put_u64(done);
                 for n in recv {
                     b.put_u64(n);
+                }
+                // The old SBX4/5 receipt has an extra reserved word.
+                if !paired {
+                    b.put_u64(0);
                 }
                 b.put_u8(want as u8);
                 b.put_u64(tick);
@@ -43,6 +51,10 @@ impl Frame {
                 b.put_u64(n);
             }
             Self::Ready => b.put_u8(5),
+            Self::Lagging(i) => {
+                b.put_u8(7);
+                b.put_u8(i as u8);
+            }
             Self::Status(c) => {
                 b.put_u8(6);
                 b.put_u32(c.parks);
@@ -53,7 +65,7 @@ impl Frame {
         }
         b.freeze()
     }
-    pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+    pub async fn read<R: AsyncRead + Unpin>(r: &mut R, paired: bool) -> Result<Self> {
         let tag = r.read_u8().await?;
         // Idle between frames is allowed. A partial frame has an absolute deadline.
         timeout(STALL, async {
@@ -72,7 +84,13 @@ impl Frame {
                     for n in &mut recv {
                         *n = r.read_u64().await?;
                     }
-                    let want = r.read_u8().await? as usize;
+                    if !paired {
+                        ensure!(r.read_u64().await? == 0, "unexpected legacy path");
+                    }
+                    let mut want = r.read_u8().await? as usize;
+                    if !paired {
+                        want = want.min(N);
+                    }
                     ensure!((1..=N).contains(&want), "bad stripe width");
                     Self::Receipt(done, recv, want, r.read_u64().await?)
                 }
@@ -94,6 +112,11 @@ impl Frame {
                         "invalid CDN status"
                     );
                     Self::Status(c)
+                }
+                7 if paired => {
+                    let i = r.read_u8().await? as usize;
+                    ensure!(i < N, "bad CDN path");
+                    Self::Lagging(i)
                 }
                 _ => anyhow::bail!("unrecognized stripe frame"),
             })
@@ -192,7 +215,7 @@ mod tests {
         assert!(rx.head().is_none());
         assert!(rx.push(0, 2, x.clone()).is_err());
         assert!(rx.push(1, u64::MAX, x.clone()).is_err());
-        assert!(rx.push(2, 0, x.clone())?);
+        assert!(rx.push(1, 0, x.clone())?);
         rx.wrote(1)?;
         assert_eq!(rx.head().unwrap(), b"bc");
         assert!(!rx.push(0, 0, x.clone())?);
@@ -213,13 +236,29 @@ mod tests {
             rescue: 172,
         };
         let data = Frame::Status(c).encode();
-        assert!(matches!(Frame::read(&mut &data[..]).await.unwrap(),Frame::Status(v) if v==c));
+        assert!(matches!(Frame::read(&mut &data[..],true).await.unwrap(),Frame::Status(v) if v==c));
         let bad = Frame::Status(metrics::Changes {
             rescue: u64::MAX,
             ..c
         })
         .encode();
-        assert!(Frame::read(&mut &bad[..]).await.is_err());
+        assert!(Frame::read(&mut &bad[..], true).await.is_err());
+    }
+    #[tokio::test]
+    async fn receipt_formats_do_not_desynchronize() -> Result<()> {
+        for paired in [false, true] {
+            let data = Frame::Receipt(97, [91, 6], 2, 31).packet(paired);
+            assert_eq!(data.len(), if paired { 34 } else { 42 });
+            let mut cursor = &data[..];
+            assert!(matches!(
+                Frame::read(&mut cursor, paired).await?,
+                Frame::Receipt(97, [91, 6], 2, 31)
+            ));
+            assert!(cursor.is_empty());
+        }
+        assert!(Frame::read(&mut &[7, 2][..], true).await.is_err());
+        assert!(Frame::read(&mut &[7, 1][..], false).await.is_err());
+        Ok(())
     }
     #[tokio::test]
     async fn reject_unknown_and_oversize() {
@@ -228,7 +267,7 @@ mod tests {
             vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1],
             vec![3, 0],
         ] {
-            assert!(Frame::read(&mut &frame[..]).await.is_err());
+            assert!(Frame::read(&mut &frame[..], true).await.is_err());
         }
     }
 }

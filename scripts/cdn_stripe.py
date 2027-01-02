@@ -78,16 +78,18 @@ class V6EdgeServer(socketserver.ThreadingTCPServer):
 
 def run(exe, count, first=False, cut=False, previous=None, size=12, missing=False,
         shared=False, mode="h2", payload=None, rate=4*M, edge_rates=None, profile=None, origin_exe=None,
-        mixed_slots=False, workload=None, dual_stack=False):
+        mixed_slots=False, workload=None, dual_stack=False, pair_ips=None):
     scenario = "asymmetric" if edge_rates else "shared" if shared else "separate"
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), contextlib.ExitStack() as st:
         lb.certs()
-        ips = [f'127.0.0.{i+1}' for i in range(count)]
+        assert count in (1, 2)
+        ips = ['::1', lb.H] if count == 2 else [lb.H]
+        if pair_ips is not None:
+            assert count == 2 and len(pair_ips) == 2 and not dual_stack and not mixed_slots
+            ips = list(pair_ips)
         if dual_stack:
-            # Deliberately leave IPv4 first in JSON. On a dual-stack host
-            # the initial short request must choose the second (v6) slot.
-            assert count == 2 and not mixed_slots and not missing and mode == "h2"
-            ips[1] = '::1'
+            assert count == 2 and not mixed_slots and not missing
+            ips.reverse()  # v6 remains preferred even when listed second
         port = 0
         edges = []
         budget = Budget(rate)
@@ -104,7 +106,7 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
             cls = V6EdgeServer if ':' in ip else socketserver.ThreadingTCPServer
             server = st.enter_context(cls((ip, port), Edge))
             server.daemon_threads = True
-            cap = edge_rates[i] * M if edge_rates else rate
+            cap = edge_rates[i if count==2 else 1] * M if edge_rates else rate
             server.sent = 0
             server.budget = budget if shared else Budget(cap)
             if profile is not None:
@@ -126,13 +128,17 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
         srv, cli = edge_pair(exe, origin, port, socks, True, mode)
         if count > 1:
             cli['outbounds'][0]['transport']['cdn_ips'] = ips
-        if mixed_slots:
-            # An IPv4-only uplink must not renumber the remaining entries.
-            assert count == 2 and not missing
-            cli['outbounds'][0]['transport']['cdn_ips'] = [ips[0], '::1', ips[1]]
+        family = mixed_slots
+        if pair_ips and all(':' in ip for ip in ips):
+            family = 'ipv6_only'
+        if pair_ips and all(':' not in ip for ip in ips):
+            family = 'ipv4_only'
+        if family:
+            # A forced family must retain both same-family edges and their slots.
+            assert count == 2
             cli['dns'] = dict(final='dns_direct', servers=[
                 dict(type='udp', tag='dns_direct', server=lb.H, server_port=9)])
-            cli['outbounds'][0]['domain_resolver'] = dict(server='dns_direct', strategy='ipv4_only')
+            cli['outbounds'][0]['domain_resolver'] = dict(server='dns_direct', strategy=family)
         cli['experimental'] = dict(clash_api=dict(external_controller=f'{lb.H}:{ctl}', secret=token))
 
         slot_data = []
@@ -162,7 +168,7 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
             small = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
             with mux.connect(socks, small, None):
                 pass
-            if dual_stack:
+            if dual_stack or mixed_slots=='ipv4_only':
                 assert not edges[0].sent and edges[1].sent, 'needs dual-stack routing or isolated loopback'
             else:
                 assert sum(e.sent for e in edges[1:]) == 0
@@ -195,10 +201,10 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
             m = stats()
             assert m['active'] == 0, m
             if mixed_slots:
-                assert {e['slot'] for e in slot_data} == {1, 3}, slot_data
-                assert all(e['down'] > 0 for e in slot_data), slot_data
-                assert sum(e['down'] for e in slot_data) == m['stripe_down_1'] + m['stripe_down_2']
-                print('PASS mixed-family config, IPv4-only slots 1 and 3')
+                expected = 2 if mixed_slots == 'ipv4_only' else 1
+                assert {e['slot'] for e in slot_data} == {expected}, slot_data
+                assert not edges[2-expected].sent and not m['stripe_dual']
+                print('PASS single-family restriction', mixed_slots, expected)
             if profile is not None:
                 profile.stats = m
             if dual_stack:
@@ -212,16 +218,17 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
             print('RESULT', count, 'target_first', first, 'cut', cut, 'legacy', bool(previous),
                   'missing', missing, 'elapsed', round(dt, 3), 'edge_tx', [e.sent for e in edges],
                   {k: v for k, v in m.items() if k.startswith('stripe_')}, flush=True)
-            if count == 1 or previous:
-                assert m['stripe_dual'] == 0 and not any(e.sent for e in edges[1:])
+            if count == 1 or previous or mixed_slots:
+                assert m['stripe_dual'] == 0
+            elif missing:
+                assert m['stripe_open_failed'] and m['stripe_down_2']==0, m
             else:
-                slot = 3 if missing else 2
                 if profile is None:
-                    assert m['stripe_triple' if missing else 'stripe_dual'] and m[f'stripe_down_{slot}'] > 0, m
+                    assert m['stripe_dual'] and m['stripe_down_2'] > 0, m
                 else:
-                    assert m['stripe_down_1'] + m['stripe_down_2'] + m['stripe_down_3'] >= len(payload), m
-                assert all(e.sent > 0 for e in edges[:2])
-                if cut or missing:
+                    assert m['stripe_down_1'] + m['stripe_down_2'] >= len(payload), m
+                assert all(e.sent > 0 for e in edges)
+                if cut:
                     assert m['stripe_failed'] > 0, m
                 if first and not cut and payload is None and mode=="h2":
                     assert m['stripe_up_2'] > 0, m
@@ -243,8 +250,8 @@ if __name__ == '__main__':
     ap.add_argument('--rounds', type=int, default=3)
     ap.add_argument('--size', type=int, default=24)
     ap.add_argument('--rate', type=float, default=4, help="per-edge or total MiB/s")
-    ap.add_argument('--edge-rates', nargs=3, type=float, metavar=('A', 'B', 'C'),
-                    help="bench unequal primary/second/third limits (MiB/s), skip shared case")
+    ap.add_argument('--edge-rates', nargs=2, type=float, metavar=('V6', 'V4'),
+                    help="bench unequal IPv6/IPv4 limits (MiB/s), skip shared case")
     opts = ap.parse_args()
     if min(opts.rounds, opts.size, opts.rate, *(opts.edge_rates or [])) <= 0:
         ap.error("rounds, size and rates must be positive")
@@ -262,10 +269,10 @@ if __name__ == '__main__':
         payload = os.urandom(opts.size*M)
         for shared in ([False] if opts.edge_rates else [False, True]):
             label = "asymmetric" if opts.edge_rates else "shared" if shared else "separate"
-            rates = {n: [] for n in (1,2,3)}
+            rates = {n: [] for n in (1,2)}
             for trial in range(opts.rounds):
-                for i in range(3):
-                    n = 1+(i+trial)%3
+                for i in range(2):
+                    n = 1+(i+trial)%2
                     t = run(binary, n, first=True, payload=payload, shared=shared,
                             rate=opts.rate*M, edge_rates=opts.edge_rates)
                     rates[n].append(8*len(payload)/t/1e6)
@@ -273,7 +280,8 @@ if __name__ == '__main__':
                   {n:round(statistics.median(v),2) for n,v in rates.items()}, flush=True)
     else:
         run(binary, 2)
-        run(binary, 3, first=True)
+        run(binary, 2, first=True)
         run(binary, 2, cut=True, size=6)
-        run(binary, 3, missing=True, size=6)
-        run(binary, 2, first=True, size=8, mixed_slots=True)
+        run(binary, 2, missing=True, size=6)
+        for policy in ('ipv4_only','ipv6_only'):
+            run(binary, 2, first=True, size=4, mixed_slots=policy)

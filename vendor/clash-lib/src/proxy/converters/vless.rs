@@ -33,7 +33,7 @@ impl TryFrom<&OutboundVless> for Handler {
             let client=new_client()?;
             let mut peers=Vec::new();
             if !cfg.ips.is_empty() {
-                if !cfg.xmux || !(2..=3).contains(&cfg.ips.len()) || s.common_opts.connect_via.is_some() {
+                if !cfg.xmux || cfg.ips.len()!=2 || s.common_opts.connect_via.is_some() {
                     return Err(err());
                 }
                 for ip in &cfg.ips {

@@ -32,7 +32,7 @@ vm.runInNewContext(source, {
   async fetch(url,options) {
     assert.equal(url,'/sb/transport')
     assert.equal(options.mode,'same-origin')
-    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_edges:edges,cdn_xmux:{...status,sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400,stripe_up_1:10,stripe_down_1:1200,stripe_dual:3,stripe_triple:1,stripe_up_2:20,stripe_down_2:800,stripe_failed:0,stripe_narrow:0,stripe_rescue_bytes:0}})}
+    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_edges:edges,cdn_xmux:{...status,sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400,stripe_up_1:10,stripe_down_1:1200,stripe_dual:3,stripe_up_2:20,stripe_down_2:800,stripe_failed:0,stripe_narrow:0,stripe_rescue_bytes:0}})}
   }
 })
 async function run() {
@@ -45,7 +45,7 @@ async function run() {
   await update(4000,sample(4000000))
   assert.equal(speed(),'8.00 / 4.00 Mbps')
   assert.ok(rows.some(row=>row[0]==='新建 H2 / H3' && row[1]==='3 / 1'))
-  assert.ok(rows.some(row=>row[0]==='第二路 / 第三路接入' && row[1]==='3 / 1'))
+  assert.ok(rows.some(row=>row[0]==='第二路接入' && row[1]==='3 次'))
   assert.ok(rows.some(row=>row[0]==='第 2 路下载 / 上传'))
   assert.ok(rows.some(row=>row[0]==='复用边缘连接' && row[1]==='5 次'))
   assert.ok(rows.some(row=>row[0]==='忙时预建就绪' && row[1]==='2 次'))
@@ -86,25 +86,27 @@ async function run() {
   delivery=[]
   await update(3000,sample(4500000))
   assert.ok(!rows.some(([k])=>k==='下载交付'))
-  status={stripe_substitute:2,stripe_hedge:0,stripe_open_failed:2,stripe_disconnected:0,
+  status={stripe_pair_sessions:9,stripe_takeover:1,stripe_open_failed:2,stripe_disconnected:0,
     stripe_feedback_sessions:5,stripe_remote_narrow:3,stripe_remote_reprobe:2,stripe_remote_switch:1,
     stripe_remote_rescue_bytes:512,stripe_reprobe:4,stripe_switch:0}
-  edges=[{node:'test',id:4,slot:3,down:0,up:0,failures:0,cooling:false},
-         {node:'test',id:6,slot:1,down:300,up:200,failures:1,cooling:true}]
+  edges=[{node:'test',id:4,slot:2,family:'IPv6',primary:6,down:0,up:0,failures:0,cooling:false},
+         {node:'test',id:6,slot:1,family:'IPv4',primary:3,down:300,up:200,failures:1,cooling:true}]
   await update(3000,sample(0))
-  assert.ok(rows.some(([k,v])=>k==='下载停发辅路 / 重新试用' && v==='3 / 2'))
-  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='采样中'))
+  assert.ok(rows.some(([k,v])=>k==='已协商双路保护 / 首路断开后接管' && v==='9 / 1'))
+  assert.ok(rows.some(([k])=>k==='配置 IP #1 · IPv4 · 冷却中'))
+  assert.ok(rows.some(([k,v])=>k==='下载暂停分流 / 重新试用' && v==='3 / 2'))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #2 · IPv6' && v==='采样中'))
   edges=edges.map(e=>({...e,down:e.down+1500000,up:e.up+750000}))
   await update(3000,sample(0))
-  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='4.00 / 2.00 Mbps'))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #2 · IPv6' && v==='4.00 / 2.00 Mbps'))
   assert.ok(rows.some(([k])=>k.includes('近 3.0 秒下载占比 50.00%')))
   edges=edges.map(e=>({...e,down:e.slot===1 ? 995000000 : 5000000}))
   await update(3000,sample(0))
   assert.ok(rows.some(([k])=>k.startsWith('累计下载占比 0.50% · 近 3.0 秒下载占比 0.35%')))
   // On an almost idle link one lagging packet used to read 0.00 Mbps and 100%.
-  edges=edges.map(e=>({...e,down:e.down+(e.slot===3 ? 120 : 0)}))
+  edges=edges.map(e=>({...e,down:e.down+(e.slot===2 ? 120 : 0)}))
   await update(3000,sample(0))
-  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='<0.01 / 0.00 Mbps'))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #2 · IPv6' && v==='<0.01 / 0.00 Mbps'))
   assert.ok(rows.some(([k])=>k==='累计下载占比 0.50% · 近 3.0 秒下载 120 B'))
   assert.ok(!rows.some(([k])=>k.includes('近 3.0 秒下载占比')))
   await update(3000,sample(0))
@@ -112,7 +114,7 @@ async function run() {
   assert.ok(!rows.some(([k])=>k.includes('近 3.0 秒下载')))
   edges=edges.map(e=>({...e,down:100}))
   await update(3000,sample(0))
-  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='采样中'))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #2 · IPv6' && v==='采样中'))
   assert.ok(!rows.some(([k])=>k.includes('近 3.0 秒下载')))
   assert.ok(rows.some(([k])=>k==='累计下载占比 50.00%'))
   buttons['#close'].onclick()

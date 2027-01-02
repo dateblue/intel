@@ -166,12 +166,10 @@ pub(super) struct Scheduler {
     tick: Duration,
     budget: u64,
     previous: Option<(u64, Duration)>,
-    single_rate: f64,
     baseline: f64,
     best: f64,
     votes: u8,
-    // Slot numbers are immutable on the wire. Width counts only the slots
-    // currently dispatching payload, even for a non-contiguous set {0,2}.
+    // Slots never move. Either one can carry a flow by itself.
     lead: usize,
     last_input: Option<Instant>,
     pressure: u64,
@@ -181,6 +179,7 @@ pub(super) struct Scheduler {
     delivered: [u64; N],
     recent: [u64; N],
     pub changes: super::metrics::Changes,
+    pub lagging: Option<usize>,
 }
 impl Scheduler {
     pub fn new(now: Instant) -> Self {
@@ -192,7 +191,6 @@ impl Scheduler {
             tick: Duration::ZERO,
             budget: 4 * 1024 * 1024,
             previous: None,
-            single_rate: 0.,
             baseline: 0.,
             best: 0.,
             votes: 0,
@@ -205,6 +203,7 @@ impl Scheduler {
             delivered: [0; N],
             recent: [0; N],
             changes: Default::default(),
+            lagging: None,
         }
     }
     fn reset_sample(&mut self, committed: u64) {
@@ -217,6 +216,7 @@ impl Scheduler {
         self.votes = 0;
     }
     pub fn join(&mut self, i: usize, now: Instant, committed: u64) {
+        let initializing = !self.paths.iter().any(|p| p.live);
         let lead_floor = self.paths[self.lead].floor;
         let path = &mut self.paths[i];
         path.live = true;
@@ -224,15 +224,12 @@ impl Scheduler {
         if path.sent == path.received {
             path.progress = now;
         }
-        if i == 0 {
+        if initializing {
             return;
         }
         if self.best > 0.0 && path.sent == 0 {
             path.rate = (self.best / self.width as f64).clamp(256_000., 64_000_000.);
             path.floor = lead_floor;
-        }
-        if self.width == 1 {
-            self.single_rate = self.best;
         }
         self.baseline = self.best;
         self.reset_sample(committed);
@@ -240,30 +237,23 @@ impl Scheduler {
     pub fn live(&self, i: usize) -> bool {
         self.paths[i].live
     }
-    pub fn lost(&mut self, i: usize, now: Instant, committed: u64) {
-        let active = self.paths[i].active();
-        self.paths[i].live = false;
-        if self.pin == i {
-            self.pin = 0;
-        }
-        self.paths[i].parked = None;
-        if !active {
+    pub fn lost(&mut self, i: usize, _now: Instant, committed: u64) {
+        if !self.paths[i].live {
             return;
         }
-        if self.lead == i {
-            self.set_lead(0);
+        self.paths[i].live = false;
+        self.paths[i].parked = None;
+        let other = 1 - i;
+        if self.paths[other].live {
+            self.paths[other].parked = None;
+            self.paths[other].avoid_until = None;
+            self.paths[other].validate = None;
+            self.pin = other;
+            self.set_lead(other);
         }
         self.reset_sample(committed);
-        self.baseline = if self.width == 2 {
-            self.single_rate
-        } else {
-            0.
-        };
-        self.best = self.baseline;
-        // A parked survivor takes priority over waiting for another dial.
-        if self.width == 1 {
-            self.retry(now, committed, true);
-        }
+        self.baseline = 0.;
+        self.best = 0.;
     }
     fn set_lead(&mut self, i: usize) {
         if self.lead != i {
@@ -273,7 +263,7 @@ impl Scheduler {
         self.challenge = None;
     }
     fn retry(&mut self, now: Instant, committed: u64, urgent: bool) -> bool {
-        let candidate = (1..N)
+        let candidate = (0..N)
             .filter(|&i| {
                 let path = &self.paths[i];
                 path.live && path.parked.is_some_and(|t| now >= t || urgent) && !path.stalled(now)
@@ -300,7 +290,7 @@ impl Scheduler {
             if !p.active() || !available[i] {
                 continue;
             }
-            if p.stalled(now) && (i != 0 || self.width > 1) {
+            if p.stalled(now) && self.width > 1 {
                 continue;
             }
             if ((healthy || (self.width > 1 && p.sent > p.received)) && p.cautious(now))
@@ -308,7 +298,8 @@ impl Scheduler {
             {
                 continue;
             }
-            if i != 0 && p.received == 0 && p.sent + n as u64 > (4 * BLOCK) as u64 {
+            if self.width > 1 && i != 0 && p.received == 0 && p.sent + n as u64 > (4 * BLOCK) as u64
+            {
                 continue;
             }
             // One useful data block to measure a new or starved lane. No
@@ -357,8 +348,8 @@ impl Scheduler {
                         p.avoid_until = None;
                     }
                 }
-                if !self.paths[0].cautious(now) {
-                    self.pin = 0;
+                if self.paths[self.lead].active() && !self.paths[self.lead].cautious(now) {
+                    self.pin = self.lead;
                 }
             }
             self.previous = None;
@@ -383,7 +374,7 @@ impl Scheduler {
             let i = if self.paths[self.pin].active() {
                 self.pin
             } else {
-                0
+                self.lead
             };
             let lane = &self.paths[i];
             if available[i]
@@ -400,6 +391,9 @@ impl Scheduler {
     }
     pub fn avoid(&mut self, slow: usize, healthy: usize, now: Instant) {
         let p = &mut self.paths[slow];
+        if !p.cautious(now) {
+            self.lagging = Some(slow);
+        }
         p.avoid_until = Some(now + Duration::from_secs(4));
         if self.pin == slow {
             self.pin = healthy;
@@ -440,7 +434,9 @@ impl Scheduler {
     // observation window can close. A lack of ACKs on *all* paths is not
     // positive evidence to duplicate traffic.
     pub fn wake(&mut self, now: Instant, committed: u64) {
-        if self.width == 1 && (self.paths[0].stalled(now) || self.paths[0].queued(now)) {
+        if self.width == 1
+            && (self.paths[self.lead].stalled(now) || self.paths[self.lead].queued(now))
+        {
             self.retry(now, committed, true);
         }
     }
@@ -481,18 +477,19 @@ impl Scheduler {
         at: Instant,
     ) -> Option<usize> {
         let path = &self.paths[from];
-        if !(self.paced || path.validate.is_some()) || !path.needs_repair(now, at) {
+        if !(self.paced || path.validate.is_some() || path.stalled(now))
+            || !path.needs_repair(now, at)
+        {
             return None;
         }
         (0..N)
             .filter(|&i| {
                 let other = &self.paths[i];
                 i != from
-                    && (from == 0 || i == 0)
                     && available[i]
                     && other.active()
                     && other.sent == other.received
-                    && other.received != 0
+                    && (other.received != 0 || path.stalled(now))
                     && !other.cautious(now)
             })
             .min_by(|&a, &b| {
@@ -501,8 +498,7 @@ impl Scheduler {
                     .total_cmp(&self.paths[b].eta(BLOCK, now))
             })
     }
-    // Use fresh deliveries for migration, not speculative sends. The original
-    // channel stays alive for receipts, end markers and control traffic.
+    // Never move the lead on a single burst from a newly attached path.
     fn update_lead(&mut self, now: Instant) {
         let winner = (0..N)
             .filter(|&i| {
@@ -527,19 +523,19 @@ impl Scheduler {
         }
     }
     fn reduce(&mut self, now: Instant, committed: u64) {
-        if self.paths[0].cautious(now) || self.paths[0].queued(now) || self.paths[0].stalled(now) {
+        let lead = &self.paths[self.lead];
+        let i = 1 - self.lead;
+        if !self.paths[i].active()
+            || !lead.active()
+            || lead.cautious(now)
+            || lead.queued(now)
+            || lead.stalled(now)
+            || self.challenge.is_some()
+        {
             self.votes = 0;
             return;
         }
-        // Never evict the current data leader in favor of a degraded anchor.
-        let Some(i) = (1..N)
-            .rev()
-            .filter(|&i| i != self.lead && self.paths[i].active())
-            .min_by_key(|&i| self.recent[i])
-        else {
-            self.votes = 0;
-            return;
-        };
+        self.pin = self.lead;
         let p = &mut self.paths[i];
         let delay = 2000u64 << p.penalties.min(3);
         p.parked = Some(now + Duration::from_millis(delay));
@@ -547,11 +543,7 @@ impl Scheduler {
         self.changes.parks += 1;
         self.best = self.baseline;
         self.reset_sample(committed);
-        self.baseline = if self.width == 2 {
-            self.single_rate
-        } else {
-            0.
-        };
+        self.baseline = 0.;
     }
     pub fn report(
         &mut self,
@@ -637,7 +629,7 @@ impl Scheduler {
             } else {
                 rate
             };
-            self.retry(now, commit, self.paths[0].stalled(now));
+            self.retry(now, commit, self.paths[self.lead].stalled(now));
             return Ok(());
         }
         // Do not vote when the primary did not have a full sampling interval.
@@ -663,18 +655,11 @@ impl Scheduler {
                 for path in self.paths.iter_mut().filter(|p| p.active()) {
                     path.penalties = 0;
                 }
-                if self.width == 2
-                    && commit >= 3 * 1024 * 1024
-                    && self.paths[1..].iter().any(|p| p.active() && p.received > 0)
-                    && !self.retry(now, commit, false)
-                {
-                    self.request = 3;
-                }
             }
         } else {
             // Repeated no-gain windows are evidence of a possible common
             // bottleneck, not proof that every connected path is unusable.
-            self.votes += 1;
+            self.votes = self.votes.saturating_add(1);
             if self.votes >= 3 {
                 self.reduce(now, commit);
             }
@@ -697,22 +682,22 @@ mod tests {
         s.paths[0].rate = 25_000_000.;
         s.paths[1].rate = 12_500_000.;
         for _ in 0..12 {
-            let n = s.choose([true; 3], now, BLOCK).unwrap();
+            let n = s.choose([true; N], now, BLOCK).unwrap();
             s.paths[n].push(BLOCK, now);
         }
         assert_eq!(s.paths[0].sent, 2 * s.paths[1].sent);
-        assert_eq!(s.choose([false, true, false], now, BLOCK), None);
+        assert_eq!(s.choose([false, true], now, BLOCK), None);
         assert_eq!(uplink.paths[0].sent, 0);
         s.paths[1].receipt(BLOCK as u64, now, Duration::ZERO);
-        assert_eq!(s.choose([false, true, false], now, BLOCK), Some(1));
+        assert_eq!(s.choose([false, true], now, BLOCK), Some(1));
         assert_eq!(
-            s.choose([false, true, false], now + Duration::from_secs(3), BLOCK),
+            s.choose([false, true], now + Duration::from_secs(3), BLOCK),
             None
         );
-        assert!(s.report([u64::MAX, 0, 0], 0, now, Duration::ZERO).is_err());
+        assert!(s.report([u64::MAX, 0], 0, now, Duration::ZERO).is_err());
     }
     #[test]
-    fn positive_gain_allows_third_and_shared_bottleneck_retires_it() {
+    fn sustained_gain_keeps_both_paths_active() {
         let now = Instant::now();
         let mut s = Scheduler::new(now);
         s.join(0, now, 0);
@@ -721,24 +706,12 @@ mod tests {
         s.request = 2;
         for n in 1..=9 {
             let elapsed = Duration::from_millis(n * 400);
-            s.paths[0].push(2_000_000, now + elapsed);
-            s.paths[1].push(2_000_000, now + elapsed);
-            s.report(
-                [n * 2_000_000, n * 2_000_000, 0],
-                n * 4_000_000,
-                now + elapsed,
-                elapsed,
-            )
-            .unwrap();
-            match n {
-                1 => assert_eq!(s.request, 2),
-                2 => {
-                    assert_eq!(s.request, 3);
-                    s.join(2, now + elapsed, n * 4_000_000);
-                }
-                5..=9 => assert_eq!(s.width, 2),
-                _ => {}
+            for p in &mut s.paths {
+                p.push(2_000_000, now + elapsed);
             }
+            s.report([n * 2_000_000; N], n * 4_000_000, now + elapsed, elapsed)
+                .unwrap();
+            assert_eq!((s.request, s.width), (2, 2));
         }
     }
 
@@ -761,7 +734,7 @@ mod tests {
                 p.push((bytes / 2) as usize, now + elapsed);
             }
             s.report(
-                [delivered / 2, delivered / 2, 0],
+                [delivered / 2, delivered / 2],
                 delivered,
                 now + elapsed,
                 elapsed,
@@ -780,7 +753,7 @@ mod tests {
         for i in 1..=3 {
             s.paths[0].push(500_000, now);
             s.report(
-                [i * 500_000, 0, 0],
+                [i * 500_000, 0],
                 i * 500_000,
                 now,
                 Duration::from_millis(125 * i),
@@ -791,80 +764,59 @@ mod tests {
         assert_eq!(s.best, 4_000_000.);
         assert!(s.paths[0].acknowledged(1_500_000));
         assert!(
-            s.report([1_500_000, 0, 0], 1_500_000, now, Duration::ZERO)
+            s.report([1_500_000, 0], 1_500_000, now, Duration::ZERO)
                 .is_err()
         );
     }
     #[test]
-    fn replacement_can_rejoin_after_congestion() {
-        // The second dial failed. The third slot is the only live auxiliary.
-        let now = Instant::now();
-        let mut s = Scheduler::new(now);
-        s.join(0, now, 0);
-        s.best = 4_000_000.;
-        s.join(2, now, 0);
-        for n in 1..=19 {
-            let tick = Duration::from_millis(n * 400);
-            let at = now + tick;
-            s.paths[0].push(800_000, at);
-            s.report([n * 800_000, 0, 0], n * 800_000, at, tick)
-                .unwrap();
-            if n == 3 {
-                assert_eq!(s.choose([false, false, true], at, BLOCK), None);
-            }
-            if n > 3 && s.choose([false, false, true], at, BLOCK) == Some(2) {
-                assert_eq!(s.width, 2);
-                return;
-            }
+    fn losing_either_lane_wakes_parked_survivor() {
+        let t = Instant::now();
+        for lost in 0..N {
+            let mut s = Scheduler::new(t);
+            s.join(0, t, 0);
+            s.join(1, t, 0);
+            s.set_lead(lost);
+            s.reduce(t, 0);
+            assert_eq!(s.width, 1);
+            s.lost(lost, t, 0);
+            s.lost(lost, t, 0);
+            assert_eq!(s.width, 1);
+            assert_eq!(s.choose([true; N], t, BLOCK), Some(1 - lost));
+            assert_eq!(s.data_lane([true; N], t, 300, 0, 1 - lost), 1 - lost);
+            s.lost(1 - lost, t, 0);
+            assert_eq!(s.choose([true; N], t, BLOCK), None);
         }
-        panic!("slot three was stranded after a failed second dial");
-    }
-    #[test]
-    fn lost_second_keeps_the_third_and_does_not_count_dead_slots() {
-        let now = Instant::now();
-        let mut s = Scheduler::new(now);
-        for i in 0..3 {
-            s.join(i, now, 0);
-        }
-        s.lost(1, now, 0);
-        s.lost(1, now, 0);
-        assert_eq!(s.width, 2);
-        assert_eq!(s.choose([false, true, true], now, BLOCK), Some(2));
-        s.reduce(now, 0);
-        assert_eq!(s.width, 1);
-        s.lost(2, now, 0);
-        assert!(!s.retry(now + Duration::from_secs(30), 0, false));
     }
     #[test]
     fn stalled_anchor_requires_recent_independent_delivery_for_rescue() {
         let now = Instant::now();
         let mut s = Scheduler::new(now);
         s.join(0, now, 0);
-        s.join(2, now, 0);
+        s.join(1, now, 0);
         s.paths[0].push(BLOCK, now);
-        s.paths[2].push(BLOCK, now);
+        s.paths[1].push(BLOCK, now);
         let later = now + Duration::from_millis(600);
-        assert_eq!(s.rescue([true; 3], later, now), None);
-        s.paths[2].receipt(BLOCK as u64, later, Duration::from_millis(590));
-        assert_eq!(s.rescue([true; 3], later, now), Some(2));
-        assert_eq!(s.rescue([true, true, false], later, now), None);
-        assert_eq!(s.choose([true; 3], later, BLOCK), Some(2));
+        assert_eq!(s.rescue([true; N], later, now), None);
+        s.paths[1].receipt(BLOCK as u64, later, Duration::from_millis(590));
+        assert_eq!(s.rescue([true; N], later, now), Some(1));
+        assert_eq!(s.rescue([true, false], later, now), None);
+        assert_eq!(s.choose([true; N], later, BLOCK), Some(1));
     }
     #[test]
     fn migrating_data_keeps_the_control_lane_and_ignores_a_single_burst() {
         let now = Instant::now();
         let mut s = Scheduler::new(now);
         s.join(0, now, 0);
-        s.join(2, now, 0);
-        s.recent = [160_000, 0, 470_000];
+        s.join(1, now, 0);
+        s.recent = [160_000, 470_000];
         s.update_lead(now);
         assert_eq!(s.lead, 0);
         s.update_lead(now);
-        assert_eq!(s.lead, 2);
+        assert_eq!(s.lead, 1);
         s.reduce(now, 0);
-        assert_eq!(s.width, 2);
+        assert_eq!(s.width, 1);
         assert!(s.live(0));
-        s.lost(2, now, 0);
+        s.lost(1, now, 0);
         assert_eq!(s.lead, 0);
         assert_eq!(s.changes.switches, 2);
     }
@@ -873,7 +825,7 @@ mod tests {
         let now = Instant::now();
         let mut s = Scheduler::new(now);
         s.join(0, now, 0);
-        s.join(2, now, 0);
+        s.join(1, now, 0);
         s.reduce(now, 0);
         let later = now + Duration::from_secs(2);
         assert!(s.retry(later, 0, false));
@@ -893,18 +845,18 @@ mod tests {
         s.join(1, now, 0);
         for n in 1..=30 {
             let t = now + Duration::from_millis(n * 60);
-            let fallback = s.choose([true; 3], t, BLOCK).unwrap();
-            let lane = s.data_lane([true; 3], t, 48 * 1024, 96 * 1024, fallback);
+            let fallback = s.choose([true; N], t, BLOCK).unwrap();
+            let lane = s.data_lane([true; N], t, 48 * 1024, 96 * 1024, fallback);
             assert_eq!(lane, 0);
             s.paths[0].push(48 * 1024, t);
             s.paths[0].receipt(n * 48 * 1024, t, Duration::from_millis(n * 60));
         }
         // Allow an alternate if data actually queues or the primary stalls.
         let t = now + Duration::from_secs(2);
-        assert_eq!(s.data_lane([true; 3], t, BLOCK, 2 * BULK, 1), 1);
+        assert_eq!(s.data_lane([true; N], t, BLOCK, 2 * BULK, 1), 1);
         s.paths[0].push(BLOCK, t);
         assert_eq!(
-            s.data_lane([true; 3], t + Duration::from_secs(1), 100, 100, 1),
+            s.data_lane([true; N], t + Duration::from_secs(1), 100, 100, 1),
             1
         );
     }
@@ -919,13 +871,13 @@ mod tests {
         }
         let later = now + Duration::from_secs(1);
         s.paths[1].push(BLOCK, later);
-        assert_eq!(s.choose([false, true, false], later, BLOCK), None);
+        assert_eq!(s.choose([false, true], later, BLOCK), None);
         s.paths[0].push(BLOCK, later);
-        assert_eq!(s.choose([true, true, false], later, BLOCK), None);
+        assert_eq!(s.choose([true, true], later, BLOCK), None);
         s.paths[0].receipt((2 * BLOCK) as u64, later, Duration::from_secs(1));
-        assert_eq!(s.choose([true, true, false], later, BLOCK), Some(0));
+        assert_eq!(s.choose([true, true], later, BLOCK), Some(0));
         s.paths[1].receipt((2 * BLOCK) as u64, later, Duration::from_secs(1));
-        assert_eq!(s.choose([false, true, false], later, BLOCK), Some(1));
+        assert_eq!(s.choose([false, true], later, BLOCK), Some(1));
     }
 
     #[test]
@@ -944,27 +896,27 @@ mod tests {
             assert!(!s.paths[i].advanced_since(now, later));
         }
         // Both queues must drain, even if one ACK came in just now.
-        assert_eq!(s.choose([true; 3], later, BLOCK), None);
-        assert_eq!(s.rescue([true; 3], later, now), None);
+        assert_eq!(s.choose([true; N], later, BLOCK), None);
+        assert_eq!(s.rescue([true; N], later, now), None);
         s.paths[1].receipt((5 * BLOCK) as u64, later, Duration::from_millis(360));
-        assert_eq!(s.choose([true; 3], later, BLOCK), Some(1));
+        assert_eq!(s.choose([true; N], later, BLOCK), Some(1));
     }
     #[test]
     fn paced_survivor_is_sticky_after_cooldown_and_fails_back_on_disconnect() {
         let now = Instant::now();
         let mut s = Scheduler::new(now);
-        for i in [0, 2] {
+        for i in [0, 1] {
             s.join(i, now, 0);
         }
-        assert_eq!(s.data_lane([true; 3], now, 128, 0, 2), 0);
-        s.avoid(0, 2, now);
+        assert_eq!(s.data_lane([true; N], now, 128, 0, 1), 0);
+        s.avoid(0, 1, now);
         let later = now + Duration::from_secs(8);
-        assert_eq!(s.data_lane([true; 3], later, 48 * 1024, 0, 0), 2);
-        s.lost(2, later, 0);
-        assert_eq!(s.data_lane([true; 3], later, 128, 0, 0), 0);
+        assert_eq!(s.data_lane([true; N], later, 48 * 1024, 0, 0), 1);
+        s.lost(1, later, 0);
+        assert_eq!(s.data_lane([true; N], later, 128, 0, 0), 0);
     }
     #[test]
-    fn draining_bulk_is_not_a_gap_and_does_not_poison_the_next_segment() {
+    fn draining_bulk_is_not_a_gap_and_next_segment_follows_the_proven_lead() {
         let t = Instant::now();
         let mut s = Scheduler::new(t);
         for i in 0..2 {
@@ -980,8 +932,8 @@ mod tests {
         s.avoid(0, 1, now);
         s.paths[0].receipt(2 * BLOCK as u64, now, Duration::from_millis(360));
         assert_eq!(
-            s.data_lane([true; 3], now + Duration::from_secs(1), 1024, 0, 1),
-            0
+            s.data_lane([true; N], now + Duration::from_secs(1), 1024, 0, 1),
+            1
         );
     }
     #[test]
@@ -994,13 +946,13 @@ mod tests {
         s.paced = true;
         s.paths[0].push(BLOCK, t);
         let late = t + Duration::from_millis(350);
-        assert_eq!(s.idle_reserve(0, [true; 3], late, t), None);
+        assert_eq!(s.idle_reserve(0, [true; N], late, t), None);
         s.paths[1].push(BLOCK, t);
-        assert_eq!(s.idle_reserve(0, [true; 3], late, t), None);
+        assert_eq!(s.idle_reserve(0, [true; N], late, t), None);
         s.paths[1].receipt(BLOCK as u64, t, Duration::ZERO);
-        assert_eq!(s.idle_reserve(0, [true; 3], late, t), Some(1));
-        assert_eq!(s.idle_reserve(0, [true; 3], t, t), None);
-        assert_eq!(s.idle_reserve(0, [true, false, true], late, t), None);
+        assert_eq!(s.idle_reserve(0, [true; N], late, t), Some(1));
+        assert_eq!(s.idle_reserve(0, [true; N], t, t), None);
+        assert_eq!(s.idle_reserve(0, [true, false], late, t), None);
     }
     #[test]
     fn a_successful_alternate_is_retained_even_without_bulk_retransmission() {
@@ -1013,12 +965,12 @@ mod tests {
         s.paths[0].push(BLOCK, t);
         s.paths[1].push(BLOCK, t + Duration::from_millis(180));
         let late = t + Duration::from_millis(360);
-        s.report([0, BLOCK as u64, 0], 0, late, Duration::from_millis(360))
+        s.report([0, BLOCK as u64], 0, late, Duration::from_millis(360))
             .unwrap();
         assert_eq!(s.pin, 1);
         assert_eq!(s.changes.rescue, 0);
         let later = t + Duration::from_secs(5);
-        assert_eq!(s.data_lane([true; 3], later, 1024, 2 * BULK, 0), 1);
-        assert_eq!(s.choose([true, false, false], later, BLOCK), None);
+        assert_eq!(s.data_lane([true; N], later, 1024, 2 * BULK, 0), 1);
+        assert_eq!(s.choose([true, false], later, BLOCK), None);
     }
 }

@@ -36,7 +36,7 @@ class Source(socketserver.BaseRequestHandler):
 
 
 class Model:
-    rtt_ms = [85, 105, 125]
+    rtt_ms = [85, 105]
 
     def edge(self, index):
         return cdn.Budget(10*M)
@@ -106,7 +106,7 @@ def trial(exe, count, lane, live, cap, payload, origin=None, rotate=False, dual=
         assert len(target.accepted) == 1
         def delta(key):
             return result['stripe_'+key] - before['stripe_'+key]
-        down = [delta('down_'+str(i)) for i in (1, 2, 3)]
+        down = [delta('down_'+str(i)) for i in (1, 2)]
         if count > 1:
             assert sum(down) == (CHUNK*FRAMES if live else 4*M), down
         return dict(workload='rotate' if rotate else 'paced' if live else 'burst', ips=count,
@@ -115,7 +115,7 @@ def trial(exe, count, lane, live, cap, payload, origin=None, rotate=False, dual=
                     seconds=round(last-start, 4), first_ms=round(gaps[0]*1000),
                     max_gap_ms=round(max(gaps)*1000), gaps_over_300ms=sum(g > .3 for g in gaps),
                     worst_paced_delay_ms=round(max(delays)*1000) if live else '',
-                    lane1_B=down[0], lane2_B=down[1], lane3_B=down[2],
+                    lane1_B=down[0], lane2_B=down[1],
                     rescue_B=delta('remote_rescue_bytes'))
     return cdn.run(exe, count, profile=Model(), origin_exe=origin, workload=workload,
                    dual_stack=dual)
@@ -124,14 +124,14 @@ def trial(exe, count, lane, live, cap, payload, origin=None, rotate=False, dual=
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('exe', type=Path)
-    ap.add_argument('--compare', type=Path, help='original 2.8.1')
+    ap.add_argument('--compare', type=Path, help='previous build')
     ap.add_argument('--origin', type=Path, help='use a different origin binary for interoperability')
     ap.add_argument('--rounds', type=int, default=1)
     ap.add_argument('--output', type=Path)
-    ap.add_argument('--ips', type=int, choices=(1, 2, 3), nargs='+', default=[3])
+    ap.add_argument('--ips', type=int, choices=(1, 2), nargs='+', default=[2])
     ap.add_argument('--dual-stack', action='store_true',
                     help='use --ips 2 with IPv4 in slot 1 and IPv6 in slot 2, requires dual-stack routing or isolated loopback')
-    ap.add_argument('--slow', type=int, choices=(0, 1, 2, 3), default=2,
+    ap.add_argument('--slow', type=int, choices=(0, 1, 2), default=2,
                     help='one-based edge number, 0 shares one cap across all edges')
     ap.add_argument('--cap', type=int, default=128, help='slow edge KiB/s')
     ap.add_argument('--mode', choices=('all','burst','paced','rotate'), default='all',

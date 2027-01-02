@@ -1,17 +1,20 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static DUAL: AtomicU64 = AtomicU64::new(0);
-static TRIPLE: AtomicU64 = AtomicU64::new(0);
+static PAIRS: AtomicU64 = AtomicU64::new(0);
+static TAKEOVER: AtomicU64 = AtomicU64::new(0);
 static MISS: AtomicU64 = AtomicU64::new(0);
 static SHRINK: AtomicU64 = AtomicU64::new(0);
 static REPLAY: AtomicU64 = AtomicU64::new(0);
-static UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static DOWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-pub(super) fn joined(i: usize) {
-    if i == 1 {
-        DUAL.fetch_add(1, Relaxed);
-    } else if i == 2 {
-        TRIPLE.fetch_add(1, Relaxed);
-    }
+static UP: [AtomicU64; super::N] = [const { AtomicU64::new(0) }; super::N];
+static DOWN: [AtomicU64; super::N] = [const { AtomicU64::new(0) }; super::N];
+pub(super) fn joined() {
+    DUAL.fetch_add(1, Relaxed);
+}
+pub(super) fn paired() {
+    PAIRS.fetch_add(1, Relaxed);
+}
+pub(super) fn takeover() {
+    TAKEOVER.fetch_add(1, Relaxed);
 }
 pub(super) fn missed() {
     MISS.fetch_add(1, Relaxed);
@@ -23,18 +26,10 @@ static REMOTE_PARK: AtomicU64 = AtomicU64::new(0);
 static REMOTE_PROBE: AtomicU64 = AtomicU64::new(0);
 static REMOTE_SWITCH: AtomicU64 = AtomicU64::new(0);
 static REMOTE_RETRY: AtomicU64 = AtomicU64::new(0);
-static HEDGE: AtomicU64 = AtomicU64::new(0);
-pub(super) fn hedge() {
-    HEDGE.fetch_add(1, Relaxed);
-}
-static FALLBACK: AtomicU64 = AtomicU64::new(0);
 static JOIN_FAILED: AtomicU64 = AtomicU64::new(0);
 static DISCONNECTED: AtomicU64 = AtomicU64::new(0);
 pub(super) fn enabled() {
     REPORTS.fetch_add(1, Relaxed);
-}
-pub(super) fn substitute() {
-    FALLBACK.fetch_add(1, Relaxed);
 }
 pub(super) fn failed_open() {
     JOIN_FAILED.fetch_add(1, Relaxed);
@@ -80,9 +75,8 @@ pub(super) fn down(i: usize, n: usize) {
 pub(crate) fn append(v: &mut Vec<(&'static str, u64)>) {
     for (name, s) in [
         ("stripe_dual", &DUAL),
-        ("stripe_triple", &TRIPLE),
-        ("stripe_hedge", &HEDGE),
-        ("stripe_substitute", &FALLBACK),
+        ("stripe_pair_sessions", &PAIRS),
+        ("stripe_takeover", &TAKEOVER),
         ("stripe_open_failed", &JOIN_FAILED),
         ("stripe_disconnected", &DISCONNECTED),
         ("stripe_reprobe", &PROBES),
@@ -97,10 +91,8 @@ pub(crate) fn append(v: &mut Vec<(&'static str, u64)>) {
         ("stripe_rescue_bytes", &REPLAY),
         ("stripe_up_1", &UP[0]),
         ("stripe_up_2", &UP[1]),
-        ("stripe_up_3", &UP[2]),
         ("stripe_down_1", &DOWN[0]),
         ("stripe_down_2", &DOWN[1]),
-        ("stripe_down_3", &DOWN[2]),
     ] {
         v.push((name, s.load(Relaxed)));
     }

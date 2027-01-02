@@ -39,7 +39,7 @@ assert launcher.find('intent-filter/category').get(a+'name') == 'android.intent.
 assert launcher.get(a+'label') == app.get(a+'label') and launcher.get(a+'icon') == app.get(a+'icon')
 assert not any(x.get(a+'name')=='android.permission.QUERY_ALL_PACKAGES' for x in m.findall('uses-permission'))
 for x in (root/'android/res').rglob('*.xml'): ET.parse(x)
-assert '2.8.1-fix1' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
+assert '2.8.2' == tomllib.loads((root/'Cargo.toml').read_text(encoding='utf8'))['package']['version']
 templates=root/'docs'/'cdn'
 client=json.loads((templates/'client-outbound.template.json').read_text(encoding='utf8'))
 origin=json.loads((templates/'kr-inbound.template.json').read_text(encoding='utf8'))
@@ -53,7 +53,7 @@ assert client['tls']['enabled'] and not client['tls'].get('insecure')
 assert origin['tls']['enabled'] and origin['tls']['alpn']==['h2']
 assert (root/'vendor/sb-cdn/src/enc.rs').is_file()
 assert (root/'android/src/net/sbx/rust/LinkFamily.java').is_file()
-assert 'sb-rust R2.8.1-fix1' in (root/'Push-R2.ps1').read_text(encoding='utf8')
+assert 'sb-rust R2.8.2' in (root/'Push-R2.ps1').read_text(encoding='utf8')
 hop=json.loads((root/'examples/hy2-hop.json').read_text(encoding='utf8'))['outbounds'][1]
 assert hop['type']=='hysteria2' and 'server_port' not in hop
 assert hop['server_ports']==['30000:40000'] and hop['hop_interval']=='45s'
@@ -64,14 +64,14 @@ assert 'getPackageInfo(getPackageName(),0).versionName' in (root/'android/src/ne
 ci=(root/'.github/workflows/rust-r2.yml').read_text(encoding='utf8')
 assert 'test ! -e dist/yacd' in ci and 'sb-rust yacd examples' not in ci
 assert ci.count('actions/download-artifact@') == ci.count('actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333') == 3
-assert '"revision":"sb-2.8.1-fix1","url":"sb-transport.js"' in (dashboard/'sw.js').read_text('utf8')
+assert '"revision":"sb-2.8.2","url":"sb-transport.js"' in (dashboard/'sw.js').read_text('utf8')
 transport=(dashboard/'sb-transport.js').read_text('utf8')
 counters=(root/'vendor/sb-h2/src/mux_stats.rs').read_text('utf8')
 for key in ('posted_tx','read_rx','tcp_opened','tcp_live','posts','in_flight','reused','pool_waits','header_timeouts'):
     assert key in transport and '"'+key+'"' in counters, key
-assert ci.count('sb-rust-R281F1-lock')==4 and 'sb-rust-R270-lock' not in ci
+assert ci.count('sb-rust-R282-lock')==4 and 'sb-rust-R270-lock' not in ci
 for script in ('xmux_delivery.py','probe_loopback.py','check_mux_pair.py','transport_panel.cjs','single_probe.cjs','quic_family.py','quic_yacd.py',
-               'node_ipv6.py','mux_loopback.py','remote_yacd.py','cdn_xmux.py','cdn_stripe.py','cdn_peak.py','cdn_media.py','migrate_xmux.py','hy2_hop.py','linux_hy2_nft.py','window_rtt.py','linux_lan_dns.py',
+               'node_ipv6.py','mux_loopback.py','remote_yacd.py','cdn_xmux.py','cdn_stripe.py','cdn_peak.py','cdn_media.py','cdn_pair.py','migrate_xmux.py','hy2_hop.py','linux_hy2_nft.py','window_rtt.py','linux_lan_dns.py',
                'dns_rules.py','dns_concurrent.py','dns_transport.py',
                'dns_deadline.py','linux_reply.py','sniff_records.py'):
     assert (root/'scripts'/script).is_file() and script in ci
@@ -97,7 +97,7 @@ assert 'NET_CAPABILITY_NOT_VPN' in (mobile/'Monitor.java').read_text(encoding='u
 families=(root/'vendor/clash-lib/src/proxy/utils/family_race.rs').read_text(encoding='utf-8')
 assert 'pub(crate) async fn sequential<' in families and 'tokio::select!' not in families
 assert (root/'tests/ipv6_order.rs').is_file() and (root/'docs/R2.6.4.md').is_file()
-assert any(p['name']=='sb-rust' and p['version']=='2.8.1-fix1'
+assert any(p['name']=='sb-rust' and p['version']=='2.8.2'
            for p in tomllib.loads((root/'Cargo.lock').read_text(encoding='utf8'))['package'])
 for file in ('relay.rs','window.rs'):
     assert (root/'vendor/sb-h2/src'/file).is_file()
@@ -109,7 +109,7 @@ for term in ('type route hook output', 'ct direction reply', 'oifname @active_tu
              'iifname @active_lan', 'ct status dnat ct mark 0', 'meta mark 0', 'meta mark set {mark:#x}', 'timeout {LEASE_SECONDS}'):
     assert term in reply, term
 assert all(term not in reply for term in ('ct mark set', 'dport ', 'sport ', 'hook input', 'hook forward'))
-assert '-p watfaq-netstack' in ci and 'SB-Rust 2.8.1-fix1 (' in ci
+assert '-p watfaq-netstack' in ci and 'SB-Rust 2.8.2 (' in ci
 assert 'conf.tun.so_mark.map(u32::from)' in (root/'src/lib.rs').read_text('utf8')
 assert 'sudo unshare --net python3 -B scripts/linux_reply.py' in ci
 assert 'platforms;android-36' in ci and 'platforms/android-36/android.jar' in apk
@@ -117,10 +117,10 @@ assert 'HotspotPolicyTest' in apk and 'updateHotspot' in exported
 assert 'scripts/mixed_smoke.py' in ci
 assert 'scripts/dashboard_lifecycle.py' in ci
 assert 'hotspotStats' in exported and (root/'scripts/Test-Hotspot.ps1').is_file()
-assert (root/'docs/R2.8.1-fix1.md').is_file()
+assert (root/'docs/R2.8.2.md').is_file()
 assert (root/'vendor/sb-cdn/src/stripe/edges.rs').is_file()
 assert 'stripe_remote_reprobe' in transport and 'edgePanel(edges)' in transport
-assert 'replacement_can_rejoin_after_congestion' in (root/'vendor/sb-cdn/src/stripe/schedule.rs').read_text('utf8')
+assert 'losing_either_lane_wakes_parked_survivor' in (root/'vendor/sb-cdn/src/stripe/schedule.rs').read_text('utf8')
 assert 'R280-lock' not in ci
 assert 'scripts/cdn_stripe.py' in ci and 'stripe_dual' in transport
 assert (root/'vendor/sb-cdn/src/stripe/schedule.rs').is_file()
@@ -176,4 +176,4 @@ assert 'SB-XHTTP active RTT' in h2 and 'SB-XHTTP active RTT' in (root/'scripts/w
 assert 'deliveryPanel(delivery)' in transport and 'gain_bps' in transport
 for name in ['link.rs','link/wire.rs','link/tests.rs']:
     assert (root/'vendor/sb-h2/src'/name).is_file()
-print('R2.8.1-fix1 source audit passed')
+print('R2.8.2 source audit passed')

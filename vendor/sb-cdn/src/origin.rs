@@ -454,7 +454,8 @@ impl Origin {
         let striped = self.xmux && negotiated && field(req.headers(), STRIPE, VERSION);
         let link = (!striped && self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
         let reports = striped && field(req.headers(), STRIPE_STATUS, VERSION);
-        let prefix = if reports { STATUS_PREAMBLE } else if striped { STRIPE_PREAMBLE } else if link.as_ref().is_some_and(|l| l.negotiated()) {
+        let paired = reports && field(req.headers(), PAIR, VERSION);
+        let prefix = if paired { PAIR_PREAMBLE } else if reports { STATUS_PREAMBLE } else if striped { STRIPE_PREAMBLE } else if link.as_ref().is_some_and(|l| l.negotiated()) {
             REPAIR_PREAMBLE
         } else if link.is_some() {
             LINK_PREAMBLE
@@ -464,17 +465,7 @@ impl Origin {
         timeout(REQUEST, send(&mut tx, Bytes::from_static(prefix), false)).await??;
         let (mut wire, other) = duplex(BUFFER);
         let (mut down, up) = tokio::io::split(other);
-        let dispatch = async {
-            let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
-            let (plain, inner) = duplex(BUFFER);
-            if striped {
-                tokio::try_join!(keys.pump(wire, inner),self.pairs.serve(plain,reports,|io|relay(io,None)))?;
-            } else {
-                tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let response = async {
+        let response = async move {
             let mut buf = vec![0; FRAME + 4];
             loop {
                 let n = tokio::select! {
@@ -496,36 +487,74 @@ impl Origin {
             }
             Ok::<_, anyhow::Error>(())
         };
-        if negotiated {
-            // Keep draining buffered download DATA after dispatch completes.
-            // A target may half-close first. Bound that state by inactivity,
-            // not by the total time spent uploading.
-            let session = &registration.session;
-            let transfer = async {
-                tokio::try_join!(dispatch, session.assemble(up))?;
-                Ok::<_, anyhow::Error>(())
+        if paired {
+            let (source, ready) = tokio::sync::oneshot::channel();
+            let dispatch = async move {
+                let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
+                let (plain, inner) = duplex(BUFFER);
+                source.send(plain).map_err(|_| anyhow::anyhow!("CDN pair closed"))?;
+                keys.pump(wire, inner).await
             };
-            tokio::pin!(transfer);
-            tokio::pin!(response);
-            tokio::select! {
-                result=&mut transfer=>{result?;return response.await;}
-                result=&mut response=>result?,
+            let logical = async move {
+                let plain = ready.await?;
+                self.pairs.serve(plain, true, true, |io| relay(io, None)).await
+            };
+            // A reset on the first GET must close only its pipe. The registry
+            // and the single target socket live until the logical stream ends.
+            // Both futures are owned by this request and cancelled on shutdown.
+            let physical = async move {
+                let _hold = registration;
+                finish_transfer(&_hold.session, up, dispatch, response).await
+            };
+            let (wire_result, stream_result) = tokio::join!(physical, logical);
+            stream_result?;
+            return wire_result;
+        }
+        let dispatch = async {
+            let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
+            let (plain, inner) = duplex(BUFFER);
+            if striped {
+                tokio::try_join!(keys.pump(wire, inner),self.pairs.serve(plain,reports,false,|io|relay(io,None)))?;
+            } else {
+                tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
             }
-            loop {
-                let seq = lock(&session.queue).next;
-                match timeout(STALL, &mut transfer).await {
-                    Ok(result) => return result,
-                    Err(_) if seq == lock(&session.queue).next => {
-                        bail!("CDN upload idle after EOF")
-                    }
-                    Err(_) => {}
-                }
-            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if negotiated {
+            return finish_transfer(&registration.session, up, dispatch, response).await;
         }
         tokio::select! {
             r=dispatch=>r,
             r=registration.session.assemble(up)=>r,
             r=response=>r,
+        }
+    }
+}
+
+// A target may half-close first. Bound that state by upload inactivity,
+// not by total upload time. Drain any data already written to the GET.
+async fn finish_transfer(
+    session: &Session,
+    up: tokio::io::WriteHalf<DuplexStream>,
+    dispatch: impl Future<Output = Result<()>>,
+    response: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let transfer = async move {
+        tokio::try_join!(dispatch, session.assemble(up))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::pin!(transfer);
+    tokio::pin!(response);
+    tokio::select! {
+        result=&mut transfer=>{result?;return response.await;}
+        result=&mut response=>result?,
+    }
+    loop {
+        let seq = lock(&session.queue).next;
+        match timeout(STALL, &mut transfer).await {
+            Ok(result) => return result,
+            Err(_) if seq == lock(&session.queue).next => bail!("CDN upload idle after EOF"),
+            Err(_) => {}
         }
     }
 }

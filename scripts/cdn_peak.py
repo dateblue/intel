@@ -26,8 +26,8 @@ class Schedule:
         self.delayed = False
         self.warm = cdn.Budget(4*M)
         self.shared = cdn.Budget(2*M)
-        self.restored = [cdn.Budget(4*M) for _ in range(3)]
-        self.wire = [[0]*3 for _ in range(3)]
+        self.restored = [cdn.Budget(4*M) for _ in range(2)]
+        self.wire = [[0]*2 for _ in range(3)]
 
     def edge(self, slot):
         profile = self
@@ -59,30 +59,24 @@ class Schedule:
         return Shaper()
 
 
-def trial(exe, kind, payload, check, origin=None, rtt_ms=(0, 0, 0)):
+def trial(exe, kind, payload, check, origin=None, rtt_ms=(0, 0)):
     profile = Schedule(kind, rtt_ms)
-    missing = kind == "substitute"
-    count = 3 if missing or kind == "slow-join" else 2
-    dt = cdn.run(exe, count, first=True, missing=missing, payload=payload,
+    count = 2
+    dt = cdn.run(exe, count, first=True, payload=payload,
                  profile=profile, origin_exe=origin)
     m = profile.stats
     if check:
         assert m["stripe_feedback_sessions"] > 0, m
         assert {v["slot"] for v in profile.views} == set(range(1, count+1)), profile.views
-        assert sum(v["down"] for v in profile.views) == sum(m[f"stripe_down_{i}"] for i in (1,2,3))
-        assert sum(v["up"] for v in profile.views) == sum(m[f"stripe_up_{i}"] for i in (1,2,3))
-        if missing:
-            assert m["stripe_substitute"] == m["stripe_triple"] == 1, m
-            assert m["stripe_dual"] == m["stripe_down_2"] == 0, m
-            assert m["stripe_open_failed"] == 1 and m["stripe_down_3"] > 0, m
-            assert next(v for v in profile.views if v["slot"] == 2)["failures"] == 1
+        assert sum(v["down"] for v in profile.views) == sum(m[f"stripe_down_{i}"] for i in (1,2))
+        assert sum(v["up"] for v in profile.views) == sum(m[f"stripe_up_{i}"] for i in (1,2))
+        assert m["stripe_pair_sessions"] > 0, m
     if origin:
         assert m["stripe_dual"] and m["stripe_down_2"] > 0
-        assert not m.get("stripe_feedback_sessions")
+        assert not m.get("stripe_pair_sessions")
     return dict(scenario=kind, seconds=round(dt, 4), Mbps=round(8*len(payload)/dt/1e6, 3),
                 after_aux_wire_MiB=round(sum(profile.wire[2][1:])/M, 3),
-                down_1=m["stripe_down_1"], down_2=m["stripe_down_2"], down_3=m["stripe_down_3"],
-                hedge=m.get("stripe_hedge", ""),
+                down_1=m["stripe_down_1"], down_2=m["stripe_down_2"],
                 remote_rescue=m.get("stripe_remote_rescue_bytes", ""),
                 remote_parks=m.get("stripe_remote_narrow", ""),
                 remote_probes=m.get("stripe_remote_reprobe", ""),
@@ -97,10 +91,10 @@ def main():
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--size", type=int, default=52, help="payload MiB")
     ap.add_argument("--output", type=Path)
-    ap.add_argument("--rtt-ms", nargs=3, type=int, default=(0, 0, 0), metavar=("IP1","IP2","IP3"),
+    ap.add_argument("--rtt-ms", nargs=2, type=int, default=(0, 0), metavar=("IPv6","IPv4"),
                     help="add pipelined TCP proxy delays on each edge, in milliseconds (RTT)")
-    ap.add_argument("--cases", nargs="+", choices=["recovery","substitute","slow-primary","shared","slow-join","pause-primary"],
-                    default=["substitute"])
+    ap.add_argument("--cases", nargs="+", choices=["recovery","slow-primary","shared","slow-join","pause-primary"],
+                    default=["recovery"])
     args = ap.parse_args()
     if args.size <= 0 or args.rounds < 1:
         ap.error("positive size and rounds required")
@@ -113,17 +107,17 @@ def main():
         previous = str(args.compare.resolve())
         for client, origin in ((exe, previous), (previous, exe)):
             trial(client, "recovery", os.urandom(12*M), False, origin, args.rtt_ms)
-        print("PASS both directions of 2.8.0 / 2.8.1-fix1 SBX4 interoperability")
+        print("PASS both directions of previous / 2.8.2 legacy interoperability")
         return
-    builds = [("2.8.1-fix1", exe)]
+    builds = [("2.8.2", exe)]
     if args.compare:
-        builds.insert(0, ("2.8.0", str(args.compare.resolve())))
+        builds.insert(0, ("previous", str(args.compare.resolve())))
     payload = os.urandom(args.size*M)
     rows = []
     for kind in args.cases:
         for i in range(args.rounds):
             for name, binary in builds[::1 if i%2 == 0 else -1]:
-                result = trial(binary, kind, payload, name=="2.8.1-fix1", rtt_ms=args.rtt_ms)
+                result = trial(binary, kind, payload, name=="2.8.2", rtt_ms=args.rtt_ms)
                 row = dict(version=name, trial=i+1, MiB=args.size, **result)
                 if any(args.rtt_ms):
                     row.update({f"rtt_{i+1}_ms": r for i, r in enumerate(args.rtt_ms)})
