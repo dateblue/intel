@@ -9,6 +9,7 @@ pub(super) enum Frame {
     End(u64),
     Accepted(u64),
     Ready,
+    Status(metrics::Changes),
 }
 impl Frame {
     // Encode once. The queue and the uncommitted range share these bytes.
@@ -42,6 +43,13 @@ impl Frame {
                 b.put_u64(n);
             }
             Self::Ready => b.put_u8(5),
+            Self::Status(c) => {
+                b.put_u8(6);
+                b.put_u32(c.parks);
+                b.put_u32(c.reprobes);
+                b.put_u32(c.switches);
+                b.put_u64(c.rescue);
+            }
         }
         b.freeze()
     }
@@ -71,6 +79,22 @@ impl Frame {
                 3 => Self::End(r.read_u64().await?),
                 4 => Self::Accepted(r.read_u64().await?),
                 5 => Self::Ready,
+                6 => {
+                    let c = metrics::Changes {
+                        parks: r.read_u32().await?,
+                        reprobes: r.read_u32().await?,
+                        switches: r.read_u32().await?,
+                        rescue: r.read_u64().await?,
+                    };
+                    ensure!(
+                        c.parks <= 1024
+                            && c.reprobes <= 1024
+                            && c.switches <= 1024
+                            && c.rescue <= 4 * WINDOW,
+                        "invalid CDN status"
+                    );
+                    Self::Status(c)
+                }
                 _ => anyhow::bail!("unrecognized stripe frame"),
             })
         })
@@ -179,6 +203,23 @@ mod tests {
         assert_eq!(rx.end, Some(rx.next));
         assert!(rx.push(0, 6, x).is_err());
         Ok(())
+    }
+    #[tokio::test]
+    async fn status_is_bounded_and_not_a_receipt() {
+        let c = metrics::Changes {
+            parks: 1,
+            reprobes: 2,
+            switches: 3,
+            rescue: 172,
+        };
+        let data = Frame::Status(c).encode();
+        assert!(matches!(Frame::read(&mut &data[..]).await.unwrap(),Frame::Status(v) if v==c));
+        let bad = Frame::Status(metrics::Changes {
+            rescue: u64::MAX,
+            ..c
+        })
+        .encode();
+        assert!(Frame::read(&mut &bad[..]).await.is_err());
     }
     #[tokio::test]
     async fn reject_unknown_and_oversize() {

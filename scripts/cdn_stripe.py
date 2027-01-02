@@ -41,6 +41,24 @@ class Edge(socketserver.BaseRequestHandler):
         with socket.create_connection((lb.H, s.origin), 15) as upstream:
             for conn in (upstream, self.request):
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if s.rtt_ms:
+                from window_rtt import delayed_pipe
+                # The two directions advance independently. A per-read sleep
+                # would incorrectly impose an extra throughput limit.
+                delay = s.rtt_ms / 2000
+                class Downstream:
+                    def sendall(_, data):
+                        s.budget.pause(len(data))
+                        s.sent += len(data)
+                        self.request.sendall(data)
+
+                    def shutdown(_, how):
+                        self.request.shutdown(how)
+
+                threading.Thread(target=delayed_pipe, args=(self.request, upstream, delay),
+                                 daemon=True).start()
+                delayed_pipe(upstream, Downstream(), delay)
+                return
             threading.Thread(target=mux.forward, args=(self.request, upstream), daemon=True).start()
             try:
                 while data := upstream.recv(32768):
@@ -55,7 +73,7 @@ class Edge(socketserver.BaseRequestHandler):
 
 
 def run(exe, count, first=False, cut=False, previous=None, size=12, missing=False,
-        shared=False, mode="h2", payload=None, rate=4*M, edge_rates=None):
+        shared=False, mode="h2", payload=None, rate=4*M, edge_rates=None, profile=None, origin_exe=None, mixed_slots=False):
     scenario = "asymmetric" if edge_rates else "shared" if shared else "separate"
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), contextlib.ExitStack() as st:
         lb.certs()
@@ -78,6 +96,9 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
             cap = edge_rates[i] * M if edge_rates else rate
             server.sent = 0
             server.budget = budget if shared else Budget(cap)
+            if profile is not None:
+                server.budget = profile.edge(i)
+            server.rtt_ms = profile.rtt_ms[i] if profile is not None else 0
             server.cut = 800000 if i == 1 and cut else 0
             port = server.server_address[1]
             edges.append(server)
@@ -94,17 +115,29 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
         srv, cli = edge_pair(exe, origin, port, socks, True, mode)
         if count > 1:
             cli['outbounds'][0]['transport']['cdn_ips'] = ips
+        if mixed_slots:
+            # An IPv4-only uplink must not renumber the remaining entries.
+            assert count == 2 and not missing
+            cli['outbounds'][0]['transport']['cdn_ips'] = [ips[0], '::1', ips[1]]
+            cli['dns'] = dict(final='dns_direct', servers=[
+                dict(type='udp', tag='dns_direct', server=lb.H, server_port=9)])
+            cli['outbounds'][0]['domain_resolver'] = dict(server='dns_direct', strategy='ipv4_only')
         cli['experimental'] = dict(clash_api=dict(external_controller=f'{lb.H}:{ctl}', secret=token))
 
+        slot_data = []
         def stats():
             with contextlib.closing(http.client.HTTPConnection(lb.H, ctl, timeout=5)) as c:
                 c.request('GET', '/sb/transport', headers={'Authorization': 'Bearer ' + token})
                 r = c.getresponse()
                 assert r.status == 200
-                return json.loads(r.read())['cdn_xmux']
+                body = json.loads(r.read())
+                slot_data[:] = body.get('cdn_edges', [])
+                if profile is not None:
+                    profile.views = slot_data
+                return body['cdn_xmux']
 
         try:
-            jobs = [lb.start(st, previous or exe, srv, 'origin.json'), lb.start(st, exe, cli, 'client.json')]
+            jobs = [lb.start(st, previous or origin_exe or exe, srv, 'origin.json'), lb.start(st, exe, cli, 'client.json')]
             for p in (origin, socks, ctl):
                 for _ in range(180):
                     assert all(j.poll() is None for j in jobs)
@@ -145,6 +178,13 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
                 time.sleep(.05)
             m = stats()
             assert m['active'] == 0, m
+            if mixed_slots:
+                assert {e['slot'] for e in slot_data} == {1, 3}, slot_data
+                assert all(e['down'] > 0 for e in slot_data), slot_data
+                assert sum(e['down'] for e in slot_data) == m['stripe_down_1'] + m['stripe_down_2']
+                print('PASS mixed-family config, IPv4-only slots 1 and 3')
+            if profile is not None:
+                profile.stats = m
             if payload is not None:
                 print("MEASURE", scenario, count,
                       f"{dt:.5f}", f"{8*len(payload)/dt/1e6:.3f}", *[e.sent for e in edges], flush=True)
@@ -155,7 +195,10 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
                 assert m['stripe_dual'] == 0 and not any(e.sent for e in edges[1:])
             else:
                 slot = 3 if missing else 2
-                assert m['stripe_triple' if missing else 'stripe_dual'] and m[f'stripe_down_{slot}'] > 0, m
+                if profile is None:
+                    assert m['stripe_triple' if missing else 'stripe_dual'] and m[f'stripe_down_{slot}'] > 0, m
+                else:
+                    assert m['stripe_down_1'] + m['stripe_down_2'] + m['stripe_down_3'] >= len(payload), m
                 assert all(e.sent > 0 for e in edges[:2])
                 if cut or missing:
                     assert m['stripe_failed'] > 0, m
@@ -208,3 +251,4 @@ if __name__ == '__main__':
         run(binary, 3, first=True)
         run(binary, 2, cut=True, size=6)
         run(binary, 3, missing=True, size=6)
+        run(binary, 2, first=True, size=8, mixed_slots=True)

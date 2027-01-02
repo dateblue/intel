@@ -2,8 +2,12 @@
 mod enc;
 mod client;
 mod stripe;
-pub use stripe::OpenLane;
+pub use stripe::{OpenLane, edges::{edge_views, EdgeHistory}};
 const STRIPE: &str = "x-sbxhttp-stripe";
+// Optional origin-to-client dispatch notices. SBX4 framing stays unchanged
+// when either peer is 2.8.0 or a proxy removes the extra offer.
+const STRIPE_STATUS:&str="x-sbxhttp-stripe-status";
+const STATUS_PREAMBLE:&[u8;4]=b"SBX5";
 const STRIPE_PREAMBLE: &[u8;4]=b"SBX4";
 #[cfg(target_os="linux")]
 pub mod origin;

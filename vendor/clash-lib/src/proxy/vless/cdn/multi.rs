@@ -4,7 +4,9 @@ use super::*;
 use anyhow::{Result, ensure};
 use std::net::{IpAddr, SocketAddr};
 
+type Histories = std::collections::VecDeque<(xmux::Scope, Arc<sb_cdn::EdgeHistory>)>;
 pub(super) struct Edge {
+    histories: Mutex<Histories>,
     addr: SocketAddr,
     client: sb_cdn::Client,
     protocol: String,
@@ -15,6 +17,7 @@ pub(super) struct Edge {
 impl Edge {
     pub(super) fn new(ip: IpAddr, port: u16, client: sb_cdn::Client, proto: &str) -> Arc<Self> {
         Arc::new(Self {
+            histories: Default::default(),
             addr: SocketAddr::new(ip, port),
             client,
             protocol: proto.to_owned(),
@@ -22,6 +25,25 @@ impl Edge {
             h3: xmux::Pool::h3(),
             failed_h3: Mutex::new(None),
         })
+    }
+    fn history(
+        &self,
+        sess: &Session,
+        stamp: u64,
+        name: &str,
+        slot: usize,
+    ) -> Arc<sb_cdn::EdgeHistory> {
+        let key = xmux::scope_for(sess, self.addr, stamp);
+        let mut book = self.histories.lock().unwrap();
+        if let Some((_, h)) = book.iter().find(|(k, _)| k == &key) {
+            return h.clone();
+        }
+        if book.len() >= 8 {
+            book.pop_front();
+        }
+        let h = sb_cdn::EdgeHistory::new(stamp, name, slot);
+        book.push_back((key, h.clone()));
+        h
     }
     async fn open(
         &self,
@@ -97,16 +119,17 @@ pub(super) async fn connect(
     let mut candidates: Vec<_> = route
         .peers
         .iter()
-        .filter(|e| match policy {
+        .enumerate()
+        .filter(|(_, e)| match policy {
             "ipv4_only" => e.addr.is_ipv4(),
             "ipv6_only" => e.addr.is_ipv6(),
             _ => true,
         })
-        .cloned()
+        .map(|(i, e)| (e.clone(), e.history(sess, stamp, h.name(), i + 1)))
         .collect();
     // Cache the ranking for the duration of this dial. Pools can change
     // underneath a concurrent sort and must not change the comparison order.
-    candidates.sort_by_cached_key(|e| {
+    candidates.sort_by_cached_key(|(e, history)| {
         let h2 = || e.h2.edge_rank(sess, e.addr, stamp);
         let h3 = || e.h3.edge_rank(sess, e.addr, stamp);
         let score = match e.protocol.as_str() {
@@ -114,11 +137,19 @@ pub(super) async fn connect(
             "auto" => h3().min(h2()),
             _ => h2(),
         };
-        (e.addr.is_ipv6() == (policy == "prefer_ipv4"), score)
+        let (cooling, delivery) = history.rank();
+        (
+            e.addr.is_ipv6() == (policy == "prefer_ipv4"),
+            cooling,
+            score.0,
+            score.1,
+            delivery,
+            score.2,
+        )
     });
     let mut selected = None;
     let mut error = None;
-    for (i, e) in candidates.iter().enumerate() {
+    for (i, (e, history)) in candidates.iter().enumerate() {
         ensure!(
             stamp == quic_dial::epoch(),
             "uplink changed before CDN dial"
@@ -133,14 +164,20 @@ pub(super) async fn connect(
                 selected = Some((i, v));
                 break;
             }
-            Ok(Err(e)) => error = Some(e),
-            Err(e) => error = Some(e.into()),
+            Ok(Err(e)) => {
+                history.failed();
+                error = Some(e);
+            }
+            Err(e) => {
+                history.failed();
+                error = Some(e.into());
+            }
         }
     }
     let Some((i, (pending, chain, slot))) = selected else {
         return Err(error.unwrap_or_else(|| anyhow::anyhow!("no available CDN peer")));
     };
-    let primary = &candidates[i];
+    let (primary, primary_history) = &candidates[i];
     let paired = pending.striped;
     let tunnel = pending.authenticate(&primary.client.key).await?;
     ensure!(
@@ -151,11 +188,13 @@ pub(super) async fn connect(
     let stream: AnyStream = if paired && candidates.len() > 1 {
         // The futures own neither a socket nor a lease until bulk traffic is observed.
         let mut extras: Vec<sb_cdn::OpenLane> = Vec::new();
-        for e in candidates
+        let mut paths = vec![primary_history.clone()];
+        for (e, history) in candidates
             .iter()
             .skip(i + 1)
             .chain(candidates.iter().take(i))
         {
+            paths.push(history.clone());
             let (e, sess, resolver, tag) = (
                 e.clone(),
                 sess.clone(),
@@ -171,7 +210,7 @@ pub(super) async fn connect(
                 Ok(io.retain(lease))
             }));
         }
-        Box::new(tunnel.retain(slot).striped(extras).await?)
+        Box::new(tunnel.retain(slot).striped(extras, paths).await?)
     } else {
         // A 2.7.x origin has selected its normal prefix. Do not send a join or retry VLESS.
         let stream: AnyStream = match slot.as_ref().and_then(|s| s.meter.clone()) {

@@ -3,7 +3,7 @@ use super::SocketMark;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Scope {
+pub(crate) struct Scope {
     pub(super) peer: SocketAddr,
     pub(super) epoch: u64,
     pub(super) interface: Option<(bool, String, u32, Option<Ipv4Addr>, Option<Ipv6Addr>)>,

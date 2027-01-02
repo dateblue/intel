@@ -1,6 +1,7 @@
 //! A single VLESS byte stream over independently encrypted CDN sessions.
 //! No HTTP-visible join secret, no duplicate destination opens, and no second
 //! path on short TCP flows. Both senders run the same scheduler independently.
+pub(crate) mod edges;
 pub(crate) mod metrics;
 mod schedule;
 mod wire;
@@ -48,7 +49,12 @@ mod registry {
         }
     }
     impl Registry {
-        pub(crate) async fn serve<F, Fut>(&self, mut io: DuplexStream, relay: F) -> Result<()>
+        pub(crate) async fn serve<F, Fut>(
+            &self,
+            mut io: DuplexStream,
+            reports: bool,
+            relay: F,
+        ) -> Result<()>
         where
             F: FnOnce(DuplexStream) -> Fut + Send,
             Fut: Future<Output = Result<()>> + Send,
@@ -87,7 +93,10 @@ mod registry {
             }
             let _hold = Hold(self, id);
             let (app, link) = tokio::io::duplex(crate::BUFFER);
-            tokio::try_join!(drive(Box::new(io), link, rx, None, None), relay(app))?;
+            tokio::try_join!(
+                drive(Box::new(io), link, rx, None, None, reports),
+                relay(app)
+            )?;
             Ok(())
         }
     }
@@ -96,6 +105,9 @@ mod registry {
 pub(crate) use registry::Registry;
 
 struct Dial {
+    paths: Vec<std::sync::Arc<edges::EdgeHistory>>,
+    samples: [edges::Samples; N],
+    last_up: [u64; N],
     id: Token,
     opens: VecDeque<OpenLane>,
     add: mpsc::Sender<Add>,
@@ -114,6 +126,7 @@ impl Dial {
         let tx = self.add.clone();
         let token = self.id;
         let failure = events.clone();
+        let edge = self.paths[i].clone();
         jobs.spawn(async move {
             let start = async {
                 let mut io = open.await?;
@@ -129,7 +142,8 @@ impl Dial {
                     let _ = tx.send((i, Box::new(io))).await;
                 }
                 _ => {
-                    metrics::missed();
+                    edge.failed();
+                    metrics::failed_open();
                     let _ = failure.send(Event::Lost(i)).await;
                 }
             }
@@ -148,18 +162,37 @@ pub(super) async fn client(
     io: DuplexStream,
     id: Token,
     extras: Vec<OpenLane>,
+    paths: Vec<std::sync::Arc<edges::EdgeHistory>>,
     done: oneshot::Sender<()>,
+    reports: bool,
 ) -> Result<()> {
-    ensure!((1..N).contains(&extras.len()), "invalid CDN lane count");
+    ensure!(
+        (1..N).contains(&extras.len()) && paths.len() == extras.len() + 1,
+        "invalid CDN lane count"
+    );
     hello(&mut primary, 0, &id).await?;
     let (add, links) = mpsc::channel(N - 1);
     let dial = Dial {
+        paths,
+        samples: Default::default(),
+        last_up: [0; N],
         id,
         opens: extras.into(),
         add,
         next: 1,
     };
-    drive(Box::new(primary), io, links, Some(dial), Some(done)).await
+    if reports {
+        metrics::enabled();
+    }
+    drive(
+        Box::new(primary),
+        io,
+        links,
+        Some(dial),
+        Some(done),
+        reports,
+    )
+    .await
 }
 
 enum Event {
@@ -214,6 +247,7 @@ struct Sent {
     len: usize,
     lane_end: u64,
     lane: usize,
+    replayed: bool,
     at: Instant,
 }
 impl Sent {
@@ -230,6 +264,7 @@ async fn drive(
     mut links: Links,
     mut dial: Option<Dial>,
     mut finish: Option<oneshot::Sender<()>>,
+    reports: bool,
 ) -> Result<()> {
     let client = dial.is_some();
     let (mut input, mut output) = tokio::io::split(app);
@@ -253,6 +288,8 @@ async fn drive(
     let mut send_buf = vec![0; BLOCK];
     let mut joining = true;
     let mut failed_secondary = false;
+    let mut backup = None;
+    let mut busy_at = Instant::now();
     let mut closing = None;
     loop {
         if confirmed && received_end {
@@ -265,7 +302,13 @@ async fn drive(
             }
             desired = desired.max(scheduler.request);
             if joining {
+                let before = task.next;
                 task.grow(desired, &mut jobs, &events);
+                if reports && before == 1 && task.next == 2 && !task.opens.is_empty() {
+                    backup = Some(now + Duration::from_millis(1600));
+                } else if task.next == 3 {
+                    backup = None;
+                }
             }
         }
         let can_send = !ended
@@ -283,13 +326,25 @@ async fn drive(
             || closing.is_some() && !received_end
             || !ended && choice.is_none();
         tokio::select! {
+            // Do not wait for the full 8 s attach deadline on an active bulk
+            // flow if a third candidate exists. Keep the original dial alive.
+            _ = tokio::time::sleep_until(backup.unwrap_or(now)), if joining && backup.is_some() => {
+                backup=None;
+                if !scheduler.live(1) && sent.max(reorder.next) >= 1024*1024
+                    && busy_at.elapsed() < Duration::from_millis(900) {
+                    desired=3;
+                    metrics::hedge();
+                }
+            }
             Some((i, mut pipe)) = links.recv(), if joining => {
+                if i==1 { backup=None; }
                 ensure!(i > 0 && i < N && outputs[i].is_none(), "duplicate CDN lane");
                 if !client && write_frame(&mut pipe, Frame::Ready).await.is_err() {
                     continue;
                 }
                 if client {
                     metrics::joined(i);
+                    if i == 2 && failed_secondary { metrics::substitute(); }
                 }
                 outputs[i] = Some(attach(i, pipe, &events, &mut jobs));
                 scheduler.join(i, Instant::now(), committed);
@@ -309,6 +364,7 @@ async fn drive(
                     let i = choice.unwrap();
                     let wire = Frame::data(sent, &send_buf[..n]);
                     let at = Instant::now();
+                    busy_at=at;
                     // An auxiliary writer can close between admission and dispatch.
                     // Keep the range for the repair loop instead of killing the stream.
                     if outputs[i]
@@ -318,7 +374,13 @@ async fn drive(
                         .is_err()
                     {
                         ensure!(i != 0, "primary writer closed");
-                        scheduler.paths[i].live = false;
+                        if client {
+                            metrics::disconnected();
+                            if let Some(d) = &dial {d.paths[i].failed();}
+                        }
+                        if i==1 {failed_secondary=true;}
+                        scheduler.lost(i, Instant::now(), committed);
+                        outputs[i]=None;
                     }
                     scheduler.paths[i].push(n, at);
                     inflight.push_back(Sent {
@@ -326,11 +388,13 @@ async fn drive(
                         wire,
                         len: n,
                         lane: i,
+                        replayed:false,
                         at,
                         lane_end: scheduler.paths[i].sent,
                     });
                     if client {
                         metrics::up(i, n);
+                        if let Some(d)=&dial { edges::assigned(&d.paths[i],n); }
                     }
                     sent = sent.checked_add(n as u64).context("CDN tx limit")?;
                 }
@@ -346,17 +410,22 @@ async fn drive(
                         if i == 1 {
                             failed_secondary = true;
                         }
-                        if scheduler.paths[i].live && client && !(ended && received_end) {
-                            metrics::missed();
+                        if scheduler.live(i) && client && !(ended && received_end) {
+                            metrics::disconnected();
+                            if let Some(d) = &dial { d.paths[i].failed(); }
                         }
-                        scheduler.paths[i].live = false;
+                        scheduler.lost(i, Instant::now(), committed);
                         outputs[i] = None;
                     }
                     Event::Frame(i, Frame::Data(off, d)) => {
                         let n = d.len();
+                        busy_at=Instant::now();
                         let fresh = reorder.push(i, off, d)?;
                         if fresh && client {
                             metrics::down(i, n);
+                            if let Some(d) = dial.as_mut() {
+                                d.samples[i].add(&d.paths[i],0,n as u64,Instant::now());
+                            }
                         }
                         dirty = true;
                     }
@@ -383,6 +452,13 @@ async fn drive(
                             Instant::now(),
                             Duration::from_micros(tick),
                         )?;
+                        if let Some(d)=dial.as_mut() {
+                            let now=Instant::now();
+                            for i in 0..d.paths.len() {
+                                d.samples[i].add(&d.paths[i],1,totals[i]-d.last_up[i],now);
+                            }
+                            d.last_up=totals;
+                        }
                         if scheduler.request != old {
                             dirty = true;
                         }
@@ -404,6 +480,7 @@ async fn drive(
                             let _ = done.send(());
                         }
                     }
+                    Event::Frame(0, Frame::Status(c)) if reports && client => c.record(true),
                     Event::Frame(..) => bail!("unexpected CDN control frame"),
                 }
             }
@@ -427,6 +504,21 @@ async fn drive(
                     )?;
                     dirty = false;
                 }
+                scheduler.wake(now, committed);
+                // Rescue only the still-missing head of the stream. A working
+                // alternate must have made progress since the delayed block.
+                // This does not promote a transport to control-channel status.
+                if let Some(f) = inflight.front_mut()
+                    && f.lane==0 && !f.replayed && f.off==committed
+                    && !scheduler.paths[0].acknowledged(f.lane_end)
+                    && let Some(i)=scheduler.rescue(available,now,f.at)
+                    && let Some(out)=outputs[i].as_ref()
+                    && out.try_send(Write::Encoded(f.wire.clone())).is_ok()
+                {
+                    scheduler.paths[i].push(f.len,now);
+                    scheduler.changes.rescue += f.len as u64;
+                    f.replayed=true;
+                }
                 // Only repeat exact blocks, never the application request. Reserve headroom
                 // for ACK/FIN even while draining a failed auxiliary.
                 for f in &mut inflight {
@@ -441,15 +533,29 @@ async fn drive(
                     }
                     let stuck_head = f.off == committed
                         && (p.stalled(now) || now - f.at > Duration::from_secs(2));
-                    if !p.live || stuck_head {
+                    if !scheduler.live(f.lane) || stuck_head {
                         primary
                             .try_send(Write::Encoded(f.wire.clone()))
                             .map_err(|_| anyhow::anyhow!("CDN repair writer closed"))?;
                         scheduler.paths[0].push(f.len, now);
-                        metrics::retry(f.len);
+                        scheduler.changes.rescue += f.len as u64;
                         f.lane = 0;
+                        f.replayed = true;
                     }
                 }
+            }
+        }
+        // Notices are advisory: never block receipts, DATA or FIN on them.
+        if scheduler.changes != metrics::Changes::default() {
+            if client {
+                std::mem::take(&mut scheduler.changes).record(false);
+            } else if !reports {
+                scheduler.changes = metrics::Changes::default();
+            } else if primary.capacity() > 4 {
+                queue(
+                    &primary,
+                    Frame::Status(std::mem::take(&mut scheduler.changes)),
+                )?;
             }
         }
         if !received_end && reorder.end == Some(reorder.next) {

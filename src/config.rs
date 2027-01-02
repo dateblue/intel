@@ -192,7 +192,8 @@ fn proxy(v: &J) -> Result<J> {
                         "cdn_ips requires distinct unicast addresses");
                     peers.push(ip);
                 }
-                peers.sort_by_key(|ip|ip.is_ipv4());
+                // Keep Yacd slot numbers in JSON order. multi::connect applies
+                // the current address family policy after assigning the slots.
             }
             ensure!(tr["type"]=="sbxhttp" && (v["flow"].is_null() || v["flow"]==""),
                 "ENC CDN requires SB-XHTTP, empty flow and standard TLS");

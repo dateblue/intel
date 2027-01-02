@@ -453,7 +453,8 @@ impl Origin {
         // The prefix survives proxies which strip response extension headers.
         let striped = self.xmux && negotiated && field(req.headers(), STRIPE, VERSION);
         let link = (!striped && self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
-        let prefix = if striped { STRIPE_PREAMBLE } else if link.as_ref().is_some_and(|l| l.negotiated()) {
+        let reports = striped && field(req.headers(), STRIPE_STATUS, VERSION);
+        let prefix = if reports { STATUS_PREAMBLE } else if striped { STRIPE_PREAMBLE } else if link.as_ref().is_some_and(|l| l.negotiated()) {
             REPAIR_PREAMBLE
         } else if link.is_some() {
             LINK_PREAMBLE
@@ -467,7 +468,7 @@ impl Origin {
             let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
             let (plain, inner) = duplex(BUFFER);
             if striped {
-                tokio::try_join!(keys.pump(wire, inner),self.pairs.serve(plain,|io|relay(io,None)))?;
+                tokio::try_join!(keys.pump(wire, inner),self.pairs.serve(plain,reports,|io|relay(io,None)))?;
             } else {
                 tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
             }

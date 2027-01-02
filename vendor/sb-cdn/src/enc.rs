@@ -1,11 +1,11 @@
 //! SB-XHTTP CDN. Only the R5.2 native 1-RTT profile, no tickets or early data.
 //! All cryptographic primitives are provided by upstream libraries.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use aws_lc_rs::{aead, rand::{SecureRandom, SystemRandom}};
 use base64::{Engine as _,engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use blake3::hazmat::HasherExt;
 use ctr::cipher::{KeyIvInit, StreamCipher};
-use ml_kem::{Decapsulate, Encapsulate, KeyExport, Seed, TryKeyInit as _,
+use ml_kem::{Decapsulate, Encapsulate, KeyExport, Seed,
     ml_kem_768::{DecapsulationKey, EncapsulationKey, Ciphertext}};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
 use x25519_dalek::{PublicKey, StaticSecret};

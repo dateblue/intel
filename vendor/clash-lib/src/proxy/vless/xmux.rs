@@ -31,7 +31,7 @@ use quality::{
     BUSY_WIDTH, FLOWS, Health, Load, MAX_GROUPS, Quality, TCP_WIDTH, UDP_WIDTH, wait_budget,
 };
 use sb_h2::{link, mux_stats};
-use scope::Scope;
+pub(super) use scope::Scope;
 
 struct Pending<'a>(&'a AtomicUsize);
 impl Drop for Pending<'_> {
@@ -182,7 +182,7 @@ impl Group {
     }
 }
 
-fn scope_for(sess: &Session, addr: SocketAddr, stamp: u64) -> Scope {
+pub(super) fn scope_for(sess: &Session, addr: SocketAddr, stamp: u64) -> Scope {
     Scope {
         epoch: stamp,
         peer: addr,

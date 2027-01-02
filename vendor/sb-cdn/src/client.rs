@@ -19,6 +19,7 @@ use tokio::{
 
 #[derive(Default)]
 struct Tasks {
+    reports: bool,
     session: Option<carrier::Session>,
     lease: Option<Box<dyn Send + Sync>>,
     finish: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -59,12 +60,13 @@ impl Tunnel {
         self.tasks.lease=Some(Box::new(lease));
         self
     }
-    pub async fn striped(self, extras:Vec<stripe::OpenLane>)->Result<Self> {
+    pub async fn striped(self, extras:Vec<stripe::OpenLane>, paths:Vec<Arc<EdgeHistory>>)->Result<Self> {
         let (io,inner)=duplex(BUFFER);
         let (done,finish)=tokio::sync::oneshot::channel();
         let mut tasks=Tasks::default(); tasks.finish=Some(finish);
+        let reports=self.tasks.reports;
         let token=enc::random::<32>()?;
-        tasks.spawn(stripe::client(self,inner,token,extras,done));
+        tasks.spawn(stripe::client(self,inner,token,extras,paths,done,reports));
         Ok(Self{io,tasks})
     }
     fn check(&self) -> io::Result<()> {
@@ -192,6 +194,7 @@ impl Sender {
         let supports_fin;
         let mut request = self.request(url, false)?;
         if stripe {
+            request.headers_mut().insert(STRIPE_STATUS,http::HeaderValue::from_static(VERSION));
             request.headers_mut().insert(STRIPE,http::HeaderValue::from_static(VERSION));
         }
         if link {
@@ -250,7 +253,8 @@ impl Sender {
         }
         let mut pre = [0; 4];
         out.read_exact(&mut pre).await?;
-        let striped = stripe && supports_fin && &pre == STRIPE_PREAMBLE;
+        jobs.reports = stripe && supports_fin && &pre == STATUS_PREAMBLE;
+        let striped = jobs.reports || (stripe && supports_fin && &pre == STRIPE_PREAMBLE);
         let repair = want && &pre == REPAIR_PREAMBLE;
         let adaptive = repair || link && &pre == LINK_PREAMBLE;
         ensure!(

@@ -20,7 +20,7 @@ const document = {
 }
 let now = 0
 let tick
-let xmux, probes, delivery
+let xmux, probes, delivery, edges, status
 function sample(n) {
   return {read_rx:n,posted_tx:n/2,tcp_opened:n?1:0,tcp_live:1,posts:n?4:0,reused:n?3:0,
     in_flight:2,expanded:0,prepared:2,busy_avoided:0,pool_waits:2,header_retries:0,first_checks:0,
@@ -32,7 +32,7 @@ vm.runInNewContext(source, {
   async fetch(url,options) {
     assert.equal(url,'/sb/transport')
     assert.equal(options.mode,'same-origin')
-    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400,stripe_up_1:10,stripe_down_1:1200,stripe_dual:3,stripe_triple:1,stripe_up_2:20,stripe_down_2:800,stripe_failed:0,stripe_narrow:0,stripe_rescue_bytes:0}})}
+    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_edges:edges,cdn_xmux:{...status,sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400,stripe_up_1:10,stripe_down_1:1200,stripe_dual:3,stripe_triple:1,stripe_up_2:20,stripe_down_2:800,stripe_failed:0,stripe_narrow:0,stripe_rescue_bytes:0}})}
   }
 })
 async function run() {
@@ -86,6 +86,22 @@ async function run() {
   delivery=[]
   await update(3000,sample(4500000))
   assert.ok(!rows.some(([k])=>k==='下载交付'))
+  status={stripe_substitute:2,stripe_hedge:0,stripe_open_failed:2,stripe_disconnected:0,
+    stripe_feedback_sessions:5,stripe_remote_narrow:3,stripe_remote_reprobe:2,stripe_remote_switch:1,
+    stripe_remote_rescue_bytes:512,stripe_reprobe:4,stripe_switch:0}
+  edges=[{node:'test',id:4,slot:3,down:0,up:0,failures:0,cooling:false},
+         {node:'test',id:6,slot:1,down:300,up:200,failures:1,cooling:true}]
+  await update(3000,sample(0))
+  assert.ok(rows.some(([k,v])=>k==='下载停发辅路 / 重新试用' && v==='3 / 2'))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='采样中'))
+  edges=edges.map(e=>({...e,down:e.down+1500000,up:e.up+750000}))
+  await update(3000,sample(0))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='4.00 / 2.00 Mbps'))
+  assert.ok(rows.some(([k])=>k.includes('下载占比 50.0%')))
+  edges=edges.map(e=>({...e,down:100}))
+  await update(3000,sample(0))
+  assert.ok(rows.some(([k,v])=>k==='配置 IP #3' && v==='采样中'))
+  assert.ok(!rows.some(([k])=>k.includes('下载占比')))
   buttons['#close'].onclick()
   assert.equal(tick,undefined)
   assert.equal(rows.length,0)

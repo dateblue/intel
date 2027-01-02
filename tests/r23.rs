@@ -63,7 +63,9 @@ fn cdn_edge_list_is_explicit_and_canonical() {
     }
     cfg["outbounds"][0]["transport"]["cdn_ips"] = json!(["192.0.2.1","2001:db8::1","192.0.2.2"]);
     let plan = translate(&cfg,None,false).unwrap();
-    assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],json!(["2001:db8::1","192.0.2.1","192.0.2.2"]));
+    // Slot numbering must survive a mixed-family config. Family preference
+    // is evaluated at dial time, after the current link is known.
+    assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],cfg["outbounds"][0]["transport"]["cdn_ips"]);
     cfg["outbounds"][0]["transport"]["xmux"] = json!(false);
     assert!(translate(&cfg,None,true).is_err());
 }
