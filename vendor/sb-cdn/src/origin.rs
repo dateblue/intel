@@ -158,7 +158,6 @@ impl Drop for Registration<'_> {
     }
 }
 pub struct Origin {
-    pairs: stripe::Registry,
     upload_budget: sb_h2::Hint,
     scope: u64,
     xmux: bool,
@@ -190,15 +189,31 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 async fn body(mut stream: RecvStream) -> Result<Bytes> {
-    let mut out = bytes::BytesMut::new();
+    // Short control messages normally fit in one DATA frame. Keep its Bytes
+    // until a second nonempty frame actually requires joining the body.
+    let mut first = Bytes::new();
+    let mut joined = bytes::BytesMut::new();
     while let Some(chunk) = stream.data().await {
         let chunk = chunk?;
-        ensure!(chunk.len() + out.len() <= PACKET, "oversized POST");
-        out.extend_from_slice(&chunk);
-        stream.flow_control().release_capacity(chunk.len())?;
+        let n = chunk.len();
+        ensure!(first.len() + joined.len() + n <= PACKET, "oversized POST");
+        if !chunk.is_empty() {
+            if first.is_empty() && joined.is_empty() {
+                first = chunk;
+            } else {
+                if !first.is_empty() {
+                    joined.reserve(first.len() + n);
+                    joined.extend_from_slice(&first);
+                    first = Bytes::new();
+                }
+                joined.extend_from_slice(&chunk);
+            }
+        }
+        stream.flow_control().release_capacity(n)?;
     }
-    ensure!(!out.is_empty(), "empty POST");
-    Ok(out.freeze())
+    let data = if first.is_empty() { joined.freeze() } else { first };
+    ensure!(!data.is_empty(), "empty POST");
+    Ok(data)
 }
 
 impl Origin {
@@ -216,7 +231,6 @@ impl Origin {
         .with_single_cert(certs, sk)?;
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Self {
-            pairs: Default::default(),
             scope: sb_h2::link::listener_id(),
             upload_budget: sb_h2::Hint::default(),
             xmux: false,
@@ -451,11 +465,8 @@ impl Origin {
         let reply = reply.body(())?;
         let mut tx = res.send_response(reply, false)?;
         // The prefix survives proxies which strip response extension headers.
-        let striped = self.xmux && negotiated && field(req.headers(), STRIPE, VERSION);
-        let link = (!striped && self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
-        let reports = striped && field(req.headers(), STRIPE_STATUS, VERSION);
-        let paired = reports && field(req.headers(), PAIR, VERSION);
-        let prefix = if paired { PAIR_PREAMBLE } else if reports { STATUS_PREAMBLE } else if striped { STRIPE_PREAMBLE } else if link.as_ref().is_some_and(|l| l.negotiated()) {
+        let link = (self.xmux && sb_h2::link::offered(req.headers())).then(|| fair.edge_session().server_repair(req.headers(),self.scope));
+        let prefix = if link.as_ref().is_some_and(|l| l.negotiated()) {
             REPAIR_PREAMBLE
         } else if link.is_some() {
             LINK_PREAMBLE
@@ -465,8 +476,16 @@ impl Origin {
         timeout(REQUEST, send(&mut tx, Bytes::from_static(prefix), false)).await??;
         let (mut wire, other) = duplex(BUFFER);
         let (mut down, up) = tokio::io::split(other);
-        let response = async move {
-            let mut buf = vec![0; FRAME + 4];
+        let dispatch = async {
+            let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
+            let (plain, inner) = duplex(BUFFER);
+            tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let response = async {
+            // Include the four-byte prefix in the 32 KiB write so a full
+            // record fits in two default H2 frames without a tiny third DATA.
+            let mut buf = vec![0; FRAME];
             loop {
                 let n = tokio::select! {
                     reset=poll_fn(|cx|tx.poll_reset(cx))=>bail!("downstream reset: {:?}",reset),
@@ -487,74 +506,36 @@ impl Origin {
             }
             Ok::<_, anyhow::Error>(())
         };
-        if paired {
-            let (source, ready) = tokio::sync::oneshot::channel();
-            let dispatch = async move {
-                let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
-                let (plain, inner) = duplex(BUFFER);
-                source.send(plain).map_err(|_| anyhow::anyhow!("CDN pair closed"))?;
-                keys.pump(wire, inner).await
-            };
-            let logical = async move {
-                let plain = ready.await?;
-                self.pairs.serve(plain, true, true, |io| relay(io, None)).await
-            };
-            // A reset on the first GET must close only its pipe. The registry
-            // and the single target socket live until the logical stream ends.
-            // Both futures are owned by this request and cancelled on shutdown.
-            let physical = async move {
-                let _hold = registration;
-                finish_transfer(&_hold.session, up, dispatch, response).await
-            };
-            let (wire_result, stream_result) = tokio::join!(physical, logical);
-            stream_result?;
-            return wire_result;
-        }
-        let dispatch = async {
-            let keys = timeout(Duration::from_secs(30), self.key.handshake(&mut wire)).await??;
-            let (plain, inner) = duplex(BUFFER);
-            if striped {
-                tokio::try_join!(keys.pump(wire, inner),self.pairs.serve(plain,reports,false,|io|relay(io,None)))?;
-            } else {
-                tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
         if negotiated {
-            return finish_transfer(&registration.session, up, dispatch, response).await;
+            // Keep draining buffered download DATA after dispatch completes.
+            // A target may half-close first. Bound that state by inactivity,
+            // not by the total time spent uploading.
+            let session = &registration.session;
+            let transfer = async {
+                tokio::try_join!(dispatch, session.assemble(up))?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::pin!(transfer);
+            tokio::pin!(response);
+            tokio::select! {
+                result=&mut transfer=>{result?;return response.await;}
+                result=&mut response=>result?,
+            }
+            loop {
+                let seq = lock(&session.queue).next;
+                match timeout(STALL, &mut transfer).await {
+                    Ok(result) => return result,
+                    Err(_) if seq == lock(&session.queue).next => {
+                        bail!("CDN upload idle after EOF")
+                    }
+                    Err(_) => {}
+                }
+            }
         }
         tokio::select! {
             r=dispatch=>r,
             r=registration.session.assemble(up)=>r,
             r=response=>r,
-        }
-    }
-}
-
-// A target may half-close first. Bound that state by upload inactivity,
-// not by total upload time. Drain any data already written to the GET.
-async fn finish_transfer(
-    session: &Session,
-    up: tokio::io::WriteHalf<DuplexStream>,
-    dispatch: impl Future<Output = Result<()>>,
-    response: impl Future<Output = Result<()>>,
-) -> Result<()> {
-    let transfer = async move {
-        tokio::try_join!(dispatch, session.assemble(up))?;
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::pin!(transfer);
-    tokio::pin!(response);
-    tokio::select! {
-        result=&mut transfer=>{result?;return response.await;}
-        result=&mut response=>result?,
-    }
-    loop {
-        let seq = lock(&session.queue).next;
-        match timeout(STALL, &mut transfer).await {
-            Ok(result) => return result,
-            Err(_) if seq == lock(&session.queue).next => bail!("CDN upload idle after EOF"),
-            Err(_) => {}
         }
     }
 }

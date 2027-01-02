@@ -79,19 +79,41 @@ pub(super) struct CopyBuffer {
     pos: usize,
     cap: usize,
     buf: Box<[u8]>,
+    limit: usize,
 }
 
 impl CopyBuffer {
-    pub(super) fn new(size: usize) -> io::Result<Self> {
+    fn allocate(size: usize) -> io::Result<Box<[u8]>> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(size)
             .map_err(|e| io::Error::other(format!("new buffer failed: {e}")))?;
         buf.resize(size, 0);
+        Ok(buf.into_boxed_slice())
+    }
+
+    pub(super) fn new(size: usize) -> io::Result<Self> {
+        // Keep nonstandard copy sizes and the splice path unchanged.
+        let initial = if size == 64 * 1024 { 16 * 1024 } else { size };
         Ok(Self {
             pos: 0,
             cap: 0,
-            buf: buf.into_boxed_slice(),
+            buf: Self::allocate(initial)?,
+            limit: size,
         })
+    }
+
+    fn prepare_read(&mut self) {
+        debug_assert_eq!(self.pos, self.cap);
+        // Grow only this half, after the last large read has drained. Never
+        // delay a short read to fill the buffer or copy the consumed prefix.
+        if self.limit > self.buf.len() && self.cap >= 12 * 1024 {
+            if let Ok(larger) = Self::allocate(self.limit) {
+                self.buf = larger;
+            } else {
+                // Keep a working pipe under memory pressure.
+                self.limit = self.buf.len();
+            }
+        }
     }
 }
 
@@ -105,6 +127,7 @@ where
         cx: &mut Context<'_>,
         r: Pin<&mut R>,
     ) -> Poll<io::Result<usize>> {
+        self.prepare_read();
         let mut buf = ReadBuf::new(&mut self.buf);
         ready!(r.poll_read(cx, &mut buf))?;
         let n = buf.filled().len();
@@ -502,6 +525,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     use super::*;
+
+    #[test]
+    fn growth_is_per_direction_and_preserves_custom_sizes() {
+        let mut down = CopyBuffer::new(65536).unwrap();
+        let mut up = CopyBuffer::new(65536).unwrap();
+        assert_eq!(up.buf.len() + down.buf.len(), 32768);
+        up.pos = 800;
+        up.cap = 800;
+        up.prepare_read();
+        down.pos = 16384;
+        down.cap = 16384;
+        down.prepare_read();
+        assert_eq!((down.buf.len(), up.buf.len()), (65536, 16384));
+        for n in [4096, 32768, 131072] {
+            let mut custom = CopyBuffer::new(n).unwrap();
+            custom.pos = n;
+            custom.cap = n;
+            custom.prepare_read();
+            assert_eq!(custom.buf.len(), n);
+        }
+    }
 
     /// Duplex wrapper with injectable faults.
     struct Faulty {

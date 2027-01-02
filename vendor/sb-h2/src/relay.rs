@@ -1,12 +1,11 @@
 //! Bound a blocked write, flush or shutdown on either side. Use Tokio's
 //! bidirectional copier so an upload FIN still permits a download response.
-use super::{AsyncRead, AsyncWrite, Context, Duration, Pin, Poll, ReadBuf, Sleep, io, sleep};
-use std::future::Future;
+use super::{AsyncRead, AsyncWrite, Context, Duration, Pin, Poll, ReadBuf, WriteDeadline, io};
 
 struct Destination<'a, T> {
     inner: &'a mut T,
     stall: Duration,
-    timer: Option<Pin<Box<Sleep>>>,
+    timer: WriteDeadline,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Destination<'_, T> {
@@ -22,12 +21,10 @@ impl<T> Destination<'_, T> {
         -> Poll<io::Result<R>>
     {
         if result.is_ready() {
-            self.timer = None;
+            self.timer.clear();
             return result;
         }
-        let stall = self.stall;
-        let timer = self.timer.get_or_insert_with(|| Box::pin(sleep(stall)));
-        if timer.as_mut().poll(cx).is_pending() {
+        if self.timer.poll(cx, self.stall).is_pending() {
             return Poll::Pending;
         }
         Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut,
@@ -61,8 +58,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Destination<'_, T> {
 pub async fn relay_guarded<S: AsyncRead + AsyncWrite + Unpin, T: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S, target: &mut T, stall: Duration,
 ) -> io::Result<(u64, u64)> {
-    let mut dest = Destination { inner: target, stall, timer: None };
-    let mut source = Destination { inner: stream, stall, timer: None };
+    let mut dest = Destination { inner: target, stall, timer: WriteDeadline::default() };
+    let mut source = Destination { inner: stream, stall, timer: WriteDeadline::default() };
     tokio::io::copy_bidirectional_with_sizes(&mut source, &mut dest, 32768, 32768).await
 }
 
@@ -70,7 +67,19 @@ pub async fn relay_guarded<S: AsyncRead + AsyncWrite + Unpin, T: AsyncRead + Asy
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
+
+    #[tokio::test]
+    async fn progress_disarms_deadline_and_reuses_allocation() {
+        let mut timer = WriteDeadline::default();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(timer.poll(&mut cx, Duration::from_secs(1)).is_pending());
+        let ptr = timer.0.as_ref().unwrap().as_ref().get_ref() as *const _;
+        timer.clear();
+        assert!(timer.0.as_ref().unwrap().is_none());
+        assert!(timer.poll(&mut cx, Duration::from_secs(2)).is_pending());
+        assert_eq!(ptr, timer.0.as_ref().unwrap().as_ref().get_ref() as *const _);
+    }
 
     #[tokio::test]
     async fn blocked_destination_is_reaped() {
@@ -96,7 +105,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_flush_and_shutdown_are_bounded() {
         let mut never = NeverFinishes;
-        let mut writer = Destination { inner: &mut never, stall: Duration::from_millis(20), timer: None };
+        let mut writer = Destination { inner: &mut never, stall: Duration::from_millis(20), timer: WriteDeadline::default() };
         for shutdown in [false, true] {
             writer.write_all(b"active").await.unwrap();
             let result = timeout(Duration::from_secs(2), async {

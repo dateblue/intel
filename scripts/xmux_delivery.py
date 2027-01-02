@@ -15,10 +15,17 @@ import time
 
 import loopback as lb
 import mux_loopback as mux
-from window_rtt import Link
+from window_rtt import Link, StopReads
 
 
-def run(client_exe, server_exe, vision, upgraded, count, previous=False):
+class IdleLink(Link):
+    def handle(self):
+        if self.server.accepted[self.client_address] == 0:
+            self.request = StopReads(self.request, self.server)
+        super().handle()
+
+
+def run(client_exe, server_exe, vision, upgraded, count, previous=False, stale=False):
     with contextlib.ExitStack() as st:
         server_tls = client_tls = None
         if vision:
@@ -28,12 +35,15 @@ def run(client_exe, server_exe, vision, upgraded, count, previous=False):
             client_tls = ssl.create_default_context(cafile="ca.pem")
             client_tls.minimum_version = client_tls.maximum_version = ssl.TLSVersion.TLSv1_3
         target = mux.Listener(st, mux.Target, tls=server_tls, closed=0, finished=threading.Condition())
-        link = mux.Listener(st, Link, remote=lb.port(), rtt=60, step=None)
+        link = mux.Listener(st, IdleLink if stale else Link, remote=lb.port(), rtt=60, step=None,
+                            stale=threading.Event(), dropped=threading.Event())
         cover = lb.serve(st, lb.Cover)
         socks, ctl = lb.port(), lb.port()
         while len({link.remote, socks, ctl}) != 3:
             socks, ctl = lb.port(), lb.port()
         server, client = mux.pair(client_exe, link.remote, cover, link.port, socks, vision, True, True)
+        if stale:
+            client['outbounds'][0]['transport']['recovery_profile'] = 'fast'
         token = secrets.token_hex(16)
         client['experimental'] = dict(clash_api=dict(external_controller=f'{lb.H}:{ctl}', secret=token))
         procs = [lb.start(st, server_exe, server, 'origin.json'), lb.start(st, client_exe, client, 'client.json')]
@@ -89,6 +99,20 @@ def run(client_exe, server_exe, vision, upgraded, count, previous=False):
         print(f'PASS direct vision={vision} delivery={upgraded} RTT=60ms cold={samples[0]:.1f}ms '
               f'warm{count}_median={median(samples[1:]):.1f}ms through 16385B echo, no replay',flush=True)
 
+        if stale:
+            # Keep TCP open and silently discard the next POST on this
+            # carrier. The replacement must reach the target exactly once.
+            time.sleep(10.25)
+            link.stale.set()
+            start = time.monotonic()
+            with mux.connect(socks, target, client_tls):
+                elapsed = time.monotonic() - start
+            counters = transport()['xmux']
+            assert link.dropped.is_set() and len(link.accepted) == 2, counters
+            assert counters['header_retries'] == counters['header_timeouts'] == 1, counters
+            assert len(target.accepted) == count + 2, 'replayed or missing target'
+            print(f'PASS stale direct vision={vision} recovery={elapsed:.3f}s, one pre-payload retry', flush=True)
+
 
 def main():
     ap=argparse.ArgumentParser()
@@ -96,6 +120,7 @@ def main():
     ap.add_argument("--old", type=Path, help="also test an old pre-link (2.7.7) version in both roles")
     ap.add_argument("--previous", type=Path, help="2.7.8 binary with link v1")
     ap.add_argument("--count",type=int,default=5)
+    ap.add_argument("--stale", action="store_true", help="also simulate an idle carrier losing traffic")
     args=ap.parse_args()
     exe=str(args.exe.resolve())
     prior=str(args.previous.resolve()) if args.previous else None
@@ -109,7 +134,7 @@ def main():
             if prior:
                 for first,second in ((prior,exe),(exe,prior)):
                     run(first,second,vision,True,args.count,True)
-            run(exe,exe,vision,True,args.count)
+            run(exe,exe,vision,True,args.count,stale=args.stale)
 
 
 if __name__ == '__main__':

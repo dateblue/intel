@@ -49,6 +49,12 @@ impl Quality {
             .filter(|&(_, at)| now.saturating_duration_since(at) < Duration::from_secs(60))
             .map(|(ms, _)| ms)
     }
+    // Cover normal edge and origin jitter before abandoning a stale idle
+    // socket. An absent, slow or expired sample keeps the old ceiling.
+    pub(super) fn idle_cdn_budget(&self, now: Instant) -> Duration {
+        let ms = self.recent_rtt(now).map_or(3000, |rtt| (4 * rtt + 200).clamp(1000, 3000));
+        Duration::from_millis(ms as u64)
+    }
     pub(super) fn impaired(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
     }
@@ -82,8 +88,11 @@ pub(super) struct Load {
 
 impl Load {
     pub(super) fn avoid(self) -> bool {
-        matches!(self.health, Health::Delayed | Health::Stalled)
-            || (self.active > 0 && self.bulk != 0)
+        // Keep a previously delayed socket below a healthy sibling in
+        // score(), but a completed request cannot still be queuing work.
+        // A single sequential flow should not pay another handshake for it.
+        self.health == Health::Stalled
+            || (self.active > 0 && (self.health == Health::Delayed || self.bulk != 0))
     }
 
     // Reservation count includes incomplete TLS handshakes. An opening

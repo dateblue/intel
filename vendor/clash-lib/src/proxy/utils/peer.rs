@@ -228,34 +228,6 @@ pub(super) enum NodeDial<'a> {
     Quic { refresh_v6: bool },
 }
 
-// Explicit CDN candidates retain the configured family policy. A numeric
-// node normally skips DNS and consequently does not enter dial_inner's
-// per-domain family selection. Never probe a public v6 edge on known v4-only.
-pub(crate) fn cdn_policy(resolver: &ThreadSafeDNSResolver, tag: &str, stamp: u64, loopback: bool) -> &'static str {
-    let node = proxy_server_resolver(resolver);
-    let plan = node.sb_plan().or_else(|| resolver.sb_plan());
-    let policy = plan.map(|p| p.node_strategy(tag)).unwrap_or("auto");
-    match policy {
-        "ipv6_only" => "ipv6_only",
-        "ipv4_only" => "ipv4_only",
-        "prefer_ipv4" => "prefer_ipv4",
-        // A loopback pair does not use the physical uplink. Explicit restrictions still win.
-        _ if loopback => "prefer_ipv6",
-        _ => {
-            #[cfg(any(target_os = "linux", windows))]
-            if physical_v4_only(stamp, plan.map_or("", |p| p.tun_name.as_str())) {
-                return "ipv4_only";
-            }
-            #[cfg(target_os = "android")]
-            if plan.and_then(|p| p.events.as_ref()).is_some_and(|rx| *rx.borrow() == 1) {
-                return "ipv4_only";
-            }
-            let _ = stamp;
-            "prefer_ipv6"
-        }
-    }
-}
-
 pub(super) async fn dial_inner<T, F, Fut>(
     resolver: &ThreadSafeDNSResolver,
     tag: &str,

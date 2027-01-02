@@ -22,7 +22,7 @@ static TX: AtomicU64 = AtomicU64::new(0);
 static RX: AtomicU64 = AtomicU64::new(0);
 
 pub fn snapshot() -> Vec<(&'static str, u64)> {
-    let mut values=[
+    [
         ("h2_opened", &H2),
         ("h3_opened", &H3),
         ("reused", &REUSE),
@@ -33,9 +33,7 @@ pub fn snapshot() -> Vec<(&'static str, u64)> {
     ]
     .into_iter()
     .map(|(name, v)| (name, v.load(Relaxed)))
-    .collect();
-    crate::stripe::metrics::append(&mut values);
-    values
+    .collect()
 }
 
 struct Lifecycle {

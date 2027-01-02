@@ -271,7 +271,7 @@ impl Stream {
                 tx,
                 done: false,
                 stall: if fast { Duration::from_secs(60) } else { Duration::from_secs(75) },
-                wait: None,
+                wait: WriteDeadline::default(),
             },
             pending: Bytes::new(),
             read_error: None,
@@ -283,11 +283,31 @@ impl Stream {
         }
     }
 }
+// Allocate once on first backpressure. Drop the armed Sleep immediately
+// on progress so neither a stale deadline nor a wakeup survives the write.
+#[derive(Default)]
+struct WriteDeadline(Option<Pin<Box<Option<Sleep>>>>);
+impl WriteDeadline {
+    fn clear(&mut self) {
+        if let Some(timer) = &mut self.0 && timer.is_some() {
+            timer.as_mut().set(None);
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>, limit: Duration) -> Poll<()> {
+        let mut slot = self.0.get_or_insert_with(|| Box::pin(None)).as_mut();
+        if slot.is_none() {
+            slot.set(Some(sleep(limit)));
+        }
+        slot.as_pin_mut().unwrap().poll(cx)
+    }
+}
+
 struct Sender {
     tx: SendStream<Bytes>,
     done: bool,
     stall: Duration,
-    wait: Option<Pin<Box<Sleep>>>,
+    wait: WriteDeadline,
 }
 impl Sender {
     // Both the client byte stream and the server relay honor h2 backpressure.
@@ -299,12 +319,12 @@ impl Sender {
         self.tx.reserve_capacity(want);
         let available = self.tx.capacity();
         if available > 0 {
-            self.wait = None;
+            self.wait.clear();
             return Poll::Ready(Ok(available.min(want)));
         }
         match self.tx.poll_capacity(cx) {
             Poll::Ready(Some(Ok(n))) if n > 0 => {
-                self.wait = None;
+                self.wait.clear();
                 return Poll::Ready(Ok(n.min(want)));
             }
             Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
@@ -312,8 +332,7 @@ impl Sender {
             Poll::Ready(Some(Ok(_))) => cx.waker().wake_by_ref(),
             Poll::Pending => {}
         }
-        let timer = self.wait.get_or_insert_with(|| Box::pin(sleep(self.stall)));
-        ready!(timer.as_mut().poll(cx));
+        ready!(self.wait.poll(cx, self.stall));
         self.tx.send_reset(h2::Reason::CANCEL);
         self.done = true;
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
@@ -381,10 +400,11 @@ impl Stream {
         let mut lease = self.lease;
         let download = async {
             let mut total = 0u64;
-            let mut slab = BytesMut::with_capacity(32768);
+            let mut read_size = 32768;
+            let mut slab = BytesMut::with_capacity(read_size);
             loop {
                 if slab.capacity() < 4096 {
-                    slab.reserve(32768);
+                    slab.reserve(read_size);
                 }
                 // Once the upload half has ended, a later RST_STREAM must
                 // still cancel an idle target read on a shared connection.
@@ -401,6 +421,11 @@ impl Stream {
                         .send_data(Bytes::new(), true)
                         .map_err(io::Error::other)?;
                     return Ok::<u64, io::Error>(total);
+                }
+                // Grow only on sustained large reads. No read_exact or
+                // coalescing delay, and no change to the peer's H2 credit.
+                if total >= 256 * 1024 {
+                    read_size = if n >= 16384 { FRAME as usize } else { 32768 };
                 }
                 while !slab.is_empty() {
                     let want = slab.len().min(FRAME as usize);

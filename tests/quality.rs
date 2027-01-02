@@ -106,3 +106,27 @@ fn pending_tcp_handshakes_spread_only_with_room_and_no_idle_slot() {
         assert!(!Load { active: 0, ..load }.spread_opening(2, TCP_WIDTH));
     }
 }
+
+#[test]
+fn idle_cdn_get_budget_is_bounded_and_forgets_stale_samples() {
+    let t = Instant::now();
+    let mut q = Quality::default();
+    assert_eq!(q.idle_cdn_budget(t), Duration::from_secs(3));
+    q.observe(1200, t);
+    assert_eq!(q.idle_cdn_budget(t), Duration::from_secs(3));
+    q.observe(400, t);
+    assert_eq!(q.idle_cdn_budget(t), Duration::from_millis(1800));
+    q.observe(20, t);
+    assert_eq!(q.idle_cdn_budget(t), Duration::from_secs(1));
+    assert_eq!(q.idle_cdn_budget(t + Duration::from_secs(61)), Duration::from_secs(3));
+}
+
+#[test]
+fn idle_latency_sample_does_not_expand_a_sequential_pool() {
+    let idle = Load { active: 0, health: Health::Delayed, bulk: 0 };
+    assert!(!idle.avoid());
+    assert!(!idle.grow_with_budget(1, false, BUSY_WIDTH));
+    assert!(idle.score() > Load { health: Health::Warm, ..idle }.score());
+    assert!(Load { active: 1, ..idle }.grow_with_budget(1, false, BUSY_WIDTH));
+    assert!(Load { health: Health::Stalled, ..idle }.avoid());
+}

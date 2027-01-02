@@ -46,6 +46,8 @@ struct Admission {
     active: usize,
     idle_since: Instant,
     warm: bool,
+    // Keep the negotiated pin while gating speculative first flights.
+    verify_after_idle: bool,
 }
 
 impl Admission {
@@ -111,6 +113,7 @@ pub(super) struct Permit(
     Arc<State>,
     [AtomicUsize; 2],
     std::sync::atomic::AtomicU8,
+    bool, // This admission must wait for response HEADERS.
 );
 
 impl Drop for Permit {
@@ -223,6 +226,12 @@ impl State {
                 "SB-XHTTP mux full",
             ));
         }
+        // No background ping while idle. Revalidate on the actual POST so
+        // a stale carrier can still be replaced before any application bytes.
+        // Latch across concurrent admissions and cancellations until success.
+        if a.active == 0 && a.warm && a.idle_since.elapsed() >= IDLE {
+            a.verify_after_idle = true;
+        }
         a.active += 1;
         stats::ACTIVE.fetch_add(1, Ordering::Relaxed);
         a.requests += 1;
@@ -236,6 +245,7 @@ impl State {
                 self.clone(),
                 Default::default(),
                 Default::default(),
+                a.verify_after_idle,
             ),
         ))
     }
@@ -459,6 +469,7 @@ impl MuxConn {
                 active: 0,
                 idle_since: Instant::now(),
                 warm: false,
+                verify_after_idle: false,
             }),
             changed: Notify::new(),
             available: Notify::new(),
@@ -589,7 +600,7 @@ impl MuxConn {
             .lock()
             .unwrap()
             .clone()
-            .filter(|(mode, _, _)| link && vision == *mode);
+            .filter(|(mode, _, _)| link && !permit.3 && vision == *mode);
         let fast = state.progress.fast;
         let verify = async move {
             let r = tokio::time::timeout_at(deadline, reply)
@@ -636,6 +647,7 @@ impl MuxConn {
                 stats::REUSED.fetch_add(1, Ordering::Relaxed);
             }
             admission.warm = true;
+            admission.verify_after_idle = false;
             Ok((r.into_body(), header_ms, cert, enabled, paired))
         };
         let mut stream = Stream::with_receiver(None, tx, fast);
@@ -702,6 +714,40 @@ mod tests {
         resp.headers_mut()
             .insert(crate::link::HEADER, crate::link::VERSION.parse().unwrap());
         resp
+    }
+
+    #[tokio::test]
+    async fn idle_carrier_checks_headers_before_all_first_flights() {
+        timeout(Duration::from_secs(4), async {
+            let (conn, mut rx) = pair(&Hint::default(), 0).await;
+            let (first, server) = tokio::join!(conn.open_link(false, true), async {
+                let (req, mut reply) = rx.recv().await.unwrap();
+                let tx = reply.send_response(link_response(), false).unwrap();
+                (req, tx)
+            });
+            assert!(first.unwrap().0.adaptive());
+            drop(server);
+            let state = &conn.0.state;
+            assert_eq!(state.active(), 0);
+            state.admission.lock().unwrap().idle_since = Instant::now() - IDLE;
+            // Cancelling the first admission must not restore early writes.
+            drop(state.begin().unwrap());
+            let (a, b, _servers) = tokio::join!(
+                conn.open_link(false, true),
+                conn.open_link(false, true),
+                async {
+                    let (a, mut ra) = rx.recv().await.unwrap();
+                    let (b, mut rb) = rx.recv().await.unwrap();
+                    let ta = ra.send_response(link_response(), false).unwrap();
+                    let tb = rb.send_response(link_response(), false).unwrap();
+                    (a, ta, b, tb)
+                }
+            );
+            let a = a.unwrap().0;
+            let b = b.unwrap().0;
+            assert!(a.adaptive() && !a.early() && b.adaptive() && !b.early());
+            assert!(conn.open_link(false, true).await.unwrap().0.early());
+        }).await.unwrap();
     }
 
     #[tokio::test]

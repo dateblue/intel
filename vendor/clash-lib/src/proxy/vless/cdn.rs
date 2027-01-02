@@ -1,6 +1,5 @@
 //! CDN session setup. H3 and H2 never share an admission pool or auth session.
 use super::*;
-mod multi;
 use crate::proxy::utils::{new_udp_socket_blocking, peer, quic_dial};
 use std::{
     sync::Mutex,
@@ -27,7 +26,6 @@ impl State {
     }
 }
 pub(super) struct Route {
-    peers: Vec<Arc<multi::Edge>>,
     client: sb_cdn::Client,
     multiplex: bool,
     h3: [xmux::Pool; 2],
@@ -82,10 +80,8 @@ impl Handler {
         client: sb_cdn::Client,
         protocol: String,
         multiplex: bool,
-        peers: Vec<(std::net::IpAddr,sb_cdn::Client)>,
     ) -> Self {
         self.cdn = Some(Box::new(Route {
-            peers:peers.into_iter().map(|(ip,c)|multi::Edge::new(ip,self.opts.port,c,&protocol)).collect(),
             client,
             proto: protocol,
             multiplex,
@@ -108,9 +104,6 @@ impl Handler {
             let resolver = &resolver;
             let shared =
                 route.multiplex && std::ptr::addr_eq(connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
-            if shared && !route.peers.is_empty() {
-                return multi::connect(route, self, sess, resolver, stamp, udp).await;
-            }
             // In auto mode try H3, then H2 on this SAME address. Only a
             // failed transport may advance to another address or family.
             let setup = peer::dial(
@@ -136,7 +129,7 @@ impl Handler {
                     let h3 = || async {
                         if shared {
                             route.h3[usize::from(udp)]
-                                .edge(sess, addr, stamp, udp, client, false, self.name(), dial_h3)
+                                .edge(sess, addr, stamp, udp, client, self.name(), dial_h3)
                                 .await
                         } else {
                             let (wire, chain) = dial_h3().await?;
@@ -175,7 +168,7 @@ impl Handler {
                     };
                     if shared {
                         let pool = if udp { &self.udp_mux } else { &self.mux };
-                        pool.edge(sess, addr, stamp, udp, client, false, self.name(), dial_h2)
+                        pool.edge(sess, addr, stamp, udp, client, self.name(), dial_h2)
                             .await
                     } else {
                         let (wire, chain) = dial_h2().await?;

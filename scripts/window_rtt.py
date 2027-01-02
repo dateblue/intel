@@ -114,6 +114,22 @@ def delayed_pipe(reader, writer, seconds, step=None):
         thread.join(2)
 
 
+class StopReads:
+    """Drop writes to a formerly healthy socket without closing it."""
+    def __init__(self, sock, edge):
+        self.sock, self.edge = sock, edge
+
+    def __getattr__(self, key):
+        return getattr(self.sock, key)
+
+    def recv(self, size):
+        while data := self.sock.recv(size):
+            if not self.edge.stale.is_set():
+                return data
+            self.edge.dropped.set()
+        return b''
+
+
 class Link(socketserver.BaseRequestHandler):
     def handle(self):
         for _ in range(80):

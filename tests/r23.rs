@@ -45,41 +45,25 @@ fn cdn_requires_verified_tls_and_enc(){
 }
 
 #[test]
-fn cdn_edge_list_is_explicit_and_canonical() {
+fn cdn_single_edge_uses_server_and_preserves_sni() {
     let mut cfg = config();
+    for addr in ["192.0.2.9", "2001:db8::9"] {
+        cfg["outbounds"][0]["server"] = json!(addr);
+        for enabled in [true, false] {
+            cfg["outbounds"][0]["transport"]["xmux"] = json!(enabled);
+            let plan = translate(&cfg, None, false).unwrap();
+            let out = &plan.runtime["proxies"][0];
+            assert_eq!(out["server"], addr);
+            assert_eq!(out["servername"], "edge.example.org");
+            assert_eq!(out["sb-cdn"]["xmux"], enabled);
+            assert!(out["sb-cdn"].get("ips").is_none());
+            assert!(translate(&cfg, None, true).is_ok());
+        }
+    }
     cfg["outbounds"][0]["transport"]["xmux"] = json!(true);
-    for bad in [
-        json!([]),
-        json!(["192.0.2.1"]),
-        json!(["192.0.2.1","192.0.2.1"]),
-        json!(["2001:db8::1","2001:0db8:0::1"]),
-        json!(["2001:db8::1","192.0.2.1","2001:db8::2"]),
-        json!(["192.0.2.1","::ffff:192.0.2.1"]),
-        json!(["192.0.2.1:443","192.0.2.2"]),
-        json!(["example.net","192.0.2.2"]),
-        json!(["192.0.2.1","0.0.0.0"]),
-        json!(["192.0.2.1","ff02::1"]),
-        json!(["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4"]),
-        Value::Null,
-    ] {
-        cfg["outbounds"][0]["transport"]["cdn_ips"] = bad;
-        assert!(translate(&cfg,None,true).is_err());
+    for list in [json!([]), json!(["192.0.2.9"]), json!(["192.0.2.9", "2001:db8::9"])] {
+        cfg["outbounds"][0]["transport"]["cdn_ips"] = list;
+        let err = translate(&cfg, None, true).err().expect("retired option must fail validation");
+        assert!(format!("{err:#}").contains("remove transport.cdn_ips"));
     }
-    for pair in [
-        json!(["192.0.2.1","192.0.2.2"]),
-        json!(["2001:db8::1","2001:db8::2"]),
-        json!(["192.0.2.1","2001:db8::1"]),
-        json!(["2001:db8::1","192.0.2.1"]),
-    ] {
-        cfg["outbounds"][0]["transport"]["cdn_ips"] = pair.clone();
-        let plan = translate(&cfg,None,false).unwrap();
-        // Preserve the configured slot order regardless of the address family.
-        assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],pair);
-        assert!(translate(&cfg,None,true).is_ok());
-    }
-    cfg["outbounds"][0]["transport"]["cdn_ips"] = json!(["192.0.2.1","::ffff:192.0.2.2"]);
-    let plan = translate(&cfg,None,false).unwrap();
-    assert_eq!(plan.runtime["proxies"][0]["sb-cdn"]["ips"],json!(["192.0.2.1","192.0.2.2"]));
-    cfg["outbounds"][0]["transport"]["xmux"] = json!(false);
-    assert!(translate(&cfg,None,true).is_err());
 }

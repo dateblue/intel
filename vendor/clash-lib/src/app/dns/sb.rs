@@ -188,10 +188,6 @@ pub(crate) fn transport_stats()->serde_json::Value{
     let current=crate::proxy::utils::quic_dial::epoch();
     let sessions:Vec<_>=TRANSPORT.lock().unwrap().iter().filter(|(_,v)|v.0==current)
         .map(|(tag,(_,family,at))|serde_json::json!({"node":tag,"family":family,"age_s":at.elapsed().as_secs()})).collect();
-    let cdn_edges:Vec<_>=sb_cdn::edge_views(current).into_iter().map(|v|serde_json::json!({
-        "node":v.node,"slot":v.slot,"id":v.id,"family":if v.v6{"IPv6"}else{"IPv4"},
-        "primary":v.opened,"slow":v.slow,"down":v.down,"up":v.up,"failures":v.failures,"cooling":v.cooling
-    })).collect();
     let cdn_xmux:std::collections::BTreeMap<_,_>=sb_cdn::snapshot().into_iter().collect();
     let xmux:std::collections::BTreeMap<_,_>=sb_h2::mux_stats::snapshot().into_iter().collect();
     let attempts = crate::proxy::utils::dial_status::snapshot(current);
@@ -199,7 +195,7 @@ pub(crate) fn transport_stats()->serde_json::Value{
         "node":s.node,"edge":s.edge,"transport":s.transport,"v6":s.v6,"counters":s.counters,
         "up":s.directions[0],"down":s.directions[1]
     })).collect();
-    serde_json::json!({"peers":sessions,"delivery":delivery,"xmux":xmux,"cdn_xmux":cdn_xmux,"cdn_edges":cdn_edges,"quic_attempts":attempts})
+    serde_json::json!({"peers":sessions,"delivery":delivery,"xmux":xmux,"cdn_xmux":cdn_xmux,"quic_attempts":attempts})
 }
 pub(crate) fn peer_ready(stamp:u64, tag:&str, addr:std::net::SocketAddr) {
     if stamp != crate::proxy::utils::quic_dial::epoch() { return; }
