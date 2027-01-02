@@ -33,6 +33,7 @@ use tokio::sync::{RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, trace, warn};
 
+mod cdn_probe;
 pub mod healthcheck;
 pub mod providers;
 
@@ -125,6 +126,7 @@ static NEXT_PROBE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct Probe {
+    cdn: Vec<serde_json::Value>,
     id: u64,
     network: u64,
     start: std::time::Instant,
@@ -141,6 +143,7 @@ impl Probe {
     fn new(id: u64) -> Self {
         Self {
             id,
+            cdn: Vec::new(),
             network: crate::proxy::utils::quic_dial::epoch(),
             start: std::time::Instant::now(),
             stage: "setup",
@@ -154,14 +157,18 @@ impl Probe {
     fn snapshot(&self, node: &str) -> serde_json::Value {
         let connect = self.connected.unwrap_or(self.total);
         let ready = self.http_start.unwrap_or(self.total);
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "node": node, "status": self.status, "stage": self.stage,
             "connect_ms": connect.as_millis(),
             "tls_ms": ready.saturating_sub(connect).as_millis(),
             "http_ms": self.total.saturating_sub(ready).as_millis(),
             "total_ms": self.total.as_millis(),
             "age_s": self.start.elapsed().saturating_sub(self.total).as_secs(),
-        })
+        });
+        if !self.cdn.is_empty() {
+            v["cdn"] = serde_json::json!(self.cdn);
+        }
+        v
     }
 }
 
@@ -810,18 +817,22 @@ impl ProxyHealth {
             };
 
             sample.stage = "connect";
-            let (stream, connect_delay) = tokio::time::timeout_at(
-                deadline,
-                crate::proxy::utils::family_race::TEST_DEADLINE.scope(
+            let (stream, connect_delay) = if manual && outbound.is_sb_cdn() {
+                cdn_probe::connect(outbound, &sess, dns_resolver.clone(), timeout, deadline, &mut sample).await
+            } else {
+                tokio::time::timeout_at(
                     deadline,
-                    TimedFuture::new(
-                        outbound.connect_stream(&sess, dns_resolver.clone()),
+                    crate::proxy::utils::family_race::TEST_DEADLINE.scope(
+                        deadline,
+                        TimedFuture::new(
+                            outbound.connect_stream(&sess, dns_resolver.clone()),
+                        ),
                     ),
-                ),
-            )
-            .await
-            .context("URL test timeout")
-            .into_io()?;
+                )
+                .await
+                .context("URL test timeout")
+                .into_io()?
+            };
 
             let stream = match stream {
                 Ok(s) => s.io,

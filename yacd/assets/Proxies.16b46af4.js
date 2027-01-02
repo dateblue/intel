@@ -19,7 +19,7 @@ function sbSingleProbe(name, provider) {
       ? "/providers/proxies/" + sbPart(provider) + "/" + sbPart(name) + "/healthcheck"
       : "/proxies/" + sbPart(name) + "/delay";
     const target = sbTestURL(state) || "http://www.gstatic.com/generate_204";
-    const endpoint = path + "?timeout=5000&url=" + encodeURIComponent(target);
+    const endpoint = path + "?timeout=5000&sb_cdn_ms=9000&url=" + encodeURIComponent(target);
     let flights = sbInFlight.get(controller);
     if (!flights) sbInFlight.set(controller, flights = new Map());
     if (flights.has(endpoint)) return flights.get(endpoint);
@@ -65,7 +65,7 @@ function sbNodeCard({now, name, proxy, latency, isSelectable, onClick, dispatch}
   const canProbe = sbCanProbe(proxy);
   const label = "单独测速 " + name;
   const box = w(m.proxy, "sb-node", {[m.now]:now, [m.selectable]:isSelectable});
-  const value = testing ? "测速中" : failed ? "失败" :
+  const value = testing ? "测速中" : failed ? (proxy?.sbCdn ? "探测失败" : "失败") :
     typeof latency?.number === "number" ? latency.number + " ms" : "";
   return i("div", {className:box, children:[
     i("div", {className:"sb-pick", role:isSelectable ? "menuitem" : undefined,

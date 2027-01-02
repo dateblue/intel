@@ -14,6 +14,7 @@ use tokio::{
 };
 
 static H2: AtomicU64 = AtomicU64::new(0);
+static WS: AtomicU64 = AtomicU64::new(0);
 static H3: AtomicU64 = AtomicU64::new(0);
 static REUSE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -25,6 +26,7 @@ pub fn snapshot() -> Vec<(&'static str, u64)> {
     [
         ("h2_opened", &H2),
         ("h3_opened", &H3),
+        ("ws_opened", &WS),
         ("reused", &REUSE),
         ("active", &ACTIVE),
         ("sessions", &SESSIONS),
@@ -102,6 +104,7 @@ impl Carrier {
     ) -> Self {
         if pooled {
             match &tx {
+                Sender::H2(_, edge) if edge.duplex => &WS,
                 Sender::H2(..) => &H2,
                 Sender::H3(..) => &H3,
             }
@@ -133,9 +136,15 @@ impl Carrier {
     // Some edges advertise very small SETTINGS_MAX_CONCURRENT_STREAMS.
     fn capacity(&self) -> usize {
         match &self.0.tx {
-            Sender::H2(tx, _) => (tx.current_max_send_streams() / 9).clamp(1, 4),
+            Sender::H2(tx, edge) => {
+                let per_user = if edge.duplex { 1 } else { 9 };
+                (tx.current_max_send_streams() / per_user).clamp(1, 4)
+            }
             Sender::H3(..) => 4,
         }
+    }
+    pub fn ws(&self) -> bool {
+        matches!(&self.0.tx, Sender::H2(_, e) if e.duplex)
     }
     pub fn h3(&self) -> bool {
         matches!(&self.0.tx, Sender::H3(..))

@@ -27,7 +27,7 @@ impl TryFrom<&OutboundVless> for Handler {
             let cfg=s.sb_cdn.as_ref().ok_or_else(err)?;
             if s.network.as_deref()!=Some("sb-enc-cdn") || s.tls!=Some(true)
                 || s.skip_cert_verify==Some(true) || s.reality_opts.is_some() || s.flow.is_some()
-                || !matches!(cfg.protocol.as_str(),"h2"|"h3"|"auto") {return Err(err())}
+                || !matches!(cfg.protocol.as_str(),"h2"|"h3"|"auto"|"ws") {return Err(err())}
             let client=sb_cdn::Client::new(s.server_name.as_deref().ok_or_else(err)?,
                 &cfg.path,&cfg.encryption,cfg.ca.as_deref()).map_err(|_|err())?;
             return Ok(Handler::new(HandlerOptions{

@@ -103,7 +103,7 @@ impl Handler {
             let client = &route.client;
             let resolver = &resolver;
             let shared =
-                route.multiplex && std::ptr::addr_eq(connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
+                route.multiplex && !sb_cdn::probe::isolated() && std::ptr::addr_eq(connector, GLOBAL_DIRECT_CONNECTOR.as_ref());
             // In auto mode try H3, then H2 on this SAME address. Only a
             // failed transport may advance to another address or family.
             let setup = peer::dial(
@@ -118,6 +118,7 @@ impl Handler {
                         } else {
                             std::net::SocketAddr::from(([0u8; 4], 0))
                         };
+                        sb_cdn::probe::phase("quic");
                         let sock = new_udp_socket_blocking(
                             Some(local),
                             sess.iface.as_ref(),
@@ -127,6 +128,7 @@ impl Handler {
                         Ok((client.connect_h3(sock, addr, shared).await?, Vec::new()))
                     };
                     let h3 = || async {
+                        sb_cdn::probe::protocol("h3");
                         if shared {
                             route.h3[usize::from(udp)]
                                 .edge(sess, addr, stamp, udp, client, self.name(), dial_h3)
@@ -150,15 +152,22 @@ impl Handler {
                                 }
                             }
                         }
-                        "h2" => {}
+                        "h2" | "ws" => {}
                         _ => anyhow::bail!("unsupported CDN protocol"),
                     }
                     anyhow::ensure!(
                         stamp == quic_dial::epoch(),
                         "uplink changed during CDN setup"
                     );
+                    let ws = route.proto == "ws";
+                    sb_cdn::probe::protocol(if ws { "ws" } else { "h2" });
                     let dial_h2 = || async {
+                        sb_cdn::probe::phase("tcp");
                         let stream = self.tcp_peer(sess, resolver, connector, addr).await?;
+                        if ws {
+                            let wire = client.connect_ws(stream.io, shared, addr.port()).await?;
+                            return Ok((wire, stream.chain));
+                        }
                         let wire = client
                             .connect_h2_burst(stream.io, shared, || {
                                 if udp { 0 } else { self.mux.cold_edge_load(sess, addr, stamp) }

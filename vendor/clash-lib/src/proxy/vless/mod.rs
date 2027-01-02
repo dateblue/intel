@@ -201,6 +201,8 @@ impl OutboundHandler for Handler {
         OutboundType::Vless
     }
 
+    fn is_sb_cdn(&self) -> bool { self.cdn.is_some() }
+
     async fn support_udp(&self) -> bool {
         self.opts.udp
     }
@@ -291,6 +293,9 @@ impl OutboundHandler for Handler {
 impl PlainProxyAPIResponse for Handler {
     async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
         let mut m = HashMap::new();
+        if self.cdn.is_some() {
+            m.insert("sbCdn".to_owned(), Box::new(true) as _);
+        }
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
         if self.opts.flow.as_deref() == Some(sb_vision::FLOW) {

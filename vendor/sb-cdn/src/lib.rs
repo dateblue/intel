@@ -1,4 +1,6 @@
 //! SB-XHTTP's optional split HTTP transport. The direct path is independent.
+pub mod probe;
+mod websocket;
 mod enc;
 mod client;
 #[cfg(target_os="linux")]
@@ -17,6 +19,10 @@ const LINK_PREAMBLE: &[u8;4]=b"SBX2";
 const PREAMBLE: &[u8;4]=b"SBX1";
 const BINARY: &str="application/octet-stream";
 const FRAME: usize=32768;
+// Inner WS response only. Values outside the data size space let each
+// direction finish independently while carrying the upload receipt.
+const WS_EOF: [u8; 4] = u32::MAX.to_be_bytes();
+const WS_ACK: [u8; 4] = (u32::MAX - 1).to_be_bytes();
 const PACKET: usize=128*1024;
 const STALL: Duration=Duration::from_secs(90);
 const HEADERS: u32=32768;

@@ -90,6 +90,7 @@ impl Queue {
     }
 }
 struct Session {
+    streaming: bool,
     queue: Mutex<Queue>,
     negotiated: bool,
     wake: Notify,
@@ -123,7 +124,7 @@ struct Registration<'a> {
 impl<'a> Registration<'a> {
     // The check and insertion have a single linearization point. Never
     // send a response (which may wake h2 tasks) while holding this lock.
-    fn claim(table: &'a Table, id: &str, negotiated: bool) -> std::result::Result<Self, u16> {
+    fn claim(table: &'a Table, id: &str, negotiated: bool, streaming: bool) -> std::result::Result<Self, u16> {
         let mut sessions = lock(table);
         if sessions.contains_key(id) {
             return Err(409);
@@ -132,6 +133,7 @@ impl<'a> Registration<'a> {
             return Err(429);
         }
         let session = Arc::new(Session {
+            streaming,
             negotiated,
             queue: Mutex::default(),
             wake: Notify::new(),
@@ -158,6 +160,7 @@ impl Drop for Registration<'_> {
     }
 }
 pub struct Origin {
+    allow_ws: bool,
     upload_budget: sb_h2::Hint,
     scope: u64,
     xmux: bool,
@@ -217,7 +220,7 @@ async fn body(mut stream: RecvStream) -> Result<Bytes> {
 }
 
 impl Origin {
-    pub fn new(cert: &str, key: &str, spec: &str, path: &str) -> Result<Self> {
+    pub fn new(cert: &str, key: &str, spec: &str, path: &str, allow_ws: bool) -> Result<Self> {
         ensure!(valid_path(path), "invalid CDN path");
         let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(cert)?))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -230,7 +233,9 @@ impl Origin {
         .with_no_client_auth()
         .with_single_cert(certs, sk)?;
         config.alpn_protocols = vec![b"h2".to_vec()];
+        if allow_ws { config.alpn_protocols.push(b"http/1.1".to_vec()); }
         Ok(Self {
+            allow_ws,
             scope: sb_h2::link::listener_id(),
             upload_budget: sb_h2::Hint::default(),
             xmux: false,
@@ -285,17 +290,29 @@ impl Origin {
     {
         tcp.set_nodelay(true)?;
         let tls = timeout(REQUEST, self.tls.accept(tcp)).await??;
-        ensure!(
-            tls.get_ref().1.alpn_protocol() == Some(&b"h2"[..]),
-            "h2 required"
-        );
+        match tls.get_ref().1.alpn_protocol() {
+            Some(b"h2") => self.serve_h2(tls, relay, false).await,
+            Some(b"http/1.1") | None if self.allow_ws => {
+                let ws = timeout(REQUEST, websocket::server(tls, &self.base)).await??;
+                self.serve_h2(ws, relay, true).await
+            }
+            _ => bail!("CDN ALPN mismatch"),
+        }
+    }
+
+    async fn serve_h2<T, F, Fut>(self: Arc<Self>, tls:T, relay:F, streaming:bool) -> Result<()>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        F: Fn(DuplexStream, Option<sb_h2::link::Lane>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
         let mut conn = timeout(
             REQUEST,
             h2::server::Builder::new()
                 .max_concurrent_streams(64)
                 // One bounded POST holds at most PACKET. Only the aggregate
                 // credit can constrain a burst of independently numbered POSTs.
-                .initial_window_size(512 * 1024)
+                .initial_window_size(if streaming { sb_h2::BASE_WINDOW } else { 512 * 1024 })
                 .initial_connection_window_size(sb_h2::BASE_WINDOW)
                 .max_header_list_size(HEADERS)
                 .handshake(tls),
@@ -331,7 +348,7 @@ impl Origin {
                     let window=window.clone();
                     workers.spawn(async move{
                         let Ok(_permit)=origin.streams.try_acquire() else{return answer(res,429)};
-                        origin.request(req,res,relay,fair,window).await
+                        origin.request(req,res,relay,fair,window,streaming).await
                     });
                 }
             }
@@ -352,6 +369,7 @@ impl Origin {
         relay: F,
         fair: sb_h2::link::Lane,
         window: sb_h2::EdgeWindow,
+        streaming: bool,
     ) -> Result<()>
     where
         F: Fn(DuplexStream, Option<sb_h2::link::Lane>) -> Fut + Send + Sync,
@@ -373,7 +391,7 @@ impl Origin {
         if !valid_id(id) {
             return answer(res, 404);
         }
-        if req.method() == http::Method::POST && action == "up" && binary(req.headers()) {
+        if !streaming && req.method() == http::Method::POST && action == "up" && binary(req.headers()) {
             let Some(num) = parts.next() else {
                 return answer(res, 404);
             };
@@ -387,6 +405,7 @@ impl Origin {
             let Some(session) = session else {
                 return answer(res, 409);
             };
+            if session.streaming { return answer(res, 409); }
             // Reject an impossible sequence before reserving a body buffer.
             // push() verifies the window again after the await.
             {
@@ -448,11 +467,15 @@ impl Origin {
             }
             return answer(res, status);
         }
-        if req.method() != http::Method::GET || action != "down" || parts.next().is_some() {
+        let valid = if streaming {
+            req.method() == http::Method::POST && binary(req.headers())
+                && field(req.headers(), FIN, VERSION)
+        } else { req.method() == http::Method::GET };
+        if !valid || action != "down" || parts.next().is_some() {
             return answer(res, 404);
         }
         let negotiated = field(req.headers(), FIN, VERSION);
-        let registration = match Registration::claim(&self.table, id, negotiated) {
+        let registration = match Registration::claim(&self.table, id, negotiated, streaming) {
             Ok(registration) => registration,
             Err(code) => return answer(res, code),
         };
@@ -482,19 +505,64 @@ impl Origin {
             tokio::try_join!(keys.pump(wire, inner), relay(plain, link))?;
             Ok::<_, anyhow::Error>(())
         };
+        let (upload_done, mut uploaded) = tokio::sync::oneshot::channel();
+        let receive = async {
+            if !streaming { return registration.session.assemble(up).await; }
+            let mut body = req.into_body();
+            let mut up = up;
+            while let Some(part) = body.data().await {
+                let chunk = part?;
+                if chunk.is_empty() { continue; }
+                timeout(STALL, up.write_all(&chunk)).await??;
+                body.flow_control().release_capacity(chunk.len())?;
+                window.delivered(chunk.len(), false);
+                // Also bound an upload that outlives its response by inactivity.
+                lock(&registration.session.queue).next += 1;
+            }
+            up.shutdown().await?;
+            let _ = upload_done.send(());
+            Ok(())
+        };
         let response = async {
             // Include the four-byte prefix in the 32 KiB write so a full
             // record fits in two default H2 frames without a tiny third DATA.
             let mut buf = vec![0; FRAME];
+            let mut acked = !streaming;
+            let mut eof = false;
+            let mut last = (tokio::time::Instant::now(), 0);
             loop {
+                if eof && acked {
+                    tx.send_data(Bytes::new(), true)?;
+                    break;
+                }
                 let n = tokio::select! {
                     reset=poll_fn(|cx|tx.poll_reset(cx))=>bail!("downstream reset: {:?}",reset),
-                    r=down.read(&mut buf[4..])=>{
+                    ack=&mut uploaded, if !acked => {
+                        ack.context("CDN WS upload cancelled")?;
+                        timeout(STALL, send(&mut tx, Bytes::from_static(&WS_ACK), false)).await??;
+                        acked = true;
+                        continue;
+                    },
+                    r=down.read(&mut buf[4..]), if !eof => {
                         let n=r?;
-                        if n==0 {tx.send_data(Bytes::new(),true)?; break}
+                        if n == 0 {
+                            eof = true;
+                            if streaming {
+                                timeout(STALL, send(&mut tx, Bytes::from_static(&WS_EOF), false)).await??;
+                                last = (tokio::time::Instant::now(), lock(&registration.session.queue).next);
+                            }
+                            continue;
+                        }
                         n
                     },
-                    _=tokio::time::sleep(PULSE)=>0,
+                    _=tokio::time::sleep(PULSE)=>{
+                        if eof {
+                            let progress = lock(&registration.session.queue).next;
+                            if last.1 != progress { last = (tokio::time::Instant::now(), progress); }
+                            ensure!(last.0.elapsed() < STALL, "CDN WS upload idle after EOF");
+                        }
+                        0
+                    },
                 };
                 let packet = if n == 0 {
                     Bytes::from_static(&[0, 0, 0, 0])
@@ -512,7 +580,7 @@ impl Origin {
             // not by the total time spent uploading.
             let session = &registration.session;
             let transfer = async {
-                tokio::try_join!(dispatch, session.assemble(up))?;
+                tokio::try_join!(dispatch, receive)?;
                 Ok::<_, anyhow::Error>(())
             };
             tokio::pin!(transfer);
@@ -534,7 +602,7 @@ impl Origin {
         }
         tokio::select! {
             r=dispatch=>r,
-            r=registration.session.assemble(up)=>r,
+            r=receive=>r,
             r=response=>r,
         }
     }
@@ -562,12 +630,12 @@ mod tests {
     fn duplicate_get_leaves_active_stream_and_queued_upload_intact() {
         let table = Table::default();
         let id = "0123456789abcdef0123456789abcdef";
-        let live = Registration::claim(&table, id, false).unwrap();
+        let live = Registration::claim(&table, id, false, false).unwrap();
         assert_eq!(
             lock(&live.session.queue).push(0, Bytes::from_static(b"A")),
             204
         );
-        assert!(matches!(Registration::claim(&table, id, false), Err(409)));
+        assert!(matches!(Registration::claim(&table, id, false, false), Err(409)));
         assert!(Arc::ptr_eq(lock(&table).get(id).unwrap(), &live.session));
         assert_eq!(
             lock(&live.session.queue).pop(),
@@ -576,7 +644,7 @@ mod tests {
         let old = live.session.clone();
         drop(live);
         assert!(lock(&old.queue).closed && lock(&table).is_empty());
-        let new = Registration::claim(&table, id, false).unwrap();
+        let new = Registration::claim(&table, id, false, false).unwrap();
         assert!(!Arc::ptr_eq(&old, &new.session));
     }
 

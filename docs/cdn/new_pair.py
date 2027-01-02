@@ -53,6 +53,9 @@ def build(options, pair):
     client['uuid'] = server['users'][0]['uuid'] = str(uuid.uuid4())
     path = '/sbx-' + secrets.token_hex(12)
     client['transport']['path'] = server['transport']['path'] = path
+    if getattr(options, 'ws', False):
+        client['transport']['cdn_protocol'] = 'ws'
+        server['tls']['alpn'] = ['h2', 'http/1.1']
     client['encryption'] = pair['encryption']
     server['decryption'] = pair['decryption']
     server['tls']['certificate_path'] = str(options.cert.resolve(strict=True))
@@ -67,6 +70,8 @@ def main():
     ap.add_argument('--port', type=int, default=8443)
     ap.add_argument('--cert', type=Path, required=True)
     ap.add_argument('--key', type=Path, required=True)
+    ap.add_argument('--ws', action='store_true',
+                    help='Use WSS on the client and enable WSS alongside H2 on the origin')
     ap.add_argument('--out', type=Path, required=True, help='new private directory outside the source tree')
     args = ap.parse_args()
     if not sys.platform.startswith('linux'):

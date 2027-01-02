@@ -24,12 +24,16 @@ def edge_pair(exe, origin, link_port, socks, enabled, mode):
     out = Path("pair-" + label)
     subprocess.run([sys.executable, "-B", str(lb.ROOT/"docs/cdn/new_pair.py"), "--exe",exe,
                     "--domain","edge.example.test","--port",str(origin),"--cert","leaf.pem",
-                    "--key","leaf.key","--out",str(out)],check=True,timeout=40)
+                    "--key","leaf.key","--out",str(out)] + (["--ws"] if mode == "ws" else []),
+                   check=True,timeout=40)
     node = json.loads((out/"client-outbound.json").read_text())
     listener = json.loads((out/"kr-inbound.json").read_text())
     listener["listen"] = lb.H
     node.update(server=lb.H, server_port=link_port, tag="edge")
     node["tls"].update(server_name="localhost",certificate_path="ca.pem")
+    if mode == "ws":
+        assert listener["tls"]["alpn"] == ["h2", "http/1.1"]
+        assert node["transport"]["cdn_protocol"] == "ws"
     node["transport"].update(xmux=enabled,cdn_protocol=mode)
     listener["transport"]["xmux"] = enabled
     server = dict(inbounds=[listener],outbounds=[dict(type="direct",tag="local")])
@@ -136,7 +140,7 @@ def run(exe, mode, enabled, timing=False, older=None, reverse=False, peer_repair
             assert len(paths) == 1 and paths[0]["edge"] and paths[0]["counters"]["flows"] == 9, paths
             assert paths[0]["transport"] == "CDN "+mode.upper(), paths
             assert paths[0]["counters"]["early"] == 0, paths
-            capable = mode=="h2" and (not older or peer_repair) and os.getenv('SB_XMUX_REPAIR') not in ('off','false','0')
+            capable = mode in ("h2","ws") and (not older or peer_repair) and os.getenv('SB_XMUX_REPAIR') not in ('off','false','0')
             assert paths[0]['counters'].get('repair_sessions',0)==(9 if capable else 0),paths
         else:
             assert not any(m.values()), m
@@ -158,6 +162,7 @@ if __name__ == "__main__":
     version.add_argument("--previous", type=Path, help="test 2.7.8 in both roles without repair")
     version.add_argument("--peer", type=Path, help="test another 2.7.9 build in both roles with repair")
     mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--ws",action="store_true")
     mode.add_argument("--h3",action="store_true")
     mode.add_argument("--bench-h2",action="store_true")
     ap.add_argument("--bulk", action="store_true", help="40 MiB each way with adaptive window trace")
@@ -173,7 +178,7 @@ if __name__ == "__main__":
         lb.certs()
         try:
             if opts.bulk:
-                run(binary, "h3" if opts.h3 else "h2", True, bulk=True)
+                run(binary, "h3" if opts.h3 else "ws" if opts.ws else "h2", True, bulk=True)
             elif previous:
                 for reverse in (False,True):
                     with tempfile.TemporaryDirectory(dir=tmp) as child, contextlib.chdir(child):
@@ -182,6 +187,9 @@ if __name__ == "__main__":
             elif opts.bench_h2:
                 run(binary,"h2",False,True)
                 run(binary,"h2",True,True)
+            elif opts.ws:
+                run(binary, "ws", False)
+                run(binary, "ws", True)
             elif opts.h3:
                 run(binary,"h3",True)
             else:

@@ -12,6 +12,7 @@ use crate::{
 pub struct DelayRequest {
     pub url: String,
     pub timeout: u16,
+    pub sb_cdn_ms: Option<u16>,
 }
 
 fn resolve_latency_test_url<'a>(

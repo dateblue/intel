@@ -187,10 +187,11 @@ fn proxy(v: &J) -> Result<J> {
                 "ENC CDN requires SB-XHTTP, empty flow and standard TLS");
             let path=string(tr,"path")?;
             let protocol=if tr["cdn_protocol"].is_null() {"h2"} else {string(tr,"cdn_protocol")?};
-            ensure!(matches!(protocol,"h2"|"h3"|"auto"),"invalid cdn_protocol");
+            ensure!(matches!(protocol,"h2"|"h3"|"auto"|"ws"),"invalid cdn_protocol");
             let alpn=&t["alpn"];
             let expected=match protocol {
                 "h3"=>json!(["h3"]),
+                "ws"=>json!(["http/1.1"]),
                 "auto"=>json!(["h3","h2"]),
                 _=>json!(["h2"]),
             };

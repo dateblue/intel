@@ -4232,6 +4232,7 @@ dependencies = [
  "sb-h2",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "webpki-roots",
  "x25519-dalek",
@@ -4253,7 +4254,7 @@ dependencies = [
 
 [[package]]
 name = "sb-rust"
-version = "2.8.3"
+version = "2.8.4"
 dependencies = [
  "anyhow",
  "async-trait",

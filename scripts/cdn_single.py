@@ -1,4 +1,4 @@
-"""Test one real CDN H2 TCP connection at a time, with loopback endpoints only."""
+"""Test one real CDN TCP connection at a time, with loopback endpoints only."""
 import argparse
 import contextlib
 import hashlib
@@ -58,7 +58,7 @@ class Relay(Link):
         super().handle()
 
 
-def run(exe, family, size, rtt, stale, pooled=True):
+def run(exe, family, size, rtt, stale, pooled=True, mode='h2'):
     from time import monotonic as now
     ip = '::1' if family == 6 else lb.H
     blob = os.urandom(size * MIB + 73)
@@ -76,7 +76,7 @@ def run(exe, family, size, rtt, stale, pooled=True):
         edge.stale, edge.dropped, edge.opened = threading.Event(), threading.Event(), 0
         threading.Thread(target=edge.serve_forever, args=(.03,), daemon=True).start()
         stack.callback(edge.shutdown)
-        srv, cli = edge_pair(exe, origin, port, socks, pooled, 'h2')
+        srv, cli = edge_pair(exe, origin, port, socks, pooled, mode)
         cli['outbounds'][0]['server'] = ip
         token = secrets.token_hex(16)
         cli['experimental'] = dict(clash_api=dict(external_controller=f'{lb.H}:{ctl}', secret=token))
@@ -135,18 +135,18 @@ def run(exe, family, size, rtt, stale, pooled=True):
                 break
             time.sleep(.03)
         m = api['cdn_xmux']
-        assert not m['active'] and m['h2_opened'] == int(pooled)
+        assert not m['active'] and m[mode+'_opened'] == int(pooled)
         assert 'cdn_edges' not in api and not any(k.startswith('stripe_') for k in m)
         if pooled:
             paths = [view for view in api['delivery'] if view['edge']]
-            assert len(paths) == 1 and paths[0]['transport'] == 'CDN H2', paths
+            assert len(paths) == 1 and paths[0]['transport'] == 'CDN '+mode.upper(), paths
             counts = paths[0]['counters']
             assert counts['flows'] == 1
             enabled = os.getenv('SB_XMUX_REPAIR') not in ('off', 'false', '0')
             assert counts['repair_sessions'] == int(enabled)
             assert counts['xor_sent_bytes'] == counts['xor_received_bytes'] == 0
         ms = round(cold * 1000)
-        print(f'PASS IPv{family} xmux={pooled} tcp=1 cold_ms={ms} down_Mbps={24*len(blob)/sum(times)/1e6:.2f}'
+        print(f'PASS {mode} IPv{family} xmux={pooled} tcp=1 cold_ms={ms} down_Mbps={24*len(blob)/sum(times)/1e6:.2f}'
               f' up_Mbps={8*len(blob)/up/1e6:.2f} segments_ms={[round(x*1000) for x in times]}', flush=True)
         if not pooled:
             return
@@ -170,6 +170,7 @@ if __name__ == '__main__':
     ap.add_argument('--size', type=int, default=4, choices=range(1, 65))
     ap.add_argument('--rtt', type=int, default=40)
     ap.add_argument('--unpooled', action='store_true')
+    ap.add_argument('--mode', choices=['h2', 'ws'], default='h2')
     args = ap.parse_args()
     for family in args.family:
-        run(str(args.exe.resolve()), family, args.size, args.rtt, family == 4, not args.unpooled)
+        run(str(args.exe.resolve()), family, args.size, args.rtt, family == 4, not args.unpooled, args.mode)

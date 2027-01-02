@@ -594,6 +594,7 @@ impl Pool {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(sb_cdn::Carrier, Vec<String>)>>,
     {
+        sb_cdn::probe::phase("pool");
         let mut lease = self
             .acquire(scope_for(sess, addr, stamp), true, udp, true, tag)
             .await?;
@@ -605,7 +606,9 @@ impl Pool {
                     (c.clone(), true)
                 } else {
                     let (link, chain) = connect().await?;
-                    if link.h3() {
+                    if link.ws() {
+                        lease.group.history.mark_ws();
+                    } else if link.h3() {
                         lease.group.history.mark_h3();
                     }
                     check_epoch(stamp)?;
@@ -623,6 +626,7 @@ impl Pool {
                 anyhow::bail!("CDN pool transport mismatch")
             };
             let start = Instant::now();
+            if reused { sb_cdn::probe::reuse(); }
             let open = client.start_link(wire, !udp);
             let result = if reused {
                 // Only shorten the first GET on an idle, known H2 carrier.
@@ -635,7 +639,10 @@ impl Pool {
                 };
                 match tokio::time::timeout(limit, open).await {
                     Ok(r) => r,
-                    Err(e) => Err(e.into()),
+                    Err(e) => {
+                        sb_cdn::probe::open_timeout();
+                        Err(e.into())
+                    }
                 }
             } else {
                 open.await
@@ -656,6 +663,14 @@ impl Pool {
                     return Ok((pending, carrier.chain, Some(lease)));
                 }
                 Err(e) => {
+                    // The manual probe owns its single retry and its budget.
+                    // A failed probe must not drain an active business carrier.
+                    if sb_cdn::probe::active() {
+                        if reused && lease.group.active.load(Ordering::Acquire) == 1 {
+                            wire.retire();
+                        }
+                        return Err(e);
+                    }
                     wire.retire();
                     if !reused || attempt != 0 {
                         return Err(e);

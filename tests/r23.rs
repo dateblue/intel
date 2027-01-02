@@ -27,7 +27,7 @@ fn cdn_requires_verified_tls_and_enc(){
         *r["outbounds"][0].pointer_mut(field).unwrap()=bad;
         assert!(translate(&r,None,true).is_err(),"{field}");
     }
-    for name in ["h2","h3","auto","h1"] {
+    for name in ["h2","h3","auto","h1","ws"] {
         let mut r=input.clone();
         r["outbounds"][0]["transport"]["cdn_protocol"]=json!(name);
         if name!="h2" { assert!(translate(&r,None,true).is_err()); }
@@ -66,4 +66,24 @@ fn cdn_single_edge_uses_server_and_preserves_sni() {
         let err = translate(&cfg, None, true).err().expect("retired option must fail validation");
         assert!(format!("{err:#}").contains("remove transport.cdn_ips"));
     }
+}
+
+#[test]
+fn websocket_requires_verified_tls_and_a_single_edge() {
+    let mut cfg = config();
+    cfg["outbounds"][0]["transport"]["cdn_protocol"] = json!("ws");
+    cfg["outbounds"][0]["tls"]["alpn"] = json!(["http/1.1"]);
+    for addr in ["192.0.2.6", "2001:db8::6"] {
+        cfg["outbounds"][0]["server"] = json!(addr);
+        let plan = translate(&cfg, None, false).unwrap();
+        let out = &plan.runtime["proxies"][0];
+        assert_eq!(out["sb-cdn"]["protocol"], "ws");
+        assert_eq!(out["server"], addr);
+        assert_eq!(out["servername"], "edge.example.org");
+    }
+    cfg["outbounds"][0]["tls"]["insecure"] = json!(true);
+    assert!(translate(&cfg, None, true).is_err());
+    cfg["outbounds"][0]["tls"]["insecure"] = json!(false);
+    cfg["outbounds"][0]["transport"]["cdn_ips"] = json!(["192.0.2.6", "2001:db8::6"]);
+    assert!(translate(&cfg, None, true).is_err());
 }

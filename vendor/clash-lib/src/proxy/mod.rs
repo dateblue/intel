@@ -295,6 +295,9 @@ pub enum ConnectorType {
 
 #[async_trait]
 pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
+    /// True only for a concrete SB-XHTTP CDN outbound, never a name match.
+    fn is_sb_cdn(&self) -> bool { false }
+
     /// The name of the outbound handler
     fn name(&self) -> &str;
 

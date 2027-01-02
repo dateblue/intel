@@ -119,6 +119,14 @@
           if (p.tls_ms || p.stage === 'tls') parts.push('目标 TLS '+p.tls_ms)
           if (p.stage === 'http') parts.push('HTTP '+p.http_ms)
           line('small',parts.join(' / ')+' ms · '+p.age_s+' 秒前')
+          const labels = {setup:'准备', pool:'等候连接', tcp:'TCP', tls:'边缘 TLS', upgrade:'WS 升级', quic:'QUIC', h2:'H2', get:'响应头', prefix:'首段', enc:'认证'}
+          for (const a of (p.cdn || [])) {
+            const name = a.isolated ? '独立复测' : a.reused ? '复用初测' : '初测'
+            const result = a.status === 'ok' ? '隧道已建立' : (labels[a.stage] || '连接')+(a.status === 'timeout' ? '超时' : '失败')
+            const code = a.get_status && a.get_status !== 200 ? ' HTTP '+a.get_status : ''
+            const times = (a.phases || []).filter(([k,t]) => t || k === a.stage).map(([k,t]) => (labels[k] || k)+' '+t+' ms')
+            line('small',name+' '+(a.protocol || '').toUpperCase()+' · '+result+code+' · '+times.join(' / '))
+          }
         }
         line('small','总耗时从开始探测算起。建连可能复用隧道，HTTP 包含经节点等待测速站响应的时间。')
       }
@@ -136,9 +144,10 @@
         }
         line('small','记录新建连接的尝试，不含复用和后台复查。尝试地址不代表收到回包。')
       }
-      if (c && Number.isSafeInteger(c.sessions) && (c.sessions || c.active || c.h2_opened || c.h3_opened)) {
+      if (c && Number.isSafeInteger(c.sessions) && (c.sessions || c.active || c.h2_opened || c.h3_opened || c.ws_opened)) {
         line('h3','CDN · XMUX')
         line('p','新建 H2 / H3',c.h2_opened+' / '+c.h3_opened)
+        if (c.ws_opened) line('p','新建全双工 WSS',String(c.ws_opened))
         line('p','当前会话 / 累计建立',c.active+' / '+c.sessions)
         line('p','复用边缘连接',c.reused+' 次')
         line('p','下载 / 上传',bytes(c.rx)+' / '+bytes(c.tx))

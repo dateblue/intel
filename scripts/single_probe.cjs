@@ -8,7 +8,7 @@ const read = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8')
 const manifest = read('vendor/clash-lib/src/app/api/yacd-files.txt').split(/\r?\n/)
 const sw = read('yacd/sw.js')
 const js = 'assets/Proxies.16b46af4.js'
-for (const asset of [js, 'assets/Proxies.3fa3509d.css']) {
+for (const asset of [js, 'assets/index.171f553a.js', 'assets/Proxies.3fa3509d.css']) {
   assert(manifest.includes(asset))
   const bytes = read('yacd/' + asset).replace(/\r\n/g, '\n')
   const hash = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16)
@@ -50,6 +50,7 @@ async function check() {
   assert(!url.includes(state.controller.secret))
   assert.equal(new URL(url).pathname, '/proxies/' + encodeURIComponent(name) + '/delay')
   assert.equal(new URL(url).searchParams.get('timeout'), '5000')
+  assert.equal(new URL(url).searchParams.get('sb_cdn_ms'), '9000')
   assert.equal(new URL(url).searchParams.get('url'), state.target)
   status = 400
   await assert.rejects(probe(name), /Probe failed/)

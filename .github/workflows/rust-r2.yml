@@ -1,4 +1,4 @@
-name: sb-rust R2.8.3
+name: sb-rust R2.8.4
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.8.3 dependencies once
+    name: Lock R2.8.4 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -37,7 +37,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R283-lock
+          name: sb-rust-R284-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -77,7 +77,7 @@ jobs:
           }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R283-lock
+          name: sb-rust-R284-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -102,7 +102,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
-          "$exe" version | grep -F "SB-Rust 2.8.3 ("
+          "$exe" version | grep -F "SB-Rust 2.8.4 ("
           "$exe" check -c examples/client.json
           "$exe" check -c examples/hy2-hop.json
           "$exe" check -c examples/vision-client.json
@@ -135,6 +135,15 @@ jobs:
           python3 -B scripts/cdn_xmux.py ./dist/sb-rust
           python3 -B scripts/cdn_single.py ./dist/sb-rust
           python3 -B scripts/cdn_single.py ./dist/sb-rust --unpooled
+      - name: Single-edge full duplex, independent probes and IPv6 to IPv4 proxy
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          python3 -B scripts/cdn_xmux.py ./dist/sb-rust --ws
+          python3 -B scripts/cdn_single.py ./dist/sb-rust --mode ws
+          python3 -B scripts/cdn_ws_edge.py ./dist/sb-rust
+          python3 -B scripts/cdn_live.py ./dist/sb-rust --mode ws --rtt 120 --faults
+          python3 -B scripts/cdn_live.py ./dist/sb-rust --mode h2 --rtt 120 --faults
       - name: Isolated two-process protocol tests
         if: matrix.name == 'linux-amd64-musl'
         run: |
@@ -200,7 +209,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R283-lock
+          name: sb-rust-R284-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -224,7 +233,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R283-lock
+          name: sb-rust-R284-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

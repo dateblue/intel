@@ -104,8 +104,9 @@ impl Server {
             let tr=&v["transport"];
             let mux = config::mux_enabled(v)?;
             only(tr,"type mode path xmux")?;
-            ensure!(tr["type"]=="sbxhttp" && (t["alpn"].is_null() || t["alpn"]==serde_json::json!(["h2"])),
-                "CDN origin requires HTTP/2");
+            let ws=t["alpn"]==serde_json::json!(["h2","http/1.1"]);
+            ensure!(tr["type"]=="sbxhttp" && (ws || t["alpn"].is_null() || t["alpn"]==serde_json::json!(["h2"])),
+                "CDN origin needs h2, optionally followed by http/1.1 for WebSocket");
             ensure!(t["min_version"].is_null() || t["min_version"]=="1.2","unsupported TLS minimum");
             let mut ids=HashSet::new();
             for user in users {
@@ -114,7 +115,7 @@ impl Server {
                 ensure!(ids.insert(uuid(user)?),"duplicate user");
             }
             let origin=sb_cdn::origin::Origin::new(string(t,"certificate_path")?,string(t,"key_path")?,
-                string(v,"decryption")?,string(tr,"path")?)?.with_xmux(mux);
+                string(v,"decryption")?,string(tr,"path")?,ws)?.with_xmux(mux);
             return Ok(Self::Cdn(addr,Arc::new(origin),Arc::new(ids)));
         }
         only(v, "type tag listen listen_port users tls transport")?;

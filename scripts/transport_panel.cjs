@@ -32,7 +32,7 @@ vm.runInNewContext(source, {
   async fetch(url,options) {
     assert.equal(url,'/sb/transport')
     assert.equal(options.mode,'same-origin')
-    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,reused:5,tx:200,rx:400}})}
+    return {ok:true, status:200, json:async()=>({peers:[],xmux,probes,delivery,cdn_xmux:{sessions:9,active:2,h2_opened:3,h3_opened:1,ws_opened:2,reused:5,tx:200,rx:400}})}
   }
 })
 async function run() {
@@ -56,6 +56,9 @@ async function run() {
   assert.equal(speed(),undefined)
   assert.ok(rows.some(row=>row[0]==='当前控制器未提供 XMUX 统计'))
   probes = [
+    {node:'edge',status:'ok',stage:'http',connect_ms:5333,tls_ms:0,http_ms:12,total_ms:5345,age_s:1,
+     cdn:[{protocol:'ws',stage:'get',reused:true,status:'timeout',phases:[['get',5000]]},
+          {protocol:'ws',stage:'enc',isolated:true,status:'ok',phases:[['tls',112],['enc',221]]}]},
     {node:'loop-xhttp',status:'timeout',stage:'http',connect_ms:75,tls_ms:0,http_ms:4926,total_ms:5001,age_s:2},
     {node:'loop-direct',status:'ok',stage:'http',connect_ms:9,tls_ms:37,http_ms:12,total_ms:58,age_s:3},
     {node:'loop-udp',status:'failed',stage:'connect',connect_ms:812,tls_ms:0,http_ms:0,total_ms:812,age_s:1}
@@ -65,6 +68,9 @@ async function run() {
   assert.ok(rows.some(([text])=>text==='建连 75 / HTTP 4926 ms · 2 秒前'))
   assert.ok(rows.some(([text])=>text==='建连 9 / 目标 TLS 37 / HTTP 12 ms · 3 秒前'))
   assert.ok(rows.some(([node,value])=>node==='loop-udp' && value==='建连失败 · 812 ms'))
+  assert.ok(rows.some(([k,v])=>k==='新建全双工 WSS' && v==='2'))
+  assert.ok(rows.some(([k])=>k.includes('复用初测 WS · 响应头超时')))
+  assert.ok(rows.some(([k])=>k.includes('独立复测 WS · 隧道已建立') && k.includes('边缘 TLS 112 ms')))
   probes = []
   await update(3000,{})
   assert.ok(!rows.some(([node])=>node==='loop-xhttp'))

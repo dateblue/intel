@@ -40,6 +40,7 @@ struct Scope {
     epoch: u64,
     edge: bool,
     v6: bool,
+    ws: std::sync::atomic::AtomicBool,
     h3: std::sync::atomic::AtomicBool,
     dir: [Mutex<Model>; 2],
     counters: Counters,
@@ -306,10 +307,14 @@ impl Path {
             epoch,
             edge,
             v6,
+            ws: Default::default(),
             h3: Default::default(),
             dir: Default::default(),
             counters: Default::default(),
         }))
+    }
+    pub fn mark_ws(&self) {
+        self.0.ws.store(true, Relaxed);
     }
     pub fn mark_h3(&self) {
         self.0.h3.store(true, Relaxed);
@@ -532,6 +537,8 @@ pub fn snapshot(epoch: u64) -> Vec<Snapshot> {
             });
             let transport = if !s.edge {
                 "Direct H2"
+            } else if s.ws.load(Relaxed) {
+                "CDN WS"
             } else if s.h3.load(Relaxed) {
                 "CDN H3"
             } else {

@@ -163,7 +163,12 @@ pub(super) async fn test_delay(
     proxy: AnyOutboundHandler,
     q: &DelayRequest,
 ) -> Response {
-    let timeout = Duration::from_millis(q.timeout.into());
+    // Only the embedded dashboard opts a concrete CDN node in.
+    let timeout = if q.timeout == 5000 && q.sb_cdn_ms == Some(9000) && proxy.is_sb_cdn() {
+        Duration::from_secs(9)
+    } else {
+        Duration::from_millis(q.timeout.into())
+    };
     let name = proxy.name().to_owned();
     let result = outbound_manager
         .url_test(&vec![proxy], &q.url, timeout, true)

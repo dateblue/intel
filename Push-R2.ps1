@@ -125,6 +125,6 @@ Invoke-PreviewGit diff --cached --stat
 & git --no-pager diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { throw 'The package is already committed.' }
 if ($LASTEXITCODE -ne 1) { throw 'Unable to inspect Git index.' }
-Invoke-PreviewGit commit -m 'sb-rust R2.8.3 - single-IP CDN, TCP delivery and XMUX reuse'
+Invoke-PreviewGit commit -m 'sb-rust R2.8.4 - single-IP CDN duplex, realtime delivery and staged Yacd probes'
 Invoke-PreviewGit push origin HEAD:refs/heads/sb-rust
 Write-Host 'https://github.com/dateblue/intel/actions?query=branch%3Asb-rust'
