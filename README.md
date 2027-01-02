@@ -1,10 +1,10 @@
-# SB-Rust R2.8.1
+# SB-Rust R2.8.1-fix1
 
-[本版升级与对照测试](docs/R2.8.1.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
+[本版升级与对照测试](docs/R2.8.1-fix1.md) · [直连客户端](examples/xmux-client.json) · [直连服务端](examples/xmux-server.json) · [CDN 配置](docs/CDN.md)
 
-2.8.1 修复了 CDN 第二路接入失败时，替补的第三路在拥塞后可能一直停发的问题。VPS 和客户端分别决定下载与上传的分配。Yacd 可按节点查看每个配置 IP 的实时流量及下载占比。
+2.8.1-fix1 调整 CDN 多 IP 的视频分段与直播调度，保护低负载流量，重新确认空闲通道的交付能力，并限制慢路积压与补发。持续大流量仍可多路并行。参见[原版 2.8.1 的设计与测试](docs/R2.8.1.md)。
 
-从 2.8.0 升级时保留现有配置。先升级 VPS，再升级客户端。两端 CDN 的 `transport` 均启用 `"xmux": true`。只在客户端的 CDN 节点设置 `cdn_ips`，提供两个或三个不同的 IP。旧版本迁移时请删除已废弃的 `fec` 字段。客户端默认关闭复用。保留现有路径、认证信息和网络策略。先备份旧程序与配置，在新文件上执行 `check`。
+从 2.8.1 升级时保留现有配置。先升级 VPS，再升级客户端。两端 CDN 的 `transport` 均启用 `"xmux": true`。只在客户端的 CDN 节点设置 `cdn_ips`，提供两个或三个不同的 IP。旧版本迁移时请删除已废弃的 `fec` 字段。客户端默认关闭复用。保留现有路径、认证信息和网络策略。先备份旧程序与配置，在新文件上执行 `check`。
 
 默认省略 `direct_receive_window`。新路径上的直连和 CDN H2 下载窗口均从 4 MiB 起步，按交付量升至 8 MiB、16 MiB。CDN H3 在连接级调整。弱网上的并发下载优先给短请求留出发送机会。详见[窗口和混合流量测试](docs/R2.7.9-fix2.md)。
 

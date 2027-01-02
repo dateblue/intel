@@ -113,9 +113,9 @@ def main():
         previous = str(args.compare.resolve())
         for client, origin in ((exe, previous), (previous, exe)):
             trial(client, "recovery", os.urandom(12*M), False, origin, args.rtt_ms)
-        print("PASS both directions of 2.8.0 / 2.8.1 SBX4 interoperability")
+        print("PASS both directions of 2.8.0 / 2.8.1-fix1 SBX4 interoperability")
         return
-    builds = [("2.8.1", exe)]
+    builds = [("2.8.1-fix1", exe)]
     if args.compare:
         builds.insert(0, ("2.8.0", str(args.compare.resolve())))
     payload = os.urandom(args.size*M)
@@ -123,7 +123,7 @@ def main():
     for kind in args.cases:
         for i in range(args.rounds):
             for name, binary in builds[::1 if i%2 == 0 else -1]:
-                result = trial(binary, kind, payload, name=="2.8.1", rtt_ms=args.rtt_ms)
+                result = trial(binary, kind, payload, name=="2.8.1-fix1", rtt_ms=args.rtt_ms)
                 row = dict(version=name, trial=i+1, MiB=args.size, **result)
                 if any(args.rtt_ms):
                     row.update({f"rtt_{i+1}_ms": r for i, r in enumerate(args.rtt_ms)})

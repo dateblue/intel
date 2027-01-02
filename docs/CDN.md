@@ -1,6 +1,6 @@
 # SB-XHTTP ENC + CDN
 
-**多 IP 用户请先看[本版升级与验证](R2.8.1.md)和[分片配置](R2.8.0.md)。** 默认单 IP 和旧版协商沿用下文说明。指定 `transport.cdn_ips` 后，边缘须透传 `x-sbxhttp-stripe`、`x-sbxhttp-cdn-fin` 以及原协议所需的头。2.8.1 另支持请求头 `x-sbxhttp-stripe-status`，双端支持时以 SBX5 前缀启用 VPS 反馈。若仅该请求头被过滤，仍可通过 SBX4 分片。每条路各有一个下载 GET 和对应的上传 POST，共用同一目标 TCP 会话。
+**多 IP 用户请先看[本版升级与验证](R2.8.1-fix1.md)和[分片配置](R2.8.0.md)。** 默认单 IP 和旧版协商沿用下文说明。指定 `transport.cdn_ips` 后，边缘须透传 `x-sbxhttp-stripe`、`x-sbxhttp-cdn-fin` 以及原协议所需的头。2.8.1 另支持请求头 `x-sbxhttp-stripe-status`，双端支持时以 SBX5 前缀启用 VPS 反馈。若仅该请求头被过滤，仍可通过 SBX4 分片。每条路各有一个下载 GET 和对应的上传 POST，共用同一目标 TCP 会话。
 
 从 2.7.9-fix2 起，CDN H2 下载按流、H3 下载按连接自动调整接收窗口。回源 H2 调整连接总额度，每个上传 POST 仍有独立的长度限制。见[窗口与混合流量测试](R2.7.9-fix2.md)。
 

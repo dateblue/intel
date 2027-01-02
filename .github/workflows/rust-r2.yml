@@ -1,4 +1,4 @@
-name: sb-rust R2.8.1
+name: sb-rust R2.8.1-fix1
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   resolve:
-    name: Lock R2.8.1 dependencies once
+    name: Lock R2.8.1-fix1 dependencies once
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -37,7 +37,7 @@ jobs:
           sha256sum Cargo.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sb-rust-R281-lock
+          name: sb-rust-R281F1-lock
           path: Cargo.lock
           if-no-files-found: error
   desktop:
@@ -77,7 +77,7 @@ jobs:
           }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R281-lock
+          name: sb-rust-R281F1-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -102,7 +102,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cp scripts/Test-Windows.ps1 dist/; fi
           exe=./dist/sb-rust${{ matrix.ext }}
           "$exe" version
-          "$exe" version | grep -F "SB-Rust 2.8.1 ("
+          "$exe" version | grep -F "SB-Rust 2.8.1-fix1 ("
           "$exe" check -c examples/client.json
           "$exe" check -c examples/hy2-hop.json
           "$exe" check -c examples/vision-client.json
@@ -137,7 +137,9 @@ jobs:
       - name: Check authenticated CDN substitute, status and per-edge accounting
         if: matrix.name == 'linux-amd64-musl'
         timeout-minutes: 3
-        run: python3 -B scripts/cdn_peak.py ./dist/sb-rust --cases substitute --size 36
+        run: |
+          python3 -B scripts/cdn_peak.py ./dist/sb-rust --cases substitute --size 36
+          python3 -B scripts/cdn_media.py ./dist/sb-rust
       - name: Isolated two-process protocol tests
         if: matrix.name == 'linux-amd64-musl'
         run: |
@@ -203,7 +205,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R281-lock
+          name: sb-rust-R281F1-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked
@@ -227,7 +229,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, Node 24
         with:
-          name: sb-rust-R281-lock
+          name: sb-rust-R281F1-lock
           path: .
       - name: Prepare locked Rust sources
         run: python scripts/prepare_r23.py --locked

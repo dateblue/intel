@@ -86,6 +86,15 @@ impl EdgeHistory {
         self.rank_at(Instant::now())
     }
     fn rank_at(&self, now: Instant) -> (bool, i32) {
+        let (cooling, _, score) = self.preference_at(now);
+        (cooling, score)
+    }
+    // After backoff allow this edge to prove itself in the background of a
+    // busy session before assigning the next interactive flow to it.
+    pub fn preference(&self) -> (bool, bool, i32) {
+        self.preference_at(Instant::now())
+    }
+    fn preference_at(&self, now: Instant) -> (bool, bool, i32) {
         let s = self.state.lock().unwrap();
         let score = |dir: usize| {
             s.rate[dir]
@@ -94,7 +103,11 @@ impl EdgeHistory {
                     (r / 1_048_576.).log2().clamp(-4., 8.).round() as i32
                 })
         };
-        (s.retry.is_some_and(|t| now < t), -(3 * score(0) + score(1)))
+        let cooling = s.retry.is_some_and(|t| now < t);
+        let recovering = s
+            .retry
+            .is_some_and(|t| now.saturating_duration_since(t) < TTL);
+        (cooling, recovering, -(3 * score(0) + score(1)))
     }
     pub fn failed(&self) {
         self.misses.fetch_add(1, Relaxed);
@@ -108,7 +121,7 @@ impl EdgeHistory {
             .filter(|(at, _)| now.saturating_duration_since(*at) < TTL)
             .map_or(rate, |(_, previous)| 0.65 * previous + 0.35 * rate);
         s.rate[dir] = Some((now, blend));
-        if s.retry.is_some_and(|t| now >= t) {
+        if dir == 0 && s.retry.is_some_and(|t| now >= t) {
             s.retry = None;
             s.failures = 0;
         }
@@ -161,7 +174,14 @@ mod tests {
         assert_eq!(a.rank_at(now + Duration::from_secs(46)), b.rank());
         a.failed();
         assert!(a.rank().0 && !b.rank().0);
-        assert!(!a.rank_at(now + Duration::from_secs(20)).0);
+        let later = now + Duration::from_secs(20);
+        assert!(!a.rank_at(later).0);
+        assert!(a.preference_at(later).1);
+        assert!(!a.preference_at(later + TTL).1);
+        a.update(1, later, 1_000_000.);
+        assert!(a.preference_at(later).1);
+        a.update(0, later, 4_000_000.);
+        assert!(!a.preference_at(later).1);
         assert_eq!(
             edge_views(7)
                 .into_iter()

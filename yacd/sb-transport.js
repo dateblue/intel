@@ -75,14 +75,24 @@
       const rows = [...slots.entries()].sort((a,b)=>a[0]-b[0])
       const comparable = rows.every(([,s])=>s.valid)
       const rx = rows.reduce((sum,[,s])=>sum+s.rx,0)
-      const speed = n => (n * 8 / elapsed / 1000).toFixed(2)
+      const down = rows.reduce((sum,[,s])=>sum+s.down,0)
+      const mbps = n => n * 8 / elapsed / 1000
+      const speed = n => n && mbps(n) < .01 ? '<0.01' : mbps(n).toFixed(2)
+      const pct = (part,total) => part && part*100 < total*.01 ? '<0.01%' : (100*part/total).toFixed(2)+'%'
       for (const [i,s] of rows) {
-        const share = comparable && rx ? ' · 下载占比 '+(100*s.rx/rx).toFixed(1)+'%' : ''
         line('p','配置 IP #'+i+(s.cooling ? ' · 暂降优先级' : ''),
           s.valid ? speed(s.rx)+' / '+speed(s.tx)+' Mbps' : '采样中')
-        line('small','累计 '+bytes(s.down)+' / '+bytes(s.up)+share+' · 异常 '+s.errors+' 次')
+        line('small','累计 '+bytes(s.down)+' / '+bytes(s.up)+' · 异常 '+s.errors+' 次')
+        const shares = []
+        if (down) shares.push('累计下载占比 '+pct(s.down,down))
+        if (comparable && rx) {
+          const span = '近 '+(elapsed/1000).toFixed(1)+' 秒'
+          // A few late bytes on an idle node can otherwise look like 100% of a busy link.
+          shares.push(span+(mbps(rx) < .01 ? '下载 '+bytes(s.rx) : '下载占比 '+pct(s.rx,rx)))
+        }
+        if (shares.length) line('small',shares.join(' · '))
       }
-      line('small','按 cdn_ips 配置顺序列出。速率为最近两次采样间的下载 / 上传，累计值按当前网络统计。')
+      line('small','编号按 cdn_ips 配置顺序。占比按本节点首次收到的分片计算。累计值覆盖当前网络下多个会话。近期合计下载低于 0.01 Mbps 时显示字节数，空闲时省略近期占比。')
     }
   }
   function deliveryPanel(all) {
@@ -207,7 +217,7 @@
             line('p','辅路异常 / 本端缩路',c.stripe_failed+' / '+c.stripe_narrow)
             line('p','本端补发',bytes(c.stripe_rescue_bytes))
           }
-          line('small','全部节点累计。通道按会话分配编号，第三路也可替补第二路。下载只计首次收到的分片，上传按发送分配统计。')
+          line('small','全部节点累计。通道按会话分配编号，与配置 IP 编号可能不同。下载只计首次收到的分片，上传按发送分配统计。补发表示调度器重发的数据量。')
         }
       }
       if (m && Number.isSafeInteger(m.posts)) {

@@ -361,9 +361,9 @@ async fn drive(
                     ended = true;
                     queue(&primary, Frame::End(sent))?;
                 } else {
-                    let i = choice.unwrap();
-                    let wire = Frame::data(sent, &send_buf[..n]);
                     let at = Instant::now();
+                    let i = scheduler.data_lane(available, at, n, sent - committed, choice.unwrap());
+                    let wire = Frame::data(sent, &send_buf[..n]);
                     busy_at=at;
                     // An auxiliary writer can close between admission and dispatch.
                     // Keep the range for the repair loop instead of killing the stream.
@@ -505,44 +505,7 @@ async fn drive(
                     dirty = false;
                 }
                 scheduler.wake(now, committed);
-                // Rescue only the still-missing head of the stream. A working
-                // alternate must have made progress since the delayed block.
-                // This does not promote a transport to control-channel status.
-                if let Some(f) = inflight.front_mut()
-                    && f.lane==0 && !f.replayed && f.off==committed
-                    && !scheduler.paths[0].acknowledged(f.lane_end)
-                    && let Some(i)=scheduler.rescue(available,now,f.at)
-                    && let Some(out)=outputs[i].as_ref()
-                    && out.try_send(Write::Encoded(f.wire.clone())).is_ok()
-                {
-                    scheduler.paths[i].push(f.len,now);
-                    scheduler.changes.rescue += f.len as u64;
-                    f.replayed=true;
-                }
-                // Only repeat exact blocks, never the application request. Reserve headroom
-                // for ACK/FIN even while draining a failed auxiliary.
-                for f in &mut inflight {
-                    if f.lane == 0 || primary.capacity() <= 4 {
-                        continue;
-                    }
-                    let p = &scheduler.paths[f.lane];
-                    // Physical lane receipts are cumulative and ordered even
-                    // when another lane still blocks contiguous application delivery.
-                    if p.acknowledged(f.lane_end) {
-                        continue;
-                    }
-                    let stuck_head = f.off == committed
-                        && (p.stalled(now) || now - f.at > Duration::from_secs(2));
-                    if !scheduler.live(f.lane) || stuck_head {
-                        primary
-                            .try_send(Write::Encoded(f.wire.clone()))
-                            .map_err(|_| anyhow::anyhow!("CDN repair writer closed"))?;
-                        scheduler.paths[0].push(f.len, now);
-                        scheduler.changes.rescue += f.len as u64;
-                        f.lane = 0;
-                        f.replayed = true;
-                    }
-                }
+                repair(&mut inflight, &mut scheduler, &outputs, available, committed, now)?;
             }
         }
         // Notices are advisory: never block receipts, DATA or FIN on them.
@@ -580,4 +543,149 @@ async fn drive(
     }
     output.shutdown().await?;
     Ok(())
+}
+
+// A slow lane can have a full flight of missing blocks. Repair a bounded
+// batch on evidence of a gap instead of waiting an ACK round trip per block.
+// Replays use the same offsets, never repeat the application request and
+// reserve four entries on the control writer for ACK and FIN.
+fn repair(
+    inflight: &mut VecDeque<Sent>,
+    scheduler: &mut Scheduler,
+    outputs: &[Option<Output>; N],
+    available: [bool; N],
+    committed: u64,
+    now: Instant,
+) -> Result<()> {
+    let Some(front) = inflight.front() else {
+        return Ok(());
+    };
+    let from = front.lane;
+    let p = &scheduler.paths[from];
+    let target = if front.off != committed || front.replayed || p.acknowledged(front.lane_end) {
+        None
+    } else if from == 0 {
+        scheduler.rescue(available, now, front.at)
+    } else if !scheduler.live(from)
+        || (p.stalled(now) && !scheduler.paths[0].queued(now))
+        || (now - front.at > Duration::from_secs(2) && !scheduler.paths[0].queued(now))
+        || (p.needs_repair(now, front.at) && scheduler.paths[0].advanced_since(front.at, now))
+    {
+        Some(0)
+    } else {
+        None
+    };
+    let probe = target.is_none()
+        && front.off == committed
+        && !front.replayed
+        && !p.acknowledged(front.lane_end);
+    let target = target.or_else(|| {
+        if probe {
+            scheduler.idle_reserve(from, available, now, front.at)
+        } else {
+            None
+        }
+    });
+    // When the original is still draining, cover the head only. In
+    // particular do not bulk replay on top of a shared edge bottleneck.
+    let single = probe || p.draining(now, front.at);
+    let mut budget = 8 * BLOCK;
+    let head = front.off;
+    for f in inflight {
+        if budget < f.len {
+            break;
+        }
+        let lane = f.lane;
+        let dead = lane != 0 && !scheduler.live(lane);
+        if f.replayed || scheduler.paths[lane].acknowledged(f.lane_end) {
+            continue;
+        }
+        let dst = if dead {
+            0
+        } else if lane == from
+            && (!single || f.off == head)
+            && let Some(i) = target
+        {
+            i
+        } else {
+            continue;
+        };
+        let Some(out) = outputs[dst].as_ref().filter(|out| out.capacity() > 4) else {
+            continue;
+        };
+        if out.try_send(Write::Encoded(f.wire.clone())).is_err() {
+            ensure!(dst != 0, "CDN repair writer closed");
+            break;
+        }
+        if !dead && !probe {
+            scheduler.avoid(lane, dst, now);
+        }
+        scheduler.paths[dst].push(f.len, now);
+        scheduler.changes.rescue += f.len as u64;
+        budget -= f.len;
+        f.replayed = true;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    #[test]
+    fn a_stuck_auxiliary_can_be_repaired_in_bounded_batches() -> Result<()> {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(600);
+        let mut scheduler = Scheduler::new(start);
+        let (tx, mut rx) = mpsc::channel(40);
+        let outputs = [Some(tx), None, None];
+        scheduler.join(0, start, 0);
+        scheduler.join(2, start, 0);
+        let mut frames = VecDeque::new();
+        for i in 0..10 {
+            scheduler.paths[2].push(BLOCK, start);
+            frames.push_back(Sent {
+                off: i * BLOCK as u64,
+                wire: Bytes::from_static(b"x"),
+                len: BLOCK,
+                lane_end: scheduler.paths[2].sent,
+                lane: 2,
+                replayed: false,
+                at: start,
+            });
+        }
+        repair(
+            &mut frames,
+            &mut scheduler,
+            &outputs,
+            [true, false, false],
+            0,
+            now,
+        )?;
+        assert_eq!(rx.len(), 8);
+        assert_eq!(scheduler.changes.rescue, 8 * BLOCK as u64);
+        repair(
+            &mut frames,
+            &mut scheduler,
+            &outputs,
+            [true, false, false],
+            0,
+            now,
+        )?;
+        assert_eq!(rx.len(), 8);
+        for _ in 0..8 {
+            frames.pop_front();
+            rx.try_recv().unwrap();
+        }
+        repair(
+            &mut frames,
+            &mut scheduler,
+            &outputs,
+            [true, false, false],
+            8 * BLOCK as u64,
+            now,
+        )?;
+        assert_eq!(rx.len(), 2);
+        Ok(())
+    }
 }

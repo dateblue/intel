@@ -125,11 +125,15 @@ pub(super) async fn connect(
             "ipv6_only" => e.addr.is_ipv6(),
             _ => true,
         })
-        .map(|(i, e)| (e.clone(), e.history(sess, stamp, h.name(), i + 1)))
+        .map(|(i, e)| {
+            let history = e.history(sess, stamp, h.name(), i + 1);
+            let rank = history.preference();
+            (e.clone(), history, rank)
+        })
         .collect();
     // Cache the ranking for the duration of this dial. Pools can change
     // underneath a concurrent sort and must not change the comparison order.
-    candidates.sort_by_cached_key(|(e, history)| {
+    candidates.sort_by_cached_key(|(e, _, rank)| {
         let h2 = || e.h2.edge_rank(sess, e.addr, stamp);
         let h3 = || e.h3.edge_rank(sess, e.addr, stamp);
         let score = match e.protocol.as_str() {
@@ -137,10 +141,11 @@ pub(super) async fn connect(
             "auto" => h3().min(h2()),
             _ => h2(),
         };
-        let (cooling, delivery) = history.rank();
+        let (cooling, recovering, delivery) = *rank;
         (
             e.addr.is_ipv6() == (policy == "prefer_ipv4"),
             cooling,
+            recovering,
             score.0,
             score.1,
             delivery,
@@ -149,14 +154,18 @@ pub(super) async fn connect(
     });
     let mut selected = None;
     let mut error = None;
-    for (i, (e, history)) in candidates.iter().enumerate() {
+    for (i, (e, history, _)) in candidates.iter().enumerate() {
         ensure!(
             stamp == quic_dial::epoch(),
             "uplink changed before CDN dial"
         );
+        // Never redial an already failed candidate as a secondary for this
+        // same request. Use the same snapshot for negotiation and enumeration.
+        // A cooling edge is still a last resort if every primary dial fails.
+        let stripe = candidates[i + 1..].iter().any(|(_, _, rank)| !rank.0);
         let result = timeout(
             Duration::from_secs(5),
-            e.open(sess, resolver, stamp, h.name(), candidates.len() > 1),
+            e.open(sess, resolver, stamp, h.name(), stripe),
         )
         .await;
         match result {
@@ -177,9 +186,12 @@ pub(super) async fn connect(
     let Some((i, (pending, chain, slot))) = selected else {
         return Err(error.unwrap_or_else(|| anyhow::anyhow!("no available CDN peer")));
     };
-    let (primary, primary_history) = &candidates[i];
+    let (primary, primary_history, _) = &candidates[i];
     let paired = pending.striped;
-    let tunnel = pending.authenticate(&primary.client.key).await?;
+    let tunnel = pending
+        .authenticate(&primary.client.key)
+        .await
+        .inspect_err(|_| primary_history.failed())?;
     ensure!(
         stamp == quic_dial::epoch(),
         "uplink changed during CDN authentication"
@@ -189,11 +201,7 @@ pub(super) async fn connect(
         // The futures own neither a socket nor a lease until bulk traffic is observed.
         let mut extras: Vec<sb_cdn::OpenLane> = Vec::new();
         let mut paths = vec![primary_history.clone()];
-        for (e, history) in candidates
-            .iter()
-            .skip(i + 1)
-            .chain(candidates.iter().take(i))
-        {
+        for (e, history, _) in candidates[i + 1..].iter().filter(|(_, _, rank)| !rank.0) {
             paths.push(history.clone());
             let (e, sess, resolver, tag) = (
                 e.clone(),

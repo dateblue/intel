@@ -4,6 +4,8 @@ use super::{BLOCK, BULK, N};
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
+// After a pause even a once-fast connection may have lost its capacity.
+const REST: Duration = Duration::from_millis(350);
 pub(super) struct Path {
     pub sent: u64,
     received: u64,
@@ -16,6 +18,8 @@ pub(super) struct Path {
     live: bool,
     parked: Option<Instant>,
     last_send: Option<Instant>,
+    validate: Option<u64>,
+    avoid_until: Option<Instant>,
     penalties: u8,
 }
 impl Path {
@@ -32,12 +36,24 @@ impl Path {
             live: false,
             parked: None,
             last_send: None,
+            validate: None,
+            avoid_until: None,
             penalties: 0,
         }
     }
     pub fn push(&mut self, n: usize, now: Instant) {
         if self.sent == self.received {
             self.progress = now;
+            if self.avoid_until.is_some_and(|until| now >= until) {
+                self.avoid_until = None;
+            }
+            if self
+                .last_send
+                .is_some_and(|t| now.saturating_duration_since(t) >= REST)
+            {
+                self.validate = Some(self.sent + n as u64);
+                self.sample = None;
+            }
         }
         self.last_send = Some(now);
         self.sent += n as u64;
@@ -56,6 +72,9 @@ impl Path {
         self.progress = now;
         self.last_receipt = Some(now);
         self.received = bytes;
+        if self.validate.is_some_and(|end| bytes >= end) {
+            self.validate = None;
+        }
         let mut last = None;
         while self.marks.front().is_some_and(|&(end, _)| end <= bytes) {
             last = self.marks.pop_front();
@@ -84,14 +103,51 @@ impl Path {
             0.
         };
         // Avoid dispatching an entire receive window behind an unmeasured path.
-        if inflight
-            >= (self.rate * (self.floor + 0.060) * 1.6)
-                .clamp((4 * BLOCK) as f64, 12. * 1024. * 1024.)
+        if (self.queued(now) && inflight >= (2 * BLOCK) as f64)
+            || inflight
+                >= (self.rate * (self.floor + 0.060) * 1.6)
+                    .clamp((4 * BLOCK) as f64, 12. * 1024. * 1024.)
         {
             return f64::INFINITY;
         }
         let delay = (silence - self.floor - 0.040).max(0.);
         (inflight + n as f64) / self.rate + self.floor * 0.5 + delay * 2.
+    }
+    // A trickle of receipts must not hide a growing queue. The oldest
+    // unconfirmed send still ages while later receipts update progress.
+    pub fn queued(&self, now: Instant) -> bool {
+        self.marks
+            .front()
+            .is_some_and(|&(_, at)| self.overdue(now, at))
+    }
+    fn cautious(&self, now: Instant) -> bool {
+        self.avoid_until
+            .is_some_and(|until| now < until || self.sent > self.received)
+    }
+    pub fn advanced_since(&self, at: Instant, now: Instant) -> bool {
+        !self.stalled(now)
+            && !self.cautious(now)
+            && !self.queued(now)
+            && self.last_receipt.is_some_and(|t| {
+                t > at && now.saturating_duration_since(t) < Duration::from_millis(750)
+            })
+    }
+    pub fn overdue(&self, now: Instant, at: Instant) -> bool {
+        now.saturating_duration_since(at).as_secs_f64() >= (2. * self.floor + 0.06).clamp(0.24, 1.2)
+    }
+    // A deep, continuously draining queue needs less new data, not a
+    // duplicate burst. Distinguish it from a hole on an unresponsive path.
+    pub fn needs_repair(&self, now: Instant, at: Instant) -> bool {
+        self.overdue(now, at)
+            && (now.saturating_duration_since(self.progress).as_secs_f64()
+                >= (0.8 * self.floor).clamp(0.080, 0.250)
+                || now.saturating_duration_since(at).as_secs_f64()
+                    >= (5. * self.floor + 0.12).clamp(0.70, 2.))
+    }
+    pub fn draining(&self, now: Instant, at: Instant) -> bool {
+        self.progress > at
+            && now.saturating_duration_since(self.progress).as_secs_f64()
+                < (self.floor * 1.5 + 0.04).clamp(0.18, 0.40)
     }
     fn active(&self) -> bool {
         self.live && self.parked.is_none()
@@ -117,6 +173,10 @@ pub(super) struct Scheduler {
     // Slot numbers are immutable on the wire. Width counts only the slots
     // currently dispatching payload, even for a non-contiguous set {0,2}.
     lead: usize,
+    last_input: Option<Instant>,
+    pressure: u64,
+    paced: bool,
+    pin: usize,
     challenge: Option<usize>,
     delivered: [u64; N],
     recent: [u64; N],
@@ -137,6 +197,10 @@ impl Scheduler {
             best: 0.,
             votes: 0,
             lead: 0,
+            last_input: None,
+            pressure: 0,
+            paced: false,
+            pin: 0,
             challenge: None,
             delivered: [0; N],
             recent: [0; N],
@@ -157,7 +221,9 @@ impl Scheduler {
         let path = &mut self.paths[i];
         path.live = true;
         path.parked = None;
-        path.progress = now;
+        if path.sent == path.received {
+            path.progress = now;
+        }
         if i == 0 {
             return;
         }
@@ -177,6 +243,9 @@ impl Scheduler {
     pub fn lost(&mut self, i: usize, now: Instant, committed: u64) {
         let active = self.paths[i].active();
         self.paths[i].live = false;
+        if self.pin == i {
+            self.pin = 0;
+        }
         self.paths[i].parked = None;
         if !active {
             return;
@@ -223,11 +292,20 @@ impl Scheduler {
     pub fn choose(&self, available: [bool; N], now: Instant, n: usize) -> Option<usize> {
         let mut best = None;
         let mut eta = f64::INFINITY;
+        let healthy = self
+            .paths
+            .iter()
+            .any(|p| p.active() && !p.cautious(now) && !p.queued(now) && !p.stalled(now));
         for (i, p) in self.paths.iter().enumerate() {
             if !p.active() || !available[i] {
                 continue;
             }
             if p.stalled(now) && (i != 0 || self.width > 1) {
+                continue;
+            }
+            if ((healthy || (self.width > 1 && p.sent > p.received)) && p.cautious(now))
+                || (self.width > 1 && p.validate.is_some())
+            {
                 continue;
             }
             if i != 0 && p.received == 0 && p.sent + n as u64 > (4 * BLOCK) as u64 {
@@ -253,16 +331,121 @@ impl Scheduler {
         }
         best
     }
+    // Called only after input.read completes. A read can sleep past the
+    // idle threshold, invalidating the choice that enabled the select arm.
+    // Do not put periodic small writes or the beginning of a burst on an
+    // idle lane just to measure it. If the anchor queues, use the normal ETA.
+    pub fn data_lane(
+        &mut self,
+        available: [bool; N],
+        now: Instant,
+        n: usize,
+        queued: u64,
+        admitted: usize,
+    ) -> usize {
+        let gap = self
+            .last_input
+            .replace(now)
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if gap >= REST && queued == 0 {
+            // A previous bulk flight has drained. A short-lived penalty
+            // from that flight must not force the next segment onto a
+            // cold helper. Retain it if late physical data is outstanding.
+            if !self.paced {
+                for p in &mut self.paths {
+                    if p.sent == p.received {
+                        p.avoid_until = None;
+                    }
+                }
+                if !self.paths[0].cautious(now) {
+                    self.pin = 0;
+                }
+            }
+            self.previous = None;
+            self.start = None;
+            self.challenge = None;
+            self.votes = 0;
+            self.delivered = std::array::from_fn(|i| self.paths[i].received);
+        }
+        // This measures offered load, never limits the actual transfer rate.
+        self.pressure = self
+            .pressure
+            .saturating_sub((gap.as_secs_f64() * 2_097_152.) as u64)
+            .saturating_add(n as u64)
+            .min(BULK);
+        // A delayed delivery ACK can make a smooth source appear backlogged.
+        // Retain the low-load decision until the input itself runs hot.
+        self.paced = self.pressure <= (2 * BLOCK) as u64
+            && (queued < 2 * BULK || (self.paced && self.pin != 0));
+        // Keep paced traffic on its proven survivor, even when an old
+        // primary's cooldown expires. A later bulk burst may explore again.
+        if self.paced && self.width > 1 {
+            let i = if self.paths[self.pin].active() {
+                self.pin
+            } else {
+                0
+            };
+            let lane = &self.paths[i];
+            if available[i]
+                && !lane.queued(now)
+                && !lane.stalled(now)
+                && !lane.cautious(now)
+                && (lane.validate.is_none() || lane.sent - lane.received < (2 * BLOCK) as u64)
+                && lane.eta(n, now).is_finite()
+            {
+                return i;
+            }
+        }
+        self.choose(available, now, n).unwrap_or(admitted)
+    }
+    pub fn avoid(&mut self, slow: usize, healthy: usize, now: Instant) {
+        let p = &mut self.paths[slow];
+        p.avoid_until = Some(now + Duration::from_secs(4));
+        if self.pin == slow {
+            self.pin = healthy;
+        }
+        if slow == self.lead {
+            self.set_lead(healthy);
+        }
+    }
+    // A probe may fill the gap before bulk repair runs. Follow the lane
+    // which actually made progress, even if the slow one is trickling.
+    fn follow_delivery(&mut self, now: Instant) {
+        let slow = self.pin;
+        let path = &self.paths[slow];
+        if !path.active() || !path.queued(now) {
+            return;
+        }
+        let Some(&(_, at)) = path.marks.front() else {
+            return;
+        };
+        let survivor = (0..N)
+            .filter(|&i| {
+                let p = &self.paths[i];
+                i != slow
+                    && p.active()
+                    && p.advanced_since(at, now)
+                    && p.last_receipt.is_some_and(|t| t >= path.progress)
+            })
+            .min_by(|&a, &b| {
+                self.paths[a]
+                    .eta(BLOCK, now)
+                    .total_cmp(&self.paths[b].eta(BLOCK, now))
+            });
+        if let Some(i) = survivor {
+            self.avoid(slow, i, now);
+        }
+    }
     // Use the existing alternate when the anchor stalls before the current
     // observation window can close. A lack of ACKs on *all* paths is not
     // positive evidence to duplicate traffic.
     pub fn wake(&mut self, now: Instant, committed: u64) {
-        if self.width == 1 && self.paths[0].stalled(now) {
+        if self.width == 1 && (self.paths[0].stalled(now) || self.paths[0].queued(now)) {
             self.retry(now, committed, true);
         }
     }
     pub fn rescue(&self, available: [bool; N], now: Instant, at: Instant) -> Option<usize> {
-        if !self.paths[0].stalled(now) {
+        if !self.paths[0].stalled(now) && !self.paths[0].needs_repair(now, at) {
             return None;
         }
         (1..N)
@@ -271,13 +454,46 @@ impl Scheduler {
                 available[i]
                     && p.active()
                     && p.received > 0
+                    && !p.cautious(now)
+                    && !p.queued(now)
                     && !p.stalled(now)
                     && p.last_receipt.is_some_and(|t| {
                         t > at
-                            && t > self.paths[0].progress
+                            && t >= self.paths[0].progress
                             && now.saturating_duration_since(t) < Duration::from_millis(750)
                     })
                     && p.eta(BLOCK, now).is_finite()
+            })
+            .min_by(|&a, &b| {
+                self.paths[a]
+                    .eta(BLOCK, now)
+                    .total_cmp(&self.paths[b].eta(BLOCK, now))
+            })
+    }
+    // A paused application may have no later data to provide delivery
+    // evidence on a helper. Allow just the missing head on a drained,
+    // previously working lane. Do not migrate or duplicate the whole flight.
+    pub fn idle_reserve(
+        &self,
+        from: usize,
+        available: [bool; N],
+        now: Instant,
+        at: Instant,
+    ) -> Option<usize> {
+        let path = &self.paths[from];
+        if !(self.paced || path.validate.is_some()) || !path.needs_repair(now, at) {
+            return None;
+        }
+        (0..N)
+            .filter(|&i| {
+                let other = &self.paths[i];
+                i != from
+                    && (from == 0 || i == 0)
+                    && available[i]
+                    && other.active()
+                    && other.sent == other.received
+                    && other.received != 0
+                    && !other.cautious(now)
             })
             .min_by(|&a, &b| {
                 self.paths[a]
@@ -289,7 +505,12 @@ impl Scheduler {
     // channel stays alive for receipts, end markers and control traffic.
     fn update_lead(&mut self, now: Instant) {
         let winner = (0..N)
-            .filter(|&i| self.paths[i].active() && !self.paths[i].stalled(now))
+            .filter(|&i| {
+                self.paths[i].active()
+                    && !self.paths[i].stalled(now)
+                    && !self.paths[i].queued(now)
+                    && !self.paths[i].cautious(now)
+            })
             .max_by_key(|&i| self.recent[i]);
         if let Some(i) = winner
             && i != self.lead
@@ -306,6 +527,10 @@ impl Scheduler {
         }
     }
     fn reduce(&mut self, now: Instant, committed: u64) {
+        if self.paths[0].cautious(now) || self.paths[0].queued(now) || self.paths[0].stalled(now) {
+            self.votes = 0;
+            return;
+        }
         // Never evict the current data leader in favor of a degraded anchor.
         let Some(i) = (1..N)
             .rev()
@@ -343,13 +568,27 @@ impl Scheduler {
             anyhow::ensure!(n >= p.received && n <= p.sent, "invalid stripe receipt");
             p.receipt(n, now, tick);
         }
+        // A paced source is not a saturated transfer. Keep a warm helper
+        // for a real stall, but do not park, switch or reprobe on app gaps.
+        if self.paced && self.width > 1 {
+            self.follow_delivery(now);
+            self.previous = None;
+            self.start = Some((tick, commit));
+            self.delivered = totals;
+            self.votes = 0;
+            self.challenge = None;
+            return Ok(());
+        }
         let bdp: f64 = self
             .paths
             .iter()
             .filter(|p| p.active())
             .map(|p| p.rate * (p.floor + 0.024))
             .sum();
-        if commit >= self.budget / 2 && bdp * 2.0 > self.budget as f64 {
+        if commit >= self.budget / 2
+            && bdp * 2.0 > self.budget as f64
+            && !self.paths.iter().any(|p| p.active() && p.queued(now))
+        {
             self.budget = (self.budget * 2).min(super::WINDOW);
         }
         let (start, base) = *self.start.get_or_insert((tick, commit));
@@ -407,7 +646,14 @@ impl Scheduler {
             self.best = rate;
             return Ok(());
         }
-        if steady > self.baseline * 1.06 && rate > self.baseline * 1.06 {
+        if steady > self.baseline * 1.06
+            && rate > self.baseline * 1.06
+            && !self
+                .paths
+                .iter()
+                .filter(|p| p.active())
+                .all(|p| p.queued(now))
+        {
             self.best = steady;
             self.votes = 0;
             let sustained = last.is_some_and(|(bytes, elapsed)| {
@@ -637,5 +883,142 @@ mod tests {
         s.wake(later + Duration::from_secs(1), 0);
         assert_eq!(s.width, 2);
         assert_eq!(s.changes.reprobes, 2);
+    }
+
+    #[test]
+    fn little_paced_writes_do_not_test_idle_paths() {
+        let now = Instant::now();
+        let mut s = Scheduler::new(now);
+        s.join(0, now, 0);
+        s.join(1, now, 0);
+        for n in 1..=30 {
+            let t = now + Duration::from_millis(n * 60);
+            let fallback = s.choose([true; 3], t, BLOCK).unwrap();
+            let lane = s.data_lane([true; 3], t, 48 * 1024, 96 * 1024, fallback);
+            assert_eq!(lane, 0);
+            s.paths[0].push(48 * 1024, t);
+            s.paths[0].receipt(n * 48 * 1024, t, Duration::from_millis(n * 60));
+        }
+        // Allow an alternate if data actually queues or the primary stalls.
+        let t = now + Duration::from_secs(2);
+        assert_eq!(s.data_lane([true; 3], t, BLOCK, 2 * BULK, 1), 1);
+        s.paths[0].push(BLOCK, t);
+        assert_eq!(
+            s.data_lane([true; 3], t + Duration::from_secs(1), 100, 100, 1),
+            1
+        );
+    }
+    #[test]
+    fn a_stale_lane_needs_current_receipts_before_bulk() {
+        let now = Instant::now();
+        let mut s = Scheduler::new(now);
+        for i in 0..2 {
+            s.join(i, now, 0);
+            s.paths[i].push(BLOCK, now);
+            s.paths[i].receipt(BLOCK as u64, now, Duration::ZERO);
+        }
+        let later = now + Duration::from_secs(1);
+        s.paths[1].push(BLOCK, later);
+        assert_eq!(s.choose([false, true, false], later, BLOCK), None);
+        s.paths[0].push(BLOCK, later);
+        assert_eq!(s.choose([true, true, false], later, BLOCK), None);
+        s.paths[0].receipt((2 * BLOCK) as u64, later, Duration::from_secs(1));
+        assert_eq!(s.choose([true, true, false], later, BLOCK), Some(0));
+        s.paths[1].receipt((2 * BLOCK) as u64, later, Duration::from_secs(1));
+        assert_eq!(s.choose([false, true, false], later, BLOCK), Some(1));
+    }
+
+    #[test]
+    fn periodic_receipts_do_not_hide_a_backlog_on_both_edges() {
+        let mut s = Scheduler::new(Instant::now());
+        let now = Instant::now();
+        let later = now + Duration::from_millis(360);
+        for i in 0..2 {
+            s.join(i, now, 0);
+            for _ in 0..5 {
+                s.paths[i].push(BLOCK, now);
+            }
+            s.paths[i].receipt(BLOCK as u64, later, Duration::from_millis(360));
+            assert!(!s.paths[i].stalled(later));
+            assert!(s.paths[i].queued(later));
+            assert!(!s.paths[i].advanced_since(now, later));
+        }
+        // Both queues must drain, even if one ACK came in just now.
+        assert_eq!(s.choose([true; 3], later, BLOCK), None);
+        assert_eq!(s.rescue([true; 3], later, now), None);
+        s.paths[1].receipt((5 * BLOCK) as u64, later, Duration::from_millis(360));
+        assert_eq!(s.choose([true; 3], later, BLOCK), Some(1));
+    }
+    #[test]
+    fn paced_survivor_is_sticky_after_cooldown_and_fails_back_on_disconnect() {
+        let now = Instant::now();
+        let mut s = Scheduler::new(now);
+        for i in [0, 2] {
+            s.join(i, now, 0);
+        }
+        assert_eq!(s.data_lane([true; 3], now, 128, 0, 2), 0);
+        s.avoid(0, 2, now);
+        let later = now + Duration::from_secs(8);
+        assert_eq!(s.data_lane([true; 3], later, 48 * 1024, 0, 0), 2);
+        s.lost(2, later, 0);
+        assert_eq!(s.data_lane([true; 3], later, 128, 0, 0), 0);
+    }
+    #[test]
+    fn draining_bulk_is_not_a_gap_and_does_not_poison_the_next_segment() {
+        let t = Instant::now();
+        let mut s = Scheduler::new(t);
+        for i in 0..2 {
+            s.join(i, t, 0);
+        }
+        s.last_input = Some(t);
+        s.paths[0].push(BLOCK, t);
+        s.paths[0].push(BLOCK, t);
+        let now = t + Duration::from_millis(360);
+        s.paths[0].receipt(BLOCK as u64, now, Duration::from_millis(360));
+        assert!(s.paths[0].queued(now));
+        assert!(!s.paths[0].needs_repair(now, t));
+        s.avoid(0, 1, now);
+        s.paths[0].receipt(2 * BLOCK as u64, now, Duration::from_millis(360));
+        assert_eq!(
+            s.data_lane([true; 3], now + Duration::from_secs(1), 1024, 0, 1),
+            0
+        );
+    }
+    #[test]
+    fn quiet_tail_uses_only_an_empty_proven_reserve() {
+        let t = Instant::now();
+        let mut s = Scheduler::new(t);
+        for i in 0..2 {
+            s.join(i, t, 0);
+        }
+        s.paced = true;
+        s.paths[0].push(BLOCK, t);
+        let late = t + Duration::from_millis(350);
+        assert_eq!(s.idle_reserve(0, [true; 3], late, t), None);
+        s.paths[1].push(BLOCK, t);
+        assert_eq!(s.idle_reserve(0, [true; 3], late, t), None);
+        s.paths[1].receipt(BLOCK as u64, t, Duration::ZERO);
+        assert_eq!(s.idle_reserve(0, [true; 3], late, t), Some(1));
+        assert_eq!(s.idle_reserve(0, [true; 3], t, t), None);
+        assert_eq!(s.idle_reserve(0, [true, false, true], late, t), None);
+    }
+    #[test]
+    fn a_successful_alternate_is_retained_even_without_bulk_retransmission() {
+        let t = Instant::now();
+        let mut s = Scheduler::new(t);
+        for i in [0, 1] {
+            s.join(i, t, 0);
+        }
+        s.paced = true;
+        s.paths[0].push(BLOCK, t);
+        s.paths[1].push(BLOCK, t + Duration::from_millis(180));
+        let late = t + Duration::from_millis(360);
+        s.report([0, BLOCK as u64, 0], 0, late, Duration::from_millis(360))
+            .unwrap();
+        assert_eq!(s.pin, 1);
+        assert_eq!(s.changes.rescue, 0);
+        let later = t + Duration::from_secs(5);
+        assert_eq!(s.data_lane([true; 3], later, 1024, 2 * BULK, 0), 1);
+        assert_eq!(s.choose([true, false, false], later, BLOCK), None);
     }
 }

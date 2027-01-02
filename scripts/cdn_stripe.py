@@ -38,7 +38,7 @@ class Budget:
 class Edge(socketserver.BaseRequestHandler):
     def handle(self):
         s = self.server
-        with socket.create_connection((lb.H, s.origin), 15) as upstream:
+        with socket.create_connection((lb.H, s.origin), 90) as upstream:
             for conn in (upstream, self.request):
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if s.rtt_ms:
@@ -72,12 +72,22 @@ class Edge(socketserver.BaseRequestHandler):
                 pass
 
 
+class V6EdgeServer(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+
+
 def run(exe, count, first=False, cut=False, previous=None, size=12, missing=False,
-        shared=False, mode="h2", payload=None, rate=4*M, edge_rates=None, profile=None, origin_exe=None, mixed_slots=False):
+        shared=False, mode="h2", payload=None, rate=4*M, edge_rates=None, profile=None, origin_exe=None,
+        mixed_slots=False, workload=None, dual_stack=False):
     scenario = "asymmetric" if edge_rates else "shared" if shared else "separate"
     with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), contextlib.ExitStack() as st:
         lb.certs()
         ips = [f'127.0.0.{i+1}' for i in range(count)]
+        if dual_stack:
+            # Deliberately leave IPv4 first in JSON. On a dual-stack host
+            # the initial short request must choose the second (v6) slot.
+            assert count == 2 and not mixed_slots and not missing and mode == "h2"
+            ips[1] = '::1'
         port = 0
         edges = []
         budget = Budget(rate)
@@ -91,7 +101,8 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
                 continue
             if missing and i == 1:
                 continue
-            server = st.enter_context(socketserver.ThreadingTCPServer((ip, port), Edge))
+            cls = V6EdgeServer if ':' in ip else socketserver.ThreadingTCPServer
+            server = st.enter_context(cls((ip, port), Edge))
             server.daemon_threads = True
             cap = edge_rates[i] * M if edge_rates else rate
             server.sent = 0
@@ -151,7 +162,12 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
             small = mux.Listener(st, mux.Target, tls=None, closed=0, finished=threading.Condition())
             with mux.connect(socks, small, None):
                 pass
-            assert sum(e.sent for e in edges[1:]) == 0
+            if dual_stack:
+                assert not edges[0].sent and edges[1].sent, 'needs dual-stack routing or isolated loopback'
+            else:
+                assert sum(e.sent for e in edges[1:]) == 0
+            if workload is not None:
+                return workload(st, socks, edges, stats)
             target = mux.Listener(st, mux.HalfCloseTarget, target_first=first, finished=Future(),
                                   upload=os.urandom(2*M+37), download=payload or os.urandom(size*M+91))
             start = time.monotonic()
@@ -185,6 +201,11 @@ def run(exe, count, first=False, cut=False, previous=None, size=12, missing=Fals
                 print('PASS mixed-family config, IPv4-only slots 1 and 3')
             if profile is not None:
                 profile.stats = m
+            if dual_stack:
+                down = {s["slot"]: s["down"] for s in slot_data}
+                assert down.get(1,0) > 0 and down.get(2,0) > 0, down
+                assert sum(down.values()) == m['stripe_down_1'] + m['stripe_down_2']
+                print('PASS short request on IPv6 and one TCP download over both families', down)
             if payload is not None:
                 print("MEASURE", scenario, count,
                       f"{dt:.5f}", f"{8*len(payload)/dt/1e6:.3f}", *[e.sent for e in edges], flush=True)
@@ -217,6 +238,8 @@ if __name__ == '__main__':
     ap.add_argument('--previous', type=Path)
     ap.add_argument('--bench', action='store_true')
     ap.add_argument('--h3', action='store_true')
+    ap.add_argument('--dual-stack', action='store_true',
+                    help="H2 loopback with v6 first and real v4+v6 transfers. Requires dual-stack or loopback-only routing")
     ap.add_argument('--rounds', type=int, default=3)
     ap.add_argument('--size', type=int, default=24)
     ap.add_argument('--rate', type=float, default=4, help="per-edge or total MiB/s")
@@ -229,7 +252,9 @@ if __name__ == '__main__':
         ap.error("--edge-rates needs --bench")
     os.environ['SB_TEST_TRACE'] = '1'
     binary = str(opts.exe.resolve())
-    if opts.previous:
+    if opts.dual_stack:
+        run(binary, 2, first=True, dual_stack=True, size=opts.size, rate=opts.rate*M)
+    elif opts.previous:
         run(binary, 2, previous=str(opts.previous.resolve()), size=4)
     elif opts.h3:
         run(binary, 2, first=True, mode="h3", size=6)
